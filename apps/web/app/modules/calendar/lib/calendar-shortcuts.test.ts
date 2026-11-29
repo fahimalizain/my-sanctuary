@@ -41,8 +41,8 @@ test('resolveCalendarShortcut: 1, d, D select the one-day view', () => {
   }
 });
 
-test('resolveCalendarShortcut: 2–6 select that many days', () => {
-  for (const key of ['2', '3', '4', '5', '6']) {
+test('resolveCalendarShortcut: 2–7 select that many days', () => {
+  for (const key of ['2', '3', '4', '5', '6', '7']) {
     assert.deepEqual(
       resolve(key),
       { type: 'setPeriod', length: Number(key) },
@@ -190,6 +190,7 @@ test('resolveCalendarShortcut: other Cmd/Ctrl chords stay with the browser', () 
   assert.equal(resolve('[', { metaKey: true }), null, 'Cmd+[ is Back');
   assert.equal(resolve('w', { ctrlKey: true }), null, 'Ctrl+W closes the tab');
   assert.equal(resolve('1', { metaKey: true }), null, 'Cmd+1 changes tabs');
+  assert.equal(resolve('7', { metaKey: true }), null, 'Cmd+7 changes tabs');
   assert.equal(resolve(']', { ctrlKey: true }), null);
   assert.equal(resolve('Backspace', { metaKey: true }), null);
 });

@@ -14,11 +14,13 @@ const GROUP_1: { n: number; label: string; shortcut: string }[] = [
   { n: 7, label: 'Week', shortcut: 'W' },
 ];
 
+// 7 is also here as "7 days", so the numbered run reads 2–7; the Week row
+// above stays the labelled entry for the same length.
 const GROUP_2: { n: number; label: string; shortcut: string }[] = [
-  2, 3, 4, 5, 6,
+  2, 3, 4, 5, 6, 7,
 ].map((n) => ({
   n,
-  label: periodLabel(n),
+  label: `${n} days`,
   shortcut: String(n),
 }));
 

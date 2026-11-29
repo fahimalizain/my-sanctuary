@@ -41,7 +41,7 @@ export function isTextEditingTarget(target: EventTarget | null): boolean {
  * Alt is never ours, so AltGr-style chords reach the OS untouched. Cmd/Ctrl
  * are ours for exactly four clipboard chords (copy, cut, paste, duplicate):
  * everything else — Cmd+T is a new tab, Cmd+[ is Back, Ctrl+W closes the tab,
- * Cmd+1–6 change tabs — must fall through rather than land in the bare-key
+ * Cmd+1–7 change tabs — must fall through rather than land in the bare-key
  * switch below. Shift chords (Cmd+Shift+D) and auto-repeat stay with the
  * browser too, so a held Cmd+D cannot stack up clones.
  *
@@ -100,6 +100,7 @@ export function resolveCalendarShortcut(
     case '4':
     case '5':
     case '6':
+    case '7':
       return { type: 'setPeriod', length: Number(input.key) };
     case 'w':
     case 'W':
