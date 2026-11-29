@@ -58,7 +58,9 @@ import {
   nowLineY,
   packAllDayLanes,
   packDayEvents,
+  periodContainsDate,
   periodLabel,
+  periodStartContaining,
   rangeIso,
   scrollLeftForIndex,
   shiftWindowStart,
@@ -207,6 +209,34 @@ test('fitPeriodStart: short period keeps civil day; long snaps to Monday', () =>
   assert.equal(week.getMonth(), 8);
   assert.equal(week.getDate(), 7); // preceding Monday
   assert.equal(week.getHours(), 0);
+});
+
+test('periodStartContaining: a long period never drops the day off the right edge', () => {
+  // 2026-09-13 is a Sunday; its week starts Monday Sep 7.
+  const sunday = new Date(2026, 8, 13, 15, 30);
+  // 5 days would end Friday Sep 11, so the start slides to Wednesday Sep 9.
+  assert.equal(periodStartContaining(sunday, 5).getDate(), 9);
+  // 6 days shift by one: Tuesday–Sunday.
+  assert.equal(periodStartContaining(sunday, 6).getDate(), 8);
+  // A full week already contains the Sunday.
+  assert.equal(periodStartContaining(sunday, 7).getDate(), 7);
+  // Saturday Sep 12 is past Friday too → Tuesday Sep 8 for 5 days.
+  assert.equal(periodStartContaining(new Date(2026, 8, 12), 5).getDate(), 8);
+  // Midweek stays Monday-snapped; short periods keep the civil day itself.
+  assert.equal(periodStartContaining(new Date(2026, 8, 9), 5).getDate(), 7);
+  assert.equal(periodStartContaining(new Date(2026, 8, 9), 3).getDate(), 9);
+  assert.equal(periodStartContaining(sunday, 5).getHours(), 0);
+});
+
+test('periodContainsDate: half-open [start, start + periodLength)', () => {
+  const start = new Date(2026, 8, 7);
+  assert.equal(periodContainsDate(start, 5, new Date(2026, 8, 7)), true);
+  assert.equal(
+    periodContainsDate(start, 5, new Date(2026, 8, 11, 23, 59)),
+    true,
+  );
+  assert.equal(periodContainsDate(start, 5, new Date(2026, 8, 12)), false);
+  assert.equal(periodContainsDate(start, 5, new Date(2026, 8, 6)), false);
 });
 
 // ── Infinite strip geometry ─────────────────────────────────────────────

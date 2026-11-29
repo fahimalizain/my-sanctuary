@@ -21,8 +21,10 @@ let setBoardTasksBusy: (next: boolean) => void;
 let initialStripRange: typeof import('@/app/modules/calendar/lib/initial-strip-range').initialStripRange;
 let getPeriodLength: typeof import('@/app/modules/calendar/period-length-store').getPeriodLength;
 let setPeriodLength: typeof import('@/app/modules/calendar/period-length-store').setPeriodLength;
+let setViewportStart: typeof import('@/app/modules/calendar/viewport-start-store').setViewportStart;
 let DAYS_PER_PERIOD: number;
 let PERIOD_LENGTH_STORAGE_KEY: string;
+let VIEWPORT_START_STORAGE_KEY: string;
 let BackgroundSync: ComponentType;
 let AuthProvider: ComponentType<{ children: ReactNode }>;
 let QueryClientProvider: ComponentType<{
@@ -121,9 +123,14 @@ before(async () => {
   getPeriodLength = periodLength.getPeriodLength;
   setPeriodLength = periodLength.setPeriodLength;
 
+  const viewportStore =
+    await import('@/app/modules/calendar/viewport-start-store');
+  setViewportStart = viewportStore.setViewportStart;
+
   const layout = await import('@/app/modules/calendar/lib/week-layout');
   DAYS_PER_PERIOD = layout.DAYS_PER_PERIOD;
   PERIOD_LENGTH_STORAGE_KEY = layout.PERIOD_LENGTH_STORAGE_KEY;
+  VIEWPORT_START_STORAGE_KEY = stripRange.VIEWPORT_START_STORAGE_KEY;
 
   const auth = await import('@/lib/auth');
   AuthProvider = auth.AuthProvider;
@@ -140,6 +147,7 @@ afterEach(() => {
   // reset it, then drop the key so nothing leaks into the next file's store.
   setPeriodLength(DAYS_PER_PERIOD);
   window.localStorage.removeItem(PERIOD_LENGTH_STORAGE_KEY);
+  window.localStorage.removeItem(VIEWPORT_START_STORAGE_KEY);
   queryClient.clear();
   fetchCalls = [];
 });
@@ -285,8 +293,36 @@ test('setPeriodLength: retargets the events observer, leaves the others up', asy
   session.stop();
 });
 
-// ── 4. Stop while lists is pending ───────────────────────────────────────
+// ── 4. A settled viewport move retargets the landing window ─────────────
 
+test('setViewportStart: retargets the events observer to the stored window', async () => {
+  respond = defaultRespond;
+
+  const session = startBackgroundSync(queryClient);
+  await settle();
+
+  // The strip wrote a settled viewport move; background sync follows so the
+  // window the user left is warm on return.
+  const stored = new Date(2026, 6, 15); // Wed Jul 15
+  setViewportStart(stored);
+  await settle();
+
+  const landing = initialStripRange(new Date(), getPeriodLength(), stored);
+  const warm = queryClient.getQueryCache().find({
+    queryKey: queryKeys.calendar.events(landing.timeMin, landing.timeMax),
+  });
+  assert.ok(warm, 'the observer moved to the stored landing range');
+  assert.equal(warm.observers.length, 1, 'exactly one events observer');
+
+  const events = eventsParams();
+  const last = events[events.length - 1];
+  assert.equal(last.get('time_min'), landing.timeMin);
+  assert.equal(last.get('time_max'), landing.timeMax);
+
+  session.stop();
+});
+
+// ── 5. Stop while lists is pending ───────────────────────────────────────
 test('stop while lists is pending prevents the seed-gated fetches', async () => {
   let resolveLists!: (res: Response) => void;
   const listsPending = new Promise<Response>((resolve) => {
@@ -308,7 +344,7 @@ test('stop while lists is pending prevents the seed-gated fetches', async () => 
   assert.equal(called('/api/tasks'), false);
 });
 
-// ── 5. Visibility refresh ────────────────────────────────────────────────
+// ── 6. Visibility refresh ────────────────────────────────────────────────
 
 test('visibilitychange refetches the agenda only when the tab is visible', async () => {
   respond = defaultRespond;
@@ -334,7 +370,7 @@ test('visibilitychange refetches the agenda only when the tab is visible', async
   session.stop();
 });
 
-// ── 6. Mounted component ─────────────────────────────────────────────────
+// ── 7. Mounted component ─────────────────────────────────────────────────
 
 test('BackgroundSync: no session when /auth/me returns no user', async () => {
   respond = defaultRespond; // /auth/me -> { user: null }

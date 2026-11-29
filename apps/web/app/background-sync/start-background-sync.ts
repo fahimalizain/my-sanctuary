@@ -22,6 +22,10 @@ import {
   getPeriodLength,
   subscribePeriodLength,
 } from '@/app/modules/calendar/period-length-store';
+import {
+  getViewportStart,
+  subscribeViewportStart,
+} from '@/app/modules/calendar/viewport-start-store';
 import { AGENDA_MIDNIGHT_SKEW_MS, msUntilNextMidnight } from './agenda-clock';
 import { getBoardTasksBusy } from './board-tasks-busy';
 
@@ -125,10 +129,15 @@ function createSession(queryClient: QueryClient): BackgroundSyncSession {
   // hit instead of a blank grid. The factory is spread rather than rebuilt, so
   // queryFn, key and placeholderData stay identical to the page's.
   //
-  // Landing window, not the scrolled one: after the user scrolls, the page's key
-  // diverges and this one deliberately does not follow. The strip remounts from
-  // the same helper, so that is the key worth keeping warm.
-  let eventsRange = initialStripRange(new Date(), getPeriodLength());
+  // Landing window: the strip mounts on the stored viewport day when there is
+  // one, else the period containing today. The strip writes that day as its
+  // viewport settles, and the subscription below follows the write, so a
+  // reroute back to Calendar finds its last window already warm.
+  let eventsRange = initialStripRange(
+    new Date(),
+    getPeriodLength(),
+    getViewportStart(),
+  );
   const eventsObserver = new QueryObserver(queryClient, {
     ...calendarEventsQueryOptions(eventsRange.timeMin, eventsRange.timeMax),
     notifyOnChangeProps: [],
@@ -138,7 +147,11 @@ function createSession(queryClient: QueryClient): BackgroundSyncSession {
    *  range is left alone: `setOptions` would re-run the query for nothing. */
   const retargetEventsObserver = () => {
     if (stopped) return;
-    const next = initialStripRange(new Date(), getPeriodLength());
+    const next = initialStripRange(
+      new Date(),
+      getPeriodLength(),
+      getViewportStart(),
+    );
     if (
       next.timeMin === eventsRange.timeMin &&
       next.timeMax === eventsRange.timeMax
@@ -157,6 +170,11 @@ function createSession(queryClient: QueryClient): BackgroundSyncSession {
   // A period change is a UI preference: follow it here rather than in a React
   // effect, which would destroy and recreate every observer in this session.
   const unsubscribePeriodLength = subscribePeriodLength(retargetEventsObserver);
+  // The strip reports a settled viewport move; follow that too, so the landing
+  // window is warm for wherever the user left the calendar.
+  const unsubscribeViewportStart = subscribeViewportStart(
+    retargetEventsObserver,
+  );
 
   // The landing window is the browser's civil day, not the agenda's IANA zone,
   // so this rolls at *local* midnight — `msUntilNextMidnight` would be a day off
@@ -235,6 +253,7 @@ function createSession(queryClient: QueryClient): BackgroundSyncSession {
     calendarsObserver.destroy();
     eventsObserver.destroy();
     unsubscribePeriodLength();
+    unsubscribeViewportStart();
     agendaObserver.destroy();
     document.removeEventListener('visibilitychange', onVisibilityChange);
     if (midnightTimer !== undefined) {
