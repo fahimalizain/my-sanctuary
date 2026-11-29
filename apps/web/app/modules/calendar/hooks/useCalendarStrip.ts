@@ -17,13 +17,14 @@ import {
   clampPeriodLength,
   classifyScrollAxis,
   colWidth as computeColWidth,
-  fitPeriodStart,
   formatDayRangeTitle,
   formatWeekLabel,
   gutterWithRemainder,
   isSameDay,
   isStripWidthMeasured,
   nextWheelBurst,
+  periodContainsDate,
+  periodStartContaining,
   rangeIso,
   scrollLeftForIndex,
   shiftWindowStart,
@@ -47,6 +48,7 @@ import {
   setPeriodLength,
   subscribePeriodLength,
 } from '../period-length-store';
+import { getViewportStart, setViewportStart } from '../viewport-start-store';
 
 /** Release tween duration (ms): the strip's only snap — a short ease-out. */
 const SWIPE_SETTLE_MS = 220;
@@ -137,11 +139,12 @@ export function useCalendarStrip(): CalendarStrip {
   );
 
   // Strip window: first *rendered* day. Visible period is windowStart + scroll offset.
-  // Initial: overscan before current period so it is centered in the buffer.
-  // Uses the stored period length so Day/short views do not Monday-snap on first
-  // paint, and the same helper background sync warms its query with.
+  // Initial: overscan before the landing period, so today (or the stored
+  // viewport day after a refresh / reroute) is centered in the buffer. Uses the
+  // stored period length so Day/short views do not Monday-snap on first paint,
+  // and the same helper background sync warms its query with.
   const [windowStart, setWindowStart] = useState(() =>
-    initialStripWindowStart(new Date(), getPeriodLength()),
+    initialStripWindowStart(new Date(), getPeriodLength(), getViewportStart()),
   );
 
   // First visible day index into the rendered strip (0 … dayCount-periodLength).
@@ -243,8 +246,29 @@ export function useCalendarStrip(): CalendarStrip {
   // gesture handler may still be holding from an earlier render.
   const visibleStartIdxRef = useRef(visibleStartIdx);
   const colWRef = useRef(colW);
+  const windowStartRef = useRef(windowStart);
   visibleStartIdxRef.current = visibleStartIdx;
   colWRef.current = colW;
+  windowStartRef.current = windowStart;
+
+  /**
+   * Persist the day the strip has settled on, so a refresh or a reroute lands
+   * on the same period. Called only at rest (jump, period shift, gesture
+   * release): persisting mid-swipe would point background sync at a window the
+   * page is not displaying.
+   */
+  const persistSettledViewport = useCallback(() => {
+    // Width from the ref, like `flushPendingRepark`: a resize that landed
+    // during a settle tween reparked at the current width, so the day must be
+    // derived with that same width, not the render's older `colW`.
+    const idx = computeVisibleStartIndex(
+      stripXRef.current,
+      colWRef.current,
+      dayCount,
+      periodLength,
+    );
+    setViewportStart(addDays(startOfDay(windowStartRef.current), idx));
+  }, [dayCount, periodLength]);
 
   // ── Strip lock ownership ──────────────────────────────────────────────
   // Owners (drag / pinch / swipe / wheel) that move the strip themselves
@@ -467,9 +491,11 @@ export function useCalendarStrip(): CalendarStrip {
         if (!reparked && (reason === 'drag' || reason === 'pinch')) {
           alignStripToColumn();
         }
+        // The strip is at rest: remember the day for a refresh / reroute.
+        persistSettledViewport();
       }
     },
-    [alignStripToColumn, flushPendingRepark],
+    [alignStripToColumn, flushPendingRepark, persistSettledViewport],
   );
 
   /**
@@ -891,6 +917,9 @@ export function useCalendarStrip(): CalendarStrip {
       const origin = addDays(startOfDay(firstVisible), -STRIP_OVERSCAN);
       setWindowStart(origin);
       setVisibleStartIdx(STRIP_OVERSCAN);
+      // The target day is known now, before the park: record it so a refresh or
+      // reroute returns to this period (and background sync warms this window).
+      setViewportStart(firstVisible);
       // Layout effect parks the strip at overscan once colW is known.
       pendingParkRef.current = true;
       setScrollNonce((n) => n + 1);
@@ -906,8 +935,9 @@ export function useCalendarStrip(): CalendarStrip {
       // `setStripX` clamps at both edges, the way the swipe does: the published
       // index has to be where the strip can actually land.
       setStripX(stripXRef.current + deltaPeriods * periodLength * colW);
+      persistSettledViewport();
     },
-    [colW, periodLength, setStripX],
+    [colW, periodLength, persistSettledViewport, setStripX],
   );
 
   /** Drag autoscroll: nudge the strip sideways, clamped at both edges. */
@@ -920,14 +950,15 @@ export function useCalendarStrip(): CalendarStrip {
   );
 
   const goToToday = useCallback(() => {
-    jumpToVisibleStart(fitPeriodStart(new Date(), periodLength), true);
+    jumpToVisibleStart(periodStartContaining(new Date(), periodLength), true);
   }, [jumpToVisibleStart, periodLength]);
 
   const goToDate = useCallback(
     (date: Date) => {
-      // fitPeriodStart Monday-snaps for 5–7 day views; shorter views land on the day.
+      // Monday-snaps for 5–7 day views, but never past the requested day: a
+      // Sunday in a 5/6-day period slides the start forward so it stays visible.
       jumpToVisibleStart(
-        fitPeriodStart(date, periodLength),
+        periodStartContaining(date, periodLength),
         isSameDay(date, today),
       );
     },
@@ -937,18 +968,21 @@ export function useCalendarStrip(): CalendarStrip {
   const handlePeriodChange = useCallback(
     (n: number) => {
       const next = clampPeriodLength(n);
-      // The store persists it and wakes background sync, which retargets its
-      // events observer to initialStripRange(now, next) — a different window
-      // from the one jumped to below, which anchors on the visible day.
+      // The store persists it and wakes background sync; the jump below records
+      // the anchor day, so its landing range follows this same window.
       setPeriodLength(next);
-      const nextStart = fitPeriodStart(visibleStart, next);
-      const nextDays = Array.from({ length: next }, (_, i) =>
-        addDays(nextStart, i),
-      );
-      const containsToday = nextDays.some((d) => isSameDay(d, today));
-      jumpToVisibleStart(nextStart, containsToday);
+      // Keep the day the user is anchored on visible, and never shrink today
+      // away: 7 → 5/6 on a Sunday must not drop the Sunday off the right edge.
+      let nextStart = periodStartContaining(visibleStart, next);
+      if (
+        periodContainsDate(visibleStart, periodLength, today) &&
+        !periodContainsDate(nextStart, next, today)
+      ) {
+        nextStart = periodStartContaining(today, next);
+      }
+      jumpToVisibleStart(nextStart, periodContainsDate(nextStart, next, today));
     },
-    [visibleStart, today, jumpToVisibleStart],
+    [visibleStart, periodLength, today, jumpToVisibleStart],
   );
 
   return {

@@ -17,7 +17,7 @@
 // rewinding the calendar through history. Tests read the offset back out of the
 // transform every registered day track carries.
 
-import { after, afterEach, before, test } from 'node:test';
+import { after, afterEach, before, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createElement,
@@ -35,7 +35,7 @@ let useCalendarStrip: typeof import('./useCalendarStrip').useCalendarStrip;
 let cleanup: () => void;
 let render: typeof import('@testing-library/react').render;
 let act: typeof import('@testing-library/react').act;
-let fitPeriodStart: typeof import('../lib/week-layout').fitPeriodStart;
+let periodStartContaining: typeof import('../lib/week-layout').periodStartContaining;
 let addDays: typeof import('../lib/week-layout').addDays;
 let STRIP_OVERSCAN: typeof import('../lib/week-layout').STRIP_OVERSCAN;
 let DAYS_PER_PERIOD: typeof import('../lib/week-layout').DAYS_PER_PERIOD;
@@ -43,6 +43,8 @@ let isSameDay: typeof import('../lib/week-layout').isSameDay;
 let colWidth: typeof import('../lib/week-layout').colWidth;
 let scrollLeftForIndex: typeof import('../lib/week-layout').scrollLeftForIndex;
 let initialStripRange: typeof import('../lib/initial-strip-range').initialStripRange;
+let formatViewportStart: typeof import('../lib/initial-strip-range').formatViewportStart;
+let VIEWPORT_START_STORAGE_KEY: string;
 let setPeriodLength: typeof import('../period-length-store').setPeriodLength;
 
 const GRID_WIDTH = 800;
@@ -53,7 +55,7 @@ before(async () => {
   render = rtl.render;
   act = rtl.act;
   const layout = await import('../lib/week-layout');
-  fitPeriodStart = layout.fitPeriodStart;
+  periodStartContaining = layout.periodStartContaining;
   addDays = layout.addDays;
   STRIP_OVERSCAN = layout.STRIP_OVERSCAN;
   DAYS_PER_PERIOD = layout.DAYS_PER_PERIOD;
@@ -62,6 +64,8 @@ before(async () => {
   scrollLeftForIndex = layout.scrollLeftForIndex;
   const stripRange = await import('../lib/initial-strip-range');
   initialStripRange = stripRange.initialStripRange;
+  formatViewportStart = stripRange.formatViewportStart;
+  VIEWPORT_START_STORAGE_KEY = stripRange.VIEWPORT_START_STORAGE_KEY;
   const store = await import('../period-length-store');
   setPeriodLength = store.setPeriodLength;
   const mod = await import('./useCalendarStrip');
@@ -70,6 +74,8 @@ before(async () => {
 
 afterEach(() => {
   cleanup();
+  // A settled move in one test must not decide the landing day of the next.
+  window.localStorage.removeItem(VIEWPORT_START_STORAGE_KEY);
 });
 
 after(() => {
@@ -258,7 +264,7 @@ function StripHarness({
   );
 }
 
-test('useCalendarStrip: after measure, visibleStart is fitPeriodStart(today), not overscan week', async () => {
+test('useCalendarStrip: after measure, visibleStart is the period containing today', async () => {
   let latest: CalendarStrip | null = null;
   // Direct reads of `latest` narrow to `null`: the callback assignment is
   // invisible to control-flow analysis. Read through a function to recover the
@@ -286,7 +292,7 @@ test('useCalendarStrip: after measure, visibleStart is fitPeriodStart(today), no
   const strip = getLatest();
   assert.ok(strip, 'harness should report strip state');
 
-  const expectedStart = fitPeriodStart(new Date(), DAYS_PER_PERIOD);
+  const expectedStart = periodStartContaining(new Date(), DAYS_PER_PERIOD);
   const overscanStart = addDays(expectedStart, -STRIP_OVERSCAN);
 
   assert.ok(
@@ -313,6 +319,140 @@ test('useCalendarStrip: after measure, visibleStart is fitPeriodStart(today), no
   assert.equal(
     readStripX(scroller!),
     scrollLeftForIndex(STRIP_OVERSCAN, measuredColW),
+  );
+});
+
+test('useCalendarStrip: mounts on the stored viewport day after a refresh', async () => {
+  const stored = new Date(2026, 6, 15); // Wed Jul 15
+  window.localStorage.setItem(VIEWPORT_START_STORAGE_KEY, '2026-07-15');
+
+  const strip = await mountParkedStrip();
+
+  assert.ok(
+    isSameDay(strip.visibleStart, stored),
+    `visibleStart should be the stored day (${stored.toDateString()}), got ${strip.visibleStart.toDateString()}`,
+  );
+  // First paint queries exactly the stored landing window, which background
+  // sync warms from the same helper.
+  assert.deepEqual(
+    strip.range,
+    initialStripRange(new Date(), strip.periodLength, stored),
+  );
+});
+
+test('useCalendarStrip: Today keeps a Sunday visible in a 5-day view', async () => {
+  // Sunday Sep 13, 2026. A Monday fit would show Sep 7–11 and hide today.
+  mock.timers.enable({ apis: ['Date'], now: new Date(2026, 8, 13, 12) });
+  try {
+    setPeriodLength(5);
+    let latest: CalendarStrip | null = null;
+    const getLatest = (): CalendarStrip | null => latest;
+    const strip = await mountParkedStrip((s) => {
+      latest = s;
+    });
+
+    // The mount itself already lands on the containing period (Wed–Sun).
+    assert.ok(
+      isSameDay(strip.visibleStart, new Date(2026, 8, 9)),
+      `expected Wed Sep 9, got ${strip.visibleStart.toDateString()}`,
+    );
+
+    // Park away from today, then Today must bring the Sunday back on screen.
+    await act(async () => {
+      strip.goToDate(new Date(2026, 8, 1));
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve());
+      });
+    });
+    await act(async () => {
+      latestStrip(getLatest).goToToday();
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve());
+      });
+    });
+
+    const after = latestStrip(getLatest);
+    assert.ok(
+      isSameDay(after.visibleStart, new Date(2026, 8, 9)),
+      `Today must land on Wed Sep 9, got ${after.visibleStart.toDateString()}`,
+    );
+    assert.ok(
+      isSameDay(addDays(after.visibleStart, 4), new Date(2026, 8, 13)),
+      'the Sunday is the last visible day',
+    );
+  } finally {
+    mock.timers.reset();
+    setPeriodLength(DAYS_PER_PERIOD);
+  }
+});
+
+test('useCalendarStrip: shrinking 7 → 5 on a Sunday keeps today visible', async () => {
+  // Sunday Sep 13, 2026. The week view shows Mon Sep 7–Sun Sep 13; dropping to
+  // 5 days must slide to Wed–Sun rather than keep the Monday anchor.
+  mock.timers.enable({ apis: ['Date'], now: new Date(2026, 8, 13, 12) });
+  try {
+    setPeriodLength(DAYS_PER_PERIOD);
+    let latest: CalendarStrip | null = null;
+    const getLatest = (): CalendarStrip | null => latest;
+    const strip = await mountParkedStrip((s) => {
+      latest = s;
+    });
+    assert.ok(isSameDay(strip.visibleStart, new Date(2026, 8, 7)));
+
+    await act(async () => {
+      strip.handlePeriodChange(5);
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve());
+      });
+    });
+
+    const after = latestStrip(getLatest);
+    assert.equal(after.periodLength, 5);
+    assert.ok(
+      isSameDay(after.visibleStart, new Date(2026, 8, 9)),
+      `expected Wed Sep 9, got ${after.visibleStart.toDateString()}`,
+    );
+    assert.ok(
+      isSameDay(addDays(after.visibleStart, 4), new Date(2026, 8, 13)),
+      'the Sunday stays the last visible day',
+    );
+  } finally {
+    mock.timers.reset();
+    setPeriodLength(DAYS_PER_PERIOD);
+  }
+});
+
+test('useCalendarStrip: a settled shift persists and the remount restores it', async () => {
+  const strip = await mountParkedStrip();
+  const target = addDays(strip.visibleStart, strip.periodLength);
+
+  await act(async () => {
+    strip.shiftPeriod(1);
+  });
+  await act(async () => {
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => resolve());
+    });
+  });
+
+  assert.equal(
+    window.localStorage.getItem(VIEWPORT_START_STORAGE_KEY),
+    formatViewportStart(target),
+    'the settled period start is written',
+  );
+
+  // Unmount and mount again, as a refresh or a reroute would.
+  cleanup();
+  const again = await mountParkedStrip();
+  assert.ok(
+    isSameDay(again.visibleStart, target),
+    `expected ${target.toDateString()}, got ${again.visibleStart.toDateString()}`,
   );
 });
 
@@ -354,7 +494,10 @@ test('useCalendarStrip: a mount scroll before the measured park does not clobber
   );
   assert.equal(readStripX(scroller!), 0, 'nothing may park before the measure');
   assert.ok(
-    isSameDay(after.visibleStart, fitPeriodStart(new Date(), DAYS_PER_PERIOD)),
+    isSameDay(
+      after.visibleStart,
+      periodStartContaining(new Date(), DAYS_PER_PERIOD),
+    ),
   );
 });
 

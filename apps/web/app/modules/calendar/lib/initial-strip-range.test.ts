@@ -7,9 +7,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   LOCAL_MIDNIGHT_SKEW_MS,
+  formatViewportStart,
   initialStripRange,
   initialStripWindowStart,
   msUntilLocalMidnight,
+  parseStoredViewportStart,
 } from './initial-strip-range';
 import {
   STRIP_OVERSCAN,
@@ -86,6 +88,49 @@ test('initialStripWindowStart: fitted period start, one overscan earlier', () =>
   );
 });
 
+test('initialStripWindowStart: a stored viewport day wins over today', () => {
+  const stored = new Date(2026, 6, 15); // Wed Jul 15
+  assert.deepEqual(
+    initialStripWindowStart(saturday, 5, stored),
+    addDays(stored, -STRIP_OVERSCAN),
+  );
+  // The hour on the stored Date is irrelevant: the window starts at midnight.
+  assert.deepEqual(
+    initialStripWindowStart(saturday, 5, new Date(2026, 6, 15, 22, 45)),
+    addDays(stored, -STRIP_OVERSCAN),
+  );
+});
+
+test('initialStripRange: a stored viewport day anchors the query window', () => {
+  const stored = new Date(2026, 6, 15);
+  const range = initialStripRange(saturday, 5, stored);
+  assert.deepEqual(new Date(range.timeMin), new Date(2026, 6, 8));
+  assert.deepEqual(new Date(range.timeMax), new Date(2026, 6, 27));
+});
+
+test('parseStoredViewportStart: round-trips a civil day, rejects junk', () => {
+  const parsed = parseStoredViewportStart('2026-10-17');
+  assert.ok(parsed, 'a well-formed day parses');
+  assert.deepEqual(parsed, new Date(2026, 9, 17));
+  assert.equal(parsed.getHours(), 0);
+  assert.equal(
+    formatViewportStart(new Date(2026, 0, 5, 23, 59)),
+    '2026-01-05',
+    'format is the local civil day, zero-padded',
+  );
+  for (const raw of [
+    null,
+    '',
+    '2026-1-5',
+    '17/10/2026',
+    'nope',
+    '2026-02-31',
+    '2026-13-01',
+  ]) {
+    assert.equal(parseStoredViewportStart(raw), null, String(raw));
+  }
+});
+
 test('initialStripRange: period 7 is a Monday-snapped 21-day window', () => {
   const range = initialStripRange(saturday, 7);
   assertIsLocalMidnight(range.timeMin);
@@ -96,11 +141,13 @@ test('initialStripRange: period 7 is a Monday-snapped 21-day window', () => {
   assert.deepEqual(new Date(range.timeMax), new Date(2026, 9, 26));
 });
 
-test('initialStripRange: period 5 keeps the Monday snap, 19 days wide', () => {
+test('initialStripRange: period 5 keeps the landing day visible', () => {
   const range = initialStripRange(saturday, 5);
   assertIsLocalMidnight(range.timeMin);
-  assert.deepEqual(new Date(range.timeMin), new Date(2026, 9, 5));
-  assert.deepEqual(new Date(range.timeMax), new Date(2026, 9, 24));
+  // Monday fit (Oct 12) ends Friday Oct 16 and would hide the Saturday, so the
+  // period slides to Tue Oct 13 → window Oct 6 … Oct 25.
+  assert.deepEqual(new Date(range.timeMin), new Date(2026, 9, 6));
+  assert.deepEqual(new Date(range.timeMax), new Date(2026, 9, 25));
 });
 
 test('initialStripRange: period 1 is day-anchored, 15 days wide', () => {

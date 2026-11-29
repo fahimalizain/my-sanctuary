@@ -247,6 +247,38 @@ export function fitPeriodStart(date: Date, periodLength: number): Date {
 }
 
 /**
+ * First day of the `periodLength`-day period that contains `date`.
+ * `fitPeriodStart` alone can put `date` past the right edge: a Monday-snapped
+ * 5-day view ends on Friday, so a Sunday "today" would be off-screen. Here the
+ * start slides forward just enough to keep the date visible (5 days on
+ * Sunday → Wednesday–Sunday).
+ */
+export function periodStartContaining(date: Date, periodLength: number): Date {
+  const n = clampPeriodLength(periodLength);
+  const start = fitPeriodStart(date, n);
+  const offsetDays = Math.round(
+    (startOfDay(date).getTime() - start.getTime()) / 86_400_000,
+  );
+  if (offsetDays < n) return start;
+  return addDays(start, offsetDays - n + 1);
+}
+
+/** Whether `date`'s civil day is one of the `periodLength` days at `start`. */
+export function periodContainsDate(
+  start: Date,
+  periodLength: number,
+  date: Date,
+): boolean {
+  const first = startOfDay(start).getTime();
+  const day = startOfDay(date).getTime();
+  const end = addDays(
+    startOfDay(start),
+    clampPeriodLength(periodLength),
+  ).getTime();
+  return day >= first && day < end;
+}
+
+/**
  * True once the grid column has a real layout width.
  * Do not use `colWidth(mainWidth) > 0` — `colWidth(0)` falls back to 16px, which
  * is enough to falsely complete the strip's initial overscan park.
