@@ -11337,7 +11337,7 @@ mod tests {
         assert_eq!(
             occurrence_on(&repos, &routine_id, "2026-08-24").id,
             monday_id,
-            "the covered Monday survived unprunded and unrefilled"
+            "the covered Monday survived unpruned and unrefilled"
         );
         assert!(
             items_of(&repos, &tuesday_id).is_empty(),
