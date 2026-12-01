@@ -999,9 +999,9 @@ test('historyScrollIntent: a keydown a widget already consumed is no gesture', (
 });
 
 test('historyScrollIntent: an UP key inside an open overlay is no gesture', () => {
-  // The overlay the key belongs to: a dropdown item being arrowed through, a
-  // button in a dialog, the reschedule popover. Its keydowns reach the window
-  // listener too, and the widget owns them.
+  // The overlay the key belongs to: a button in the task modal or the rename
+  // dialog, a day in the reschedule popover, an option in the category picker.
+  // Its keydowns reach the window listener too, and the widget owns them.
   const inMenu = fakeTarget({
     selector: OPEN_OVERLAY_SELECTOR,
     node: {},
@@ -1014,7 +1014,7 @@ test('historyScrollIntent: an UP key inside an open overlay is no gesture', () =
     );
   }
   // The overlay wins over a plain, non-editable target — both exclusions are
-  // keydown-only, so an arrow in a menu is not "an arrow on a <div>".
+  // keydown-only, so an arrow in a dialog is not "an arrow on a <div>".
   assert.equal(
     historyScrollIntent({
       type: 'keydown',

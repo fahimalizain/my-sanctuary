@@ -404,13 +404,20 @@ export const CONTENTEDITABLE_SELECTOR = '[contenteditable]';
 export const EDITABLE_HOST_SELECTOR =
   'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
 
-/** An open overlay's own chrome: a Radix `PopoverContent`/`DialogContent`
- *  carries `data-state="open"` and `role="dialog"`, and a dropdown's content
- *  carries `role="menu"`. A keydown whose target sits inside one of these
- *  belongs to that widget — the menu item being arrowed through, a button in a
- *  dialog, the reschedule popover — not to the history stream. */
-export const OPEN_OVERLAY_SELECTOR =
-  '[data-state="open"], [role="dialog"], [role="menu"]';
+/** An open overlay's own chrome, by ARIA role. `[role="dialog"]` covers every
+ *  overlay Home opens — Radix `DialogContent` and `PopoverContent` both render
+ *  it: the task modal, the rename dialog, the reschedule popover.
+ *  `[role="listbox"]` is the category picker's open panel in the task modal.
+ *  `data-state="open"` is deliberately not matched: Radix sets it on the
+ *  trigger as well as the content, so a merely-open reschedule button would
+ *  read as an overlay and swallow the paging key, and an in-stream
+ *  `Collapsible`, `Accordion` or `Tabs` carries it too. `[role="menu"]` is
+ *  absent because no menu widget ships: add the role here alongside the widget,
+ *  as for any overlay that renders outside a dialog. A keydown whose target
+ *  sits inside one of these belongs to that widget — a button in the task
+ *  modal, a day in the reschedule popover, an option in the category picker —
+ *  not to the history stream. */
+export const OPEN_OVERLAY_SELECTOR = '[role="dialog"], [role="listbox"]';
 
 const EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
 
@@ -515,13 +522,14 @@ function isInsideOpenOverlay(
  *
  *  `keydown` needs an UP key (`isHistoryScrollKey`), outside a field, outside
  *  an open overlay, and not already consumed. The last two exist because the
- *  listener sits on the window: an `ArrowUp` inside a Radix menu item, a button
- *  in a dialog or the reschedule popover (`OPEN_OVERLAY_SELECTOR`) belongs to
- *  that widget, and a key a widget already handled (`preventDefault`) is not
- *  ours either. Containment in the stream (`root.contains(event.target)`) was
- *  rejected as the overlay exclusion: it would also reject the ordinary case,
- *  where focus sits on `body` and `body` is therefore not contained by the
- *  stream — keyboard paging would stop working altogether.
+ *  listener sits on the window: an `ArrowUp` inside the task modal, the rename
+ *  dialog, the reschedule popover or the category picker
+ *  (`OPEN_OVERLAY_SELECTOR`) belongs to that widget, and a key a widget already
+ *  handled (`preventDefault`) is not ours either. Containment in the stream
+ *  (`root.contains(event.target)`) was rejected as the overlay exclusion: it
+ *  would also reject the ordinary case, where focus sits on `body` and `body`
+ *  is therefore not contained by the stream — keyboard paging would stop
+ *  working altogether.
  *
  *  `wheel` needs an upward delta; a `scroll` needs a press still held (a
  *  scrollbar drag is one press and many scrolls); a press or a touch move on
