@@ -111,7 +111,7 @@ export function SortableRoutineRow({
         <span className="text-muted-foreground/80">
           {routine.lead_days === 0
             ? 'today only'
-            : `${routine.lead_days} days ahead`}
+            : `${routine.lead_days} day${routine.lead_days === 1 ? '' : 's'} ahead`}
         </span>
         {nextDates.length > 0 && (
           <span className="text-muted-foreground/80">
