@@ -657,6 +657,7 @@ impl RoutineRepo for D1RoutineRepo {
                 D1Type::Integer(routine.estimated_minutes as i32),
                 D1Type::Text(&routine.rrule),
                 D1Type::Integer(routine.sort_order as i32),
+                D1Type::Integer(routine.lead_days as i32),
                 D1Type::Text(&now),
                 D1Type::Text(&now),
             ])
@@ -669,6 +670,7 @@ impl RoutineRepo for D1RoutineRepo {
             estimated_minutes: routine.estimated_minutes,
             rrule: routine.rrule,
             sort_order: routine.sort_order,
+            lead_days: routine.lead_days,
             created_at: now.clone(),
             updated_at: now,
             deleted_at: None,
@@ -691,6 +693,10 @@ impl RoutineRepo for D1RoutineRepo {
             Some(value) => D1Type::Integer(value as i32),
             None => D1Type::Null,
         };
+        let lead_days = match updates.lead_days {
+            Some(value) => D1Type::Integer(value as i32),
+            None => D1Type::Null,
+        };
         let now = now_rfc3339();
         let stmt = self
             .db
@@ -700,6 +706,7 @@ impl RoutineRepo for D1RoutineRepo {
                 estimated_minutes,
                 rrule,
                 sort_order,
+                lead_days,
                 D1Type::Text(&now),
                 D1Type::Text(id),
             ])

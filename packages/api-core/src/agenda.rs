@@ -2871,6 +2871,9 @@ mod tests {
                 estimated_minutes: 15,
                 rrule: rrule.to_string(),
                 sort_order,
+                // Legacy fixture value: the real column defaults to 0, but the
+                // fill assertions below cover the original 7-day horizon.
+                lead_days: 6,
                 created_at: "2026-08-18T00:00:00Z".to_string(),
                 updated_at: "2026-08-18T00:00:00Z".to_string(),
                 deleted_at: None,
@@ -2912,6 +2915,7 @@ mod tests {
                 estimated_minutes: routine.estimated_minutes,
                 rrule: routine.rrule,
                 sort_order: routine.sort_order,
+                lead_days: routine.lead_days,
                 created_at: "2026-08-18T00:00:00Z".to_string(),
                 updated_at: "2026-08-18T00:00:00Z".to_string(),
                 deleted_at: None,
@@ -2946,6 +2950,9 @@ mod tests {
             }
             if let Some(sort_order) = updates.sort_order {
                 row.sort_order = sort_order;
+            }
+            if let Some(lead_days) = updates.lead_days {
+                row.lead_days = lead_days;
             }
             row.updated_at = "2026-08-18T01:00:00Z".to_string();
             Ok(Some(row.clone()))
@@ -9687,6 +9694,7 @@ mod tests {
                 title: title.to_string(),
                 estimated_minutes: None,
                 rrule: rrule.to_string(),
+                lead_days: None,
             },
             &repos.occurrences,
             &repos.agenda,

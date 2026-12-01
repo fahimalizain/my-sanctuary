@@ -135,6 +135,8 @@ pub struct RoutineView {
     /// The two-line recurrence blob (`DTSTART:` line + `RRULE:` line).
     pub rrule: String,
     pub sort_order: i64,
+    /// Civil days after today for which the fill materializes occurrences.
+    pub lead_days: i64,
     /// RFC 3339 instant.
     pub created_at: String,
     /// RFC 3339 instant.
@@ -393,6 +395,7 @@ pub async fn create_routine(
             estimated_minutes,
             rrule: input.rrule.trim().to_string(),
             sort_order: append_rank(max),
+            lead_days: input.lead_days.unwrap_or(0),
         })
         .await?;
     // The horizon is materialized here, not on a read: fill the new routine's
@@ -903,6 +906,7 @@ fn to_view(routine: &Routine, taxonomy: &Taxonomy) -> RoutineView {
         estimated_minutes: routine.estimated_minutes,
         rrule: routine.rrule.clone(),
         sort_order: routine.sort_order,
+        lead_days: routine.lead_days,
         created_at: routine.created_at.clone(),
         updated_at: routine.updated_at.clone(),
         category,
@@ -967,6 +971,7 @@ mod tests {
                 estimated_minutes: 15,
                 rrule: rrule.to_string(),
                 sort_order,
+                lead_days: 6,
                 created_at: "2026-08-18T00:00:00Z".to_string(),
                 updated_at: "2026-08-18T00:00:00Z".to_string(),
                 deleted_at: None,
@@ -1009,6 +1014,7 @@ mod tests {
                 estimated_minutes: routine.estimated_minutes,
                 rrule: routine.rrule,
                 sort_order: routine.sort_order,
+                lead_days: routine.lead_days,
                 created_at: "2026-08-18T00:00:00Z".to_string(),
                 updated_at: "2026-08-18T00:00:00Z".to_string(),
                 deleted_at: None,
@@ -1020,6 +1026,7 @@ mod tests {
                 estimated_minutes: row.estimated_minutes,
                 rrule: row.rrule.clone(),
                 sort_order: row.sort_order,
+                lead_days: row.lead_days,
             });
             self.stored.lock().unwrap().push(row.clone());
             Ok(row)
@@ -1048,6 +1055,9 @@ mod tests {
             }
             if let Some(sort_order) = updates.sort_order {
                 row.sort_order = sort_order;
+            }
+            if let Some(lead_days) = updates.lead_days {
+                row.lead_days = lead_days;
             }
             row.updated_at = "2026-08-18T01:00:00Z".to_string();
             Ok(Some(row.clone()))
@@ -2156,6 +2166,7 @@ mod tests {
             title: title.to_string(),
             estimated_minutes: None,
             rrule: rrule.to_string(),
+            lead_days: None,
         }
     }
 
@@ -2264,6 +2275,7 @@ mod tests {
                 title: "Salat".to_string(),
                 estimated_minutes: Some(10),
                 rrule: blob("2026-01-01T05:30:00", "FREQ=DAILY"),
+                lead_days: None,
             },
             &repos.occurrences,
             &repos.agenda,

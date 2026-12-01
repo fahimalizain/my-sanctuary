@@ -615,6 +615,12 @@ pub struct Routine {
     /// Per-user standing rank (agenda seeding order). Not unique per title —
     /// titles are not unique either.
     pub sort_order: i64,
+    /// Number of civil days after today for which the fill materializes this
+    /// routine's occurrences; `0` = today only. A *creation* rule — rows
+    /// already materialized outside the window survive (they drain on the next
+    /// save of the routine).
+    #[serde(default)]
+    pub lead_days: i64,
     /// RFC 3339 instant.
     pub created_at: String,
     /// RFC 3339 instant.
@@ -637,6 +643,8 @@ pub struct NewRoutine {
     /// Standing rank; `create_routine` passes the append rank
     /// (`max(sort_order)+1`, or 0 when the pile is empty).
     pub sort_order: i64,
+    /// How many civil days ahead of today the fill materializes occurrences.
+    pub lead_days: i64,
 }
 
 /// Request body for `POST /api/routines`. `estimated_minutes` defaults to 15
@@ -649,6 +657,9 @@ pub struct NewRoutineInput {
     /// The two-line recurrence blob (`DTSTART:` line + `RRULE:` line),
     /// validated on create.
     pub rrule: String,
+    /// Defaults to `0` (today only) server-side.
+    #[serde(default)]
+    pub lead_days: Option<i64>,
 }
 
 /// Update input for [`crate::repo::RoutineRepo::update`] (`PATCH
@@ -662,6 +673,7 @@ pub struct UpdateRoutine {
     /// The two-line recurrence blob (`DTSTART:` line + `RRULE:` line).
     pub rrule: Option<String>,
     pub sort_order: Option<i64>,
+    pub lead_days: Option<i64>,
 }
 
 /// One local-date instance of a routine (ADR 0004), as stored in
