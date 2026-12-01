@@ -620,10 +620,12 @@ pub async fn get_agenda(
 ///
 /// Both omitted → the **default read** (ADR 0007): `from = anchor_date`, `to
 /// = today + MAX_LEAD_DAYS` civil days, with **no 31-day cap** on that span
-/// (the anchor is always `<= today`, so `from <= to`). The end is
-/// also the routine planning horizon: the fill never materializes further
-/// ahead than `today + MAX_LEAD_DAYS`, and 30 keeps the forward window at the
-/// 31 inclusive days a client may request explicitly.
+/// (the anchor is always `<= today`, so `from <= to`; pinned by
+/// `get_agenda_default_window_runs_back_to_the_anchor_with_no_31_day_cap`).
+/// The end is also the routine planning horizon because both name the same
+/// constant. 30 is a product decision (a month, opt-in per routine), not a
+/// derivation — the 31-day explicit-window span cannot bound it, because an
+/// explicit window is history only.
 /// Both present → a **history** window: the reversed-pair and span checks run
 /// on the **requested** dates, before the clamp, so an overlong window that
 /// also sticks out past the anchor still reports the span error; `to` is then

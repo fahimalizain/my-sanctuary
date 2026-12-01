@@ -15,12 +15,14 @@
 //!   a **creation** rule, never "exists iff": rows already materialized
 //!   outside a routine's window outlive it by design — the fill never deletes
 //!   them; they drain when a save carries `lead_days`, or on a later prune.
-//! - [`MAX_LEAD_DAYS`] is the **planning horizon**, not a mirror of Home's
-//!   read: Home's default read ends at `today + MAX_LEAD_DAYS`, and 30 keeps
-//!   that forward window at 31 inclusive civil days — the widest window a
-//!   client may request explicitly — so the fill materializes exactly the
-//!   span Home can read. [`OCCURRENCE_HORIZON_DAYS`] is the inclusive
-//!   civil-day count derived from it (`MAX_LEAD_DAYS + 1`).
+//! - [`MAX_LEAD_DAYS`] is the **planning horizon**: the furthest day the fill
+//!   may materialize, capped because `lead_days` is opt-in per routine
+//!   (default 0) and one hand-edited row must not paint an arbitrarily long
+//!   forward run. 30 is a product decision — a month — not a derivation, and it
+//!   mirrors no other limit. Home's default read ends there because both name
+//!   the same constant. [`OCCURRENCE_HORIZON_DAYS`] is the inclusive civil-day
+//!   count derived from it (`MAX_LEAD_DAYS + 1`); its equality with the
+//!   explicit-window span is a coincidence, not a coupling.
 //! - Nothing is ever written before today: a routine whose DTSTART lies in the
 //!   past is not backfilled into the past — only the horizon dates its rule
 //!   actually covers.
@@ -66,9 +68,12 @@ use crate::tasks::{
 
 /// The routine planning horizon: the fill never materializes an occurrence
 /// further ahead than `today + MAX_LEAD_DAYS`, and Home's default read ends
-/// there. 30 keeps that forward window at 31 inclusive civil days
-/// ([`OCCURRENCE_HORIZON_DAYS`]), the widest window a client may request
-/// explicitly — so the horizon is exactly as wide as Home can ever read.
+/// there. 30 is a product decision — a month is the planning unit — not a
+/// derivation: `lead_days` is opt-in per routine (default 0), so the cap only
+/// bounds what the fill may honour. [`OCCURRENCE_HORIZON_DAYS`] is the
+/// inclusive civil-day count (`MAX_LEAD_DAYS + 1`); its equality with the
+/// explicit-window span is a coincidence — explicit windows are history only,
+/// and the default read has no span cap.
 pub const MAX_LEAD_DAYS: i64 = 30;
 /// Inclusive civil days the fill can materialize: today … today+MAX_LEAD_DAYS.
 pub const OCCURRENCE_HORIZON_DAYS: i64 = MAX_LEAD_DAYS + 1;

@@ -58,18 +58,29 @@ the fill. They outlive the window by design and drain when a save carries
 `MAX_LEAD_DAYS = 30` is the primary constant, in `api_core::agenda_fill` — not
 a bound borrowed from the read, but the **planning horizon**: the furthest day
 the fill will materialize a routine on, and therefore the furthest day Home
-shows. The default read's end derives from it (`resolve_window` answers
-both-omitted with `anchor_date … today + MAX_LEAD_DAYS`), and so do the rule
-reconcile, the delete prune and the lead prune — each names `MAX_LEAD_DAYS`
-rather than a literal of its own, so the coupling is structural, not numbers
-that happen to agree. 30 keeps the forward window at **31 inclusive civil
-days** (`OCCURRENCE_HORIZON_DAYS = MAX_LEAD_DAYS + 1`, derived), which is
-exactly the widest span a client may request as an explicit window:
-`resolve_window` 400s above 31 inclusive days. The horizon is therefore as wide
-as Home's forward window can ever be, and no wider. The web keeps **one** copy
-of the number, `apps/web/app/modules/routines/lead-days.ts`; the form's
-validation, its `max` attribute and its helper copy all read that constant
-rather than repeating it.
+shows. 30 is a product decision: **a month is the planning unit**, and because
+`lead_days` is **opt-in per routine** (default 0), the cap's job is to bound
+**what the fill may honour** — one ambitious or hand-edited row can never paint
+an arbitrarily long forward run. It is not derived from, and does not mirror,
+any other limit.
+
+The default read's end derives from it (`resolve_window` answers both-omitted
+with `anchor_date … today + MAX_LEAD_DAYS`), and so do the rule reconcile, the
+delete prune and the lead prune — each names `MAX_LEAD_DAYS` rather than a
+literal of its own, so the coupling is structural, not numbers that happen to
+agree. `OCCURRENCE_HORIZON_DAYS = MAX_LEAD_DAYS + 1` — the 31 inclusive civil
+days at the cap — is just that `+1`: a count, not a second decision. Its
+equality with the 31-day explicit-window span is a **coincidence**, not a
+derivation: an explicit window is history only (`resolve_window` clamps `to` to
+`anchor_date - 1`), and the default read — the only forward read — has no span
+cap at all, pinned by
+`get_agenda_default_window_runs_back_to_the_anchor_with_no_31_day_cap`. Do not
+derive either bound from the other; a reader who notices the two 31s should
+leave both alone.
+
+The web keeps **one** copy of the number,
+`apps/web/app/modules/routines/lead-days.ts`; the form's validation, its `max`
+attribute and its helper copy all read that constant rather than repeating it.
 
 ### The fill
 
