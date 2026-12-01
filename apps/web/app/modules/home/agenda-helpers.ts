@@ -407,7 +407,9 @@ export const EDITABLE_HOST_SELECTOR =
 /** An open overlay's own chrome, by ARIA role. `[role="dialog"]` covers every
  *  overlay Home opens — Radix `DialogContent` and `PopoverContent` both render
  *  it: the task modal, the rename dialog, the reschedule popover.
- *  `[role="listbox"]` is the category picker's open panel in the task modal.
+ *  `[role="listbox"]` is the category picker's open panel, which already sits
+ *  inside the task modal's dialog; it is matched on its own in case the picker
+ *  is ever reused outside that dialog or portaled.
  *  `data-state="open"` is deliberately not matched: Radix sets it on the
  *  trigger as well as the content, so a merely-open reschedule button would
  *  read as an overlay and swallow the paging key, and an in-stream
@@ -520,8 +522,9 @@ function isInsideOpenOverlay(
  *  notably the editable-target exclusion that keeps ArrowUp in the routine
  *  form's Days-ahead field from paging history.
  *
- *  `keydown` needs an UP key (`isHistoryScrollKey`), outside a field, outside
- *  an open overlay, and not already consumed. The last two exist because the
+ *  `keydown` needs an UP key (`isHistoryScrollKey`), outside an editable
+ *  target, outside an open overlay, and not already consumed. The last two
+ *  exist because the
  *  listener sits on the window: an `ArrowUp` inside the task modal, the rename
  *  dialog, the reschedule popover or the category picker
  *  (`OPEN_OVERLAY_SELECTOR`) belongs to that widget, and a key a widget already

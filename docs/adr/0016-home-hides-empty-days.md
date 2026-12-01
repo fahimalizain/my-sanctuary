@@ -96,7 +96,8 @@ request per settle. Automatic paging is therefore bounded to **one page per
 sentinel-intersection change**: `noteHistoryIntersection` resets the budget only
 when `intersecting` actually flips, `mayAutoLoadHistory` refuses a second
 automatic page, and `recordHistoryAutoPage` spends the budget. Which input
-counts as deliberate is `historyScrollIntent`'s call, applied in two steps. Our
+counts as deliberate is `historyScrollIntent`'s call, narrowed further by the
+mechanisms below. Our
 own `scrollTop` writes are dropped **by value**: a write site records a position
 only when its write actually moved `scrollTop` — a write the browser clamps to
 where the container already was dispatches no `scroll` event at all, so it
