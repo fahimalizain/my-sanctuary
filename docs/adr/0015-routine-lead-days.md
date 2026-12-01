@@ -146,7 +146,8 @@ These are decisions, not bugs:
    its next rule date. The user asked for a one-day window; the window is
    honest.
 2. The migration itself writes nothing, so a routine that is never re-saved
-   keeps its legacy rows draining for up to `MAX_LEAD_DAYS` days.
+   keeps its legacy rows draining for up to 6 days (the pre-0015
+   `today … today + 6` window).
 3. A missed `*/15` tick at lead 0 never backfills, because the fill never
    writes the past. That day simply has no occurrence.
 

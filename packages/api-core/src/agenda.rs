@@ -5249,17 +5249,36 @@ mod tests {
         assert_eq!(response.today, "2026-08-23");
         assert_eq!(response.anchor_date, "2026-06-01");
         assert_eq!(response.from, "2026-06-01");
+        let expected_to = add_civil_days("2026-08-23", MAX_LEAD_DAYS).unwrap();
         assert_eq!(
-            response.to,
-            add_civil_days("2026-08-23", MAX_LEAD_DAYS).unwrap(),
+            response.to, expected_to,
             "today + MAX_LEAD_DAYS, not anchor + MAX_LEAD_DAYS"
         );
+
+        // The explicit-window span rule's own bound (`resolve_window`): 30
+        // day-differences, 31 inclusive days. A literal here on purpose — ADR
+        // 0015 says that cap and the lead horizon only coincide, so spelling
+        // `MAX_LEAD_DAYS` in this comparison would re-assert a derivation that
+        // does not exist.
+        const EXPLICIT_WINDOW_SPAN_BOUND_DAYS: i64 = 30;
+
+        // The width is the anchor's whole age plus the lead horizon, never a
+        // fixed constant: `from` is the anchor and `to` is `today +
+        // MAX_LEAD_DAYS`.
         let span_days = civil_date(&response.to)
             .unwrap()
             .signed_duration_since(civil_date(&response.from).unwrap())
             .num_days();
+        let expected_span_days = civil_date(&expected_to)
+            .unwrap()
+            .signed_duration_since(civil_date(&response.from).unwrap())
+            .num_days();
+        assert_eq!(
+            span_days, expected_span_days,
+            "the anchor's whole age plus the lead horizon"
+        );
         assert!(
-            span_days > MAX_LEAD_DAYS,
+            span_days > EXPLICIT_WINDOW_SPAN_BOUND_DAYS,
             "the default window has no 31-day cap"
         );
         assert_eq!(

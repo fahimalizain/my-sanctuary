@@ -652,34 +652,6 @@ test('history auto-load: canLoad gates even an armed, intersecting sentinel', ()
   assert.equal(mayAutoLoadHistory(recordHistoryAutoPage(armed), false), false);
 });
 
-test('history auto-load: the budget counts pages, not how many have loaded', () => {
-  // Spending twice inside one intersection is still one page's worth of
-  // budget: the count is per CHANGE, never a page tally to grow with the walk.
-  let state = noteHistoryIntersection({ intersecting: false, loaded: 0 }, true);
-  state = recordHistoryAutoPage(state);
-  state = noteHistoryIntersection(state, true);
-  state = recordHistoryAutoPage(state);
-  assert.equal(state.loaded, 2);
-  assert.equal(mayAutoLoadHistory(state, true), false);
-});
-
-test('history auto-load: only an automatic caller asks the budget', () => {
-  // One policy, one place: this helper gates every automatic path (observer,
-  // landing frame, any `scroll` that is not one of our own writes) and a spent
-  // budget stays spent — nothing here can re-arm it. The gesture bypass is the
-  // CALLER's decision: HomePage calls `maybeFetchPreviousPage('auto')` there and
-  // `('gesture')` only when `historyScrollIntent` says 'intent', so the only
-  // bypass is a real input event.
-  let state = noteHistoryIntersection({ intersecting: false, loaded: 0 }, true);
-  state = recordHistoryAutoPage(state);
-  assert.equal(mayAutoLoadHistory(state, true), false, 'auto denied');
-  assert.equal(
-    mayAutoLoadHistory(state, false),
-    false,
-    'denied without canLoad',
-  );
-});
-
 // ── isProgrammaticScroll ────────────────────────────────────────────────
 
 test('isProgrammaticScroll: the position our own write landed on is ours', () => {

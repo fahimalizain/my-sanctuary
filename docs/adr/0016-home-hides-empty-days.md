@@ -38,17 +38,24 @@ missing from the spine stays absent) and never reorders.
 
 ### The spine holds every loaded day
 
-The day spine (`days`) stays the source of truth for everything that must react
-to a day being loaded rather than painted:
+The spine (`days`) holds every loaded day, painted or not, and each reader asks
+it a different question:
 
-- the one-time anchor landing scroll,
-- the today-visibility observer behind the floating Today button,
-- the Today button itself,
-- and the history prepend-height correction.
+- the render walks it through `visibleAgendaDays`, which only filters: it never
+  reorders and never adds a day the spine does not hold;
+- the one-time anchor landing scroll reads it only as "has the read committed
+  at all" (`days.length > 0`), then queries the painted anchor element by id;
+- the today-visibility observer and the Today button re-run when the spine
+  changes, but find their target by querying the painted element's id: a day
+  that is loaded and hidden is not in the DOM, which is exactly why today's
+  absence reads as "not visible";
+- the history prepend-height correction does not read the spine at all — it
+  keys on the history pages' geometry (`historyPages`, `historyOldestFrom`, and
+  `scrollHeight` captured before and after).
 
 An empty day is loaded and unpainted at the same time. Collapsing the spine to
-the painted list would tie each of those four to whether a day happens to hold
-a row — the wrong question for all of them.
+the painted list would tie every one of those cases to whether a day happens to
+hold a row — the wrong question for all of them.
 
 ### What stays reachable, and why
 
