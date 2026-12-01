@@ -97,21 +97,32 @@ sentinel-intersection change**: `noteHistoryIntersection` resets the budget only
 when `intersecting` actually flips, `mayAutoLoadHistory` refuses a second
 automatic page, and `recordHistoryAutoPage` spends the budget. Which input
 counts as deliberate is `historyScrollIntent`'s call, applied in two steps. Our
-own `scrollTop` writes are dropped **by value**: `isProgrammaticScroll` matches
-the event's position against the one the browser actually landed on, so a
-compensation write is never intent, even mid-drag. A press is a **held state**,
-not an event: `pointerHeldRef` opens on `pointerdown`/`mousedown` and
-`clearPointerHold` closes it on `pointerup`, `pointercancel`, `mouseup`, a
-window `blur`, `document.hidden`, and `onDragStart` — so an in-progress press or
-scrollbar drag spends no budget while it is held, and one press walks as many
-pages as it scrolls. That holds only where the engine delivers the press to the
-element: some engines hand native scrollbar presses to the compositor, so no
-`pointerdown`/`mousedown` reaches the element and that drag's scrolls are
-budgeted like any other scroll. An upward `wheel`, a `touchmove`, and an UP key
-(`ArrowUp`, `PageUp`, `Home`) outside a field are intent; everything else —
-momentum after release, an animated `scrollIntoView` — is budgeted to one page
-per intersection change. The walk still stops at `earliest_date` via
-`previousHistoryWindow`.
+own `scrollTop` writes are dropped **by value**: a write site records a position
+only when its write actually moved `scrollTop` — a write the browser clamps to
+where the container already was dispatches no `scroll` event at all, so it
+records nothing — and `isProgrammaticScroll` drops any event reporting that
+recorded position within a pixel. A compensation write is never intent, even
+mid-drag. A press is a **held state**, not an event: `pointerHeldRef` opens on
+`pointerdown`/`mousedown` and `clearPointerHold` closes it on `pointerup`,
+`pointercancel`, `mouseup`, a window `blur`, `document.hidden`, and
+`onDragStart` — so an in-progress press or scrollbar drag spends no budget while
+it is held, and one press walks as many pages as it scrolls. That holds only
+where the engine delivers the press to the element: some engines hand native
+scrollbar presses to the compositor, so no `pointerdown`/`mousedown` reaches the
+element and that drag's scrolls are budgeted like any other scroll. An upward
+`wheel`, a `touchmove`, and an UP key (`ArrowUp`, `PageUp`, `Home`) outside an
+editable target, outside an open overlay, and not already consumed by a widget
+(`defaultPrevented`) are intent; everything else — momentum after release, an
+animated `scrollIntoView` — is budgeted to one page per intersection change. The
+overlay exclusion is by role (`OPEN_OVERLAY_SELECTOR`: `[role="dialog"]`,
+`[role="listbox"]`), because the window listener also hears keys aimed at the
+task modal, the rename dialog, the reschedule popover and the category picker.
+A click's two events start one page, not two: `pointerdown` and `mousedown`
+dispatch in the same task, so `isFetchingOlderHistory` — rendered state — is
+still false when the second asks, and `historyStartInFlightRef` is the
+synchronous gate ahead of it, cleared when the eager fetch settles and, for the
+enable path, once the `historyEnabled` flip has rendered. The walk still stops
+at `earliest_date` via `previousHistoryWindow`.
 
 ## Accepted costs
 

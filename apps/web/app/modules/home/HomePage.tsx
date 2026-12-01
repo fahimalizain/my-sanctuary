@@ -1899,7 +1899,8 @@ export function HomePage() {
    *  of our own writes — and spends the one-page-per-intersection-change budget
    *  in `autoLoadRef`. `'gesture'` is a real input event (`historyScrollIntent`
    *  says which: an upward wheel, a touch move, a press on the container, an UP
-   *  key outside a field) and is the only path that skips the budget; the
+   *  key outside an editable target — outside an open overlay, and not already
+   *  consumed by a widget) and is the only path that skips the budget; the
    *  scroll gate above still applies. */
   const maybeFetchPreviousPage = useCallback(
     (mode: 'auto' | 'gesture' = 'auto'): boolean => {
