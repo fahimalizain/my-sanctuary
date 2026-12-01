@@ -87,7 +87,7 @@ structural, not two numbers that happen to agree.
 ### The refill
 
 After the save, the horizon is refilled when the rule changed **or**
-`lead_days` was present. That refill still starts at **tomorrow**: an edit never
+`lead_days` changed. That refill still starts at **tomorrow**: an edit never
 adds an occurrence or agenda row on today; the `*/15` tick owns today. A grown
 lead therefore materializes `tomorrow … today + lead_days` at once.
 

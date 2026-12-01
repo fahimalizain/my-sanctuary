@@ -478,7 +478,7 @@ pub async fn create_routine(
 ///   empty at `lead_days == MAX_LEAD_DAYS`. A failure here leaves the old
 ///   `lead_days` stored, so the retried save prunes the same window again.
 /// - After the save the horizon is refilled **when the rule changed or
-///   `lead_days` is present**, for **tomorrow through today+6**
+///   `lead_days` changed**, for **tomorrow through today+6**
 ///   (`include_today: false`): the edit never adds an occurrence or agenda row
 ///   on today; the next `*/15` cron tick fills today if the rule covers it. A
 ///   grown lead therefore materializes `tomorrow … today + lead_days` at once.
