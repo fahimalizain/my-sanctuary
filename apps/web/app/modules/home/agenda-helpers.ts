@@ -29,7 +29,8 @@ export const BACKLOG_DROPPABLE_ID = 'backlog';
  *  never the sentinel date: a day header at 2076 would be a future droppable
  *  and the API would 400 the reschedule it implies. */
 export const PLANNED_DROPPABLE_ID = 'planned';
-/** A dated stretch group inside the Backlog (past today+6 … today+10y−1). */
+/** A dated stretch group inside the Backlog (past `today + MAX_LEAD_DAYS` …
+ *  today+10y−1). */
 export const BACKLOG_DAY_ID_PREFIX = 'backlog-day-';
 
 const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -223,10 +224,11 @@ export function streamBounds(
 }
 
 /** The next history window to request (ADR 0007): the default read ends at
- *  `today+6` and every history page sits strictly before the anchor, so this
- *  is the ONE read that pages BACK. The window is 7 inclusive days ending the
- *  day before the oldest loaded date, capped so `from` never falls before
- *  `earliest_date`, and `undefined` says there is nothing older to ask for.
+ *  `today + MAX_LEAD_DAYS` and every history page sits strictly before the
+ *  anchor, so this is the ONE read that pages BACK. The window is 7 inclusive
+ *  days ending the day before the oldest loaded date, capped so `from` never
+ *  falls before `earliest_date`, and `undefined` says there is nothing older to
+ *  ask for.
  *  A gap between the oldest loaded page and the anchor is filled FIRST: the
  *  window then ends on the anchor's eve.
  *  The result always has `to < anchor_date`: the server no longer rejects a

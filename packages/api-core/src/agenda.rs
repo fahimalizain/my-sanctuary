@@ -14,8 +14,8 @@
 //! - `GET /api/agenda?from=&to=` is a **pure range read** of the infinite day
 //!   stream (slice 1 of the agenda revamp): it ensures no occurrence and
 //!   writes no agenda row, even when living routines' rules cover the window.
-//!   Both bounds omitted reads `anchor_date … today + MAX_LEAD_DAYS` (today+30)
-//!   — with **no 31-day cap** on that span — where `anchor_date` is the oldest
+//!   Both bounds omitted reads `anchor_date … today + MAX_LEAD_DAYS` — with
+//!   **no 31-day cap** on that span — where `anchor_date` is the oldest
 //!   past date holding a pending item, else today, plus the `backlog` array
 //!   holding every row past that same stream end
 //!   (ADR 0007, amended by ADR 0010: dated rows in stream order, then the
@@ -384,8 +384,8 @@ pub(crate) async fn user_today(
 ///
 /// Window resolution (trim first; empty/whitespace counts as omitted):
 /// - both omitted → the **default read** (ADR 0007, amended by ADR 0010):
-///   `from = anchor_date`, `to = today + MAX_LEAD_DAYS` civil days (today+30),
-///   with **no 31-day cap** — the window runs back to the anchor even when
+///   `from = anchor_date`, `to = today + MAX_LEAD_DAYS` civil days, with **no
+///   31-day cap** — the window runs back to the anchor even when
 ///   that is more than 31 days. `backlog` carries the rows past the stream end
 ///   in three stretches:
 ///   dated rows (`local_date < today+10y`) in stream order, then `PLANNED`
@@ -619,8 +619,8 @@ pub async fn get_agenda(
 /// `to >= from`, and at most 31 inclusive days.
 ///
 /// Both omitted → the **default read** (ADR 0007): `from = anchor_date`, `to
-/// = today + MAX_LEAD_DAYS` civil days (today+30), with **no 31-day cap** on
-/// that span (the anchor is always `<= today`, so `from <= to`). The end is
+/// = today + MAX_LEAD_DAYS` civil days, with **no 31-day cap** on that span
+/// (the anchor is always `<= today`, so `from <= to`). The end is
 /// also the routine planning horizon: the fill never materializes further
 /// ahead than `today + MAX_LEAD_DAYS`, and 30 keeps the forward window at the
 /// 31 inclusive days a client may request explicitly.
@@ -11307,9 +11307,9 @@ mod tests {
 
     /// A `lead_days == MAX_LEAD_DAYS` save inverts the prune window (from
     /// `MAX_LEAD_DAYS + 1` days ahead back to `MAX_LEAD_DAYS` days ahead, i.e.
-    /// `today+31 … today+30`), so it must leave the stored set alone: no delete
-    /// and no re-insert. Created at the cap so a prune with any non-empty
-    /// window would show up.
+    /// `today + MAX_LEAD_DAYS + 1` … `today + MAX_LEAD_DAYS`), so it must
+    /// leave the stored set alone: no delete and no re-insert. Created at the
+    /// cap so a prune with any non-empty window would show up.
     #[test]
     fn update_lead_days_to_the_cap_keeps_every_stored_row() {
         let repos = repos();

@@ -26,8 +26,8 @@ import {
 // slice 6), so a library refetch can never drop today:
 //
 //  - `useAgendaCurrent` is the server's default read (no query at all, so the
-//    browser never computes today): `anchor_date … today+6` plus the `backlog`
-//    array. A plain query — nothing about it depends on paging.
+//    browser never computes today): `anchor_date … today + MAX_LEAD_DAYS` plus
+//    the `backlog` array. A plain query — nothing about it depends on paging.
 //  - `useAgendaHistory` is the walk back behind the anchor, one 7-day window
 //    per page, keyed by the anchor it walks behind. Page 0 is the anchor's eve
 //    week (`historyPageZero`) and `getNextPageParam` APPENDS older weeks, so
@@ -41,7 +41,8 @@ import {
 // `cancelAgendaQuery` protects them from an in-flight refetch — there is no
 // per-date key.
 
-/** Home's default read: `anchor_date … today+6` plus the whole backlog. */
+/** Home's default read: `anchor_date … today + MAX_LEAD_DAYS` plus the whole
+ *  backlog. */
 export function agendaCurrentQueryOptions() {
   return queryOptions({
     queryKey: queryKeys.agenda.current(),

@@ -42,10 +42,10 @@ export const queryKeys = {
   agenda: {
     all: ['agenda'] as const,
     // Home's two reads (ADR 0004 amendment, ADR 0007): the default window
-    // (`anchor_date … today + 6` plus the backlog) and the history walk keyed
-    // by the anchor it walks behind. `agenda.all` stays the prefix of both, so
-    // one invalidation refetches today together with every loaded history
-    // week.
+    // (`anchor_date … today + MAX_LEAD_DAYS` plus the backlog) and the history
+    // walk keyed by the anchor it walks behind. `agenda.all` stays the prefix
+    // of both, so one invalidation refetches today together with every loaded
+    // history week.
     current: () => [...queryKeys.agenda.all, 'current'] as const,
     history: (anchor: string) =>
       [...queryKeys.agenda.all, 'history', anchor] as const,

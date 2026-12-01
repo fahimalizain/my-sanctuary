@@ -28,9 +28,9 @@
 //! - Create fills the new routine's own window: today … `today + lead_days`
 //!   (`lead_days` defaults to 0). A validation 400 still writes nothing.
 //! - Delete is SOFT; it then hard-deletes this routine's **untouched** rows
-//!   from **tomorrow through today + MAX_LEAD_DAYS** (today+30) with their
-//!   agenda items. Untouched means still `pending`, no title override, no
-//!   Google chip, and not rescheduled. Today's and past rows always stay — the
+//!   from **tomorrow through today + MAX_LEAD_DAYS** with their agenda items.
+//!   Untouched means still `pending`, no title override, no Google chip, and
+//!   not rescheduled. Today's and past rows always stay — the
 //!   range read already hides a deleted routine's pending/in_progress leftovers
 //!   and keeps its done/skipped history. A missing/other-user/soft-deleted
 //!   routine is always [`RoutinesError::NotFound`] — ownership is never leaked.
@@ -84,9 +84,8 @@ pub const DEFAULT_ESTIMATED_MINUTES: i64 = 15;
 pub const MIN_ESTIMATED_MINUTES: i64 = 1;
 
 /// `routines.lead_days` accepts `0..=`[`MAX_LEAD_DAYS`] and nothing else: 400
-/// "lead_days must be between 0 and {MAX_LEAD_DAYS}" (today+30), never a
-/// silent clamp. (The column has no CHECK constraint, so the fill still clamps
-/// a stored row.)
+/// "lead_days must be between 0 and {MAX_LEAD_DAYS}", never a silent clamp.
+/// (The column has no CHECK constraint, so the fill still clamps a stored row.)
 fn validate_lead_days(lead_days: i64) -> Result<(), RoutinesError> {
     if (0..=MAX_LEAD_DAYS).contains(&lead_days) {
         return Ok(());
@@ -466,9 +465,9 @@ pub async fn create_routine(
 /// - A missing, soft-deleted, or another user's routine is 404.
 /// - A **changed** `rrule` (trimmed text differs from the stored blob)
 ///   reconciles the horizon **before the new blob is saved**: untouched rows
-///   from **tomorrow through today + MAX_LEAD_DAYS** (today+30) that the new
-///   rule no longer covers are hard-deleted with their agenda rows. A
-///   reconcile failure therefore returns with the old blob still stored — a
+///   from **tomorrow through today + MAX_LEAD_DAYS** that the new rule no
+///   longer covers are hard-deleted with their agenda rows. A reconcile
+///   failure therefore returns with the old blob still stored — a
 ///   retry still sees `changed_rule` and prunes again.
 /// - A **present** `lead_days` prunes the rows the new window no longer
 ///   covers, again **before the save**: untouched rows from
@@ -628,9 +627,8 @@ pub async fn update_routine(
 }
 
 /// SOFT deletes a routine, then HARD-deletes its **untouched** occurrences
-/// dated **tomorrow through today + MAX_LEAD_DAYS** (today+30), with their
-/// agenda items — the fixed future set, whatever the routine's `lead_days`
-/// was.
+/// dated **tomorrow through today + MAX_LEAD_DAYS**, with their agenda items —
+/// the fixed future set, whatever the routine's `lead_days` was.
 ///
 /// Untouched means the fill's own row: still `pending`, no title override
 /// (NULL, not `""`), no `google_event_id`, and not rescheduled (no agenda
@@ -748,8 +746,8 @@ async fn reconcile_window(
 /// The window a `lead_days` save drains: **today + lead_days + 1 …
 /// today + MAX_LEAD_DAYS** inclusive. Today and the past are never in it.
 ///
-/// At `lead_days == MAX_LEAD_DAYS` the pair is inverted — `today+31` down to
-/// `today+30` (i.e. `MAX_LEAD_DAYS + 1`, then `MAX_LEAD_DAYS`) — and therefore
+/// At `lead_days == MAX_LEAD_DAYS` the pair is inverted —
+/// `today + MAX_LEAD_DAYS + 1` down to `today + MAX_LEAD_DAYS` — and therefore
 /// matches nothing: the helper only performs a range read, and
 /// `local_date >= ? AND local_date <= ?` (like the fakes) returns no row for
 /// an inverted bound.
@@ -764,8 +762,8 @@ async fn lead_prune_window(
 }
 
 /// Rewrites one routine's row for a **changed rule**: every untouched
-/// occurrence in `[tomorrow, today + MAX_LEAD_DAYS]` (today+30) that the new
-/// rule no longer covers is hard-deleted together with its agenda item.
+/// occurrence in `[tomorrow, today + MAX_LEAD_DAYS]` that the new rule no
+/// longer covers is hard-deleted together with its agenda item.
 /// `rrule` is the **new** blob —
 /// the caller passes it before the routine row is saved, so a failure here
 /// leaves the old rule stored and the next attempt prunes again. Nothing else

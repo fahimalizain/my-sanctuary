@@ -500,8 +500,8 @@ export interface RoutineRecord {
   rrule: string;
   sort_order: number;
   // Civil days after today the fill materializes this routine's occurrences
-  // (`0` = today only, `0..=30` — the server's `MAX_LEAD_DAYS`); a creation
-  // rule — the fill never deletes, and a save carrying `lead_days` prunes.
+  // (`0` = today only, `0..=MAX_LEAD_DAYS`); a creation rule — the fill never
+  // deletes, and a save carrying `lead_days` prunes.
   lead_days: number;
   created_at: string;
   updated_at: string;
@@ -533,8 +533,7 @@ export interface NewRoutineInput {
   title: string;
   estimated_minutes?: number;
   rrule: string;
-  // Defaults to 0 server-side; `0..=30` (the server's `MAX_LEAD_DAYS`), anything
-  // else is a 400.
+  // Defaults to 0 server-side; `0..=MAX_LEAD_DAYS`, anything else is a 400.
   lead_days?: number;
 }
 
@@ -546,8 +545,8 @@ export interface UpdateRoutineInput {
   estimated_minutes?: number;
   rrule?: string;
   sort_order?: number;
-  // A present value (`0..=30` — the server's `MAX_LEAD_DAYS`) prunes untouched
-  // rows beyond the new window.
+  // A present value (`0..=MAX_LEAD_DAYS`) prunes untouched rows beyond the new
+  // window.
   lead_days?: number;
 }
 
@@ -615,20 +614,21 @@ export interface AgendaItemRecord {
 
 // The envelope returned by GET /api/agenda — one window of the infinite day
 // stream (both bounds omitted → the server's default read, `anchor_date …
-// today + 6` plus `backlog`; both set → that inclusive history window, max 31
-// days, and `backlog` is empty). `today` + `time_zone` are the server's civil
-// today (ADR 0004 amendment): the civil date of now in the user's primary
-// Google calendar's IANA `time_zone` — the browser must never compute "today"
-// itself.
+// today + MAX_LEAD_DAYS` plus `backlog`; both set → that inclusive history
+// window, max 31 days, and `backlog` is empty). `today` + `time_zone` are the
+// server's civil today (ADR 0004 amendment): the civil date of now in the
+// user's primary Google calendar's IANA `time_zone` — the browser must never
+// compute "today" itself.
 export interface AgendaResponse {
   items: AgendaItemRecord[];
   // Rows past the day stream — THREE stretches (ADR 0007, ADR 0010): the dated
-  // stretch `today+6 < local_date < today+10y` in the range query's order
-  // (never re-sorted), then `PLANNED` tasks whose row date is `≥ today+10y` in
-  // Planned-column Board order (`tasks.sort_order`, ties by task id), then
-  // `OPEN` tasks at/after that line in Open-column Board order. `IN_PROGRESS` /
-  // `WAITING` tasks (ADR 0011 self-heals a waiting row onto a real date) and
-  // occurrences at the horizon are absent. Empty on a history read.
+  // stretch `today + MAX_LEAD_DAYS < local_date < today+10y` in the range
+  // query's order (never re-sorted), then `PLANNED` tasks whose row date is
+  // `≥ today+10y` in Planned-column Board order (`tasks.sort_order`, ties by
+  // task id), then `OPEN` tasks at/after that line in Open-column Board order.
+  // `IN_PROGRESS` / `WAITING` tasks (ADR 0011 self-heals a waiting row onto a
+  // real date) and occurrences at the horizon are absent. Empty on a history
+  // read.
   backlog: AgendaItemRecord[];
   // `YYYY-MM-DD` — the resolved inclusive window start (never the raw query).
   from: string;

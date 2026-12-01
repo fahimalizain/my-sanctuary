@@ -3,15 +3,16 @@
 // 0009, slice 7). One vertically scrolling run of civil days inside its own
 // scroll container: opening the page lands on the server's `anchor_date` (the
 // oldest past day that still has something pending), scroll UP for history,
-// DOWN to the end of today+6. There is NO future page — each loaded page paints
-// its own `from…to`, so a history page and a later anchor never get gap-filled
-// into a wall of empty days. The cache itself is two reads
-// (`queries/agenda.ts`): the default window (`anchor_date … today+6` plus the
-// backlog) is a plain query, and history is a second, lazy query keyed by the
-// anchor it walks behind — so a refetch can never drop today. Each day keeps
-// the two piles (living rows ranked by `sort_order`, then the muted Completed
-// dump), plus a sticky header; a past day with pending work shows an amber
-// count and a one-tap "Move all to today". Under the last day sit the two
+// DOWN to the end of `today + MAX_LEAD_DAYS`. There is NO future page — each
+// loaded page paints its own `from…to`, so a history page and a later anchor
+// never get gap-filled into a wall of empty days. The cache itself is two reads
+// (`queries/agenda.ts`): the default window (`anchor_date …
+// today + MAX_LEAD_DAYS` plus the backlog) is a plain query, and history is a
+// second, lazy query keyed by the anchor it walks behind — so a refetch can
+// never drop today. Each day keeps the two piles (living rows ranked by
+// `sort_order`, then the muted Completed dump), plus a sticky header; a past
+// day with pending work shows an amber count and a one-tap "Move all to
+// today". Under the last day sit the two
 // warehouses: **Planned** (the `PLANNED` rows at the sentinel, in the Planned
 // column's Board order) and then the **Backlog** (the dated future stretch
 // grouped by day, then the `OPEN` rows at the sentinel in the Open column's
@@ -171,9 +172,9 @@ function currentAnchor(): string {
 
 export function HomePage() {
   // The two agenda reads (ADR 0004 amendment, ADR 0007): the default window —
-  // `anchor_date … today+6` plus the backlog — is a plain query, so an
-  // invalidation always refetches today; history is a second, lazy query keyed
-  // by the anchor it walks behind.
+  // `anchor_date … today + MAX_LEAD_DAYS` plus the backlog — is a plain query,
+  // so an invalidation always refetches today; history is a second, lazy query
+  // keyed by the anchor it walks behind.
   const current = useAgendaCurrent();
   const currentPage = current.data;
   // The server's civil today (primary calendar time zone) — refreshed from
@@ -2186,10 +2187,11 @@ export function HomePage() {
   }, [serverToday, pageCount, days]);
 
   /** The floating Today button: today sits on the default read (`anchor_date
-   *  <= today <= today+6`), which is always loaded once Home paints, so this
-   *  only has to scroll its header into view — no crawling up through history
-   *  to search unloaded days. The scroll itself is placed by the layout effect
-   *  below: the day is not in the DOM until the read commits its days. */
+   *  <= today <= today + MAX_LEAD_DAYS`), which is always loaded once Home
+   *  paints, so this only has to scroll its header into view — no crawling up
+   *  through history to search unloaded days. The scroll itself is placed by
+   *  the layout effect below: the day is not in the DOM until the read commits
+   *  its days. */
   const scrollToToday = () => {
     if (!scrollRef.current || !serverToday) return;
     historyArmedRef.current = true;
