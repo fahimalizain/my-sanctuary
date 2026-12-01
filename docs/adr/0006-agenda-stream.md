@@ -167,7 +167,7 @@ when a living routine's rule covers the window. Bound rules:
 
 - `from` / `to` are inclusive, `to >= from`, span at most **31 days**.
 - **Both omitted → the amended default read:** `anchor_date` …
-  `today + MAX_LEAD_DAYS` inclusive (still 6 civil days) plus the `backlog`
+  `today + MAX_LEAD_DAYS` inclusive (still `today + 6`) plus the `backlog`
   array (ADR 0007, ADR 0010, ADR 0013). The original anchor week
   (`anchor_date … anchor_date + 6`) no longer applies.
 - Exactly one supplied → 400.

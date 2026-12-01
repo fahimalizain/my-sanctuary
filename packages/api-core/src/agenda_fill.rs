@@ -14,7 +14,7 @@
 //!   no CHECK constraint, and one bad row must never fail a whole user). It is
 //!   a **creation** rule, never "exists iff": rows already materialized
 //!   outside a routine's window outlive it by design — the fill never deletes
-//!   them; they drain on the routine's next save or a later prune.
+//!   them; they drain when a save carries `lead_days`, or on a later prune.
 //! - [`MAX_LEAD_DAYS`] is 6 because Home's default read ends at
 //!   `today + MAX_LEAD_DAYS`; [`OCCURRENCE_HORIZON_DAYS`] is the inclusive
 //!   civil-day count derived from it (`MAX_LEAD_DAYS + 1`).

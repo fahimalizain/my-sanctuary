@@ -30,15 +30,25 @@ weekly → 2, monthly → 4. It describes how far ahead the user wants a routine
 painted; it is not something the server can infer.
 
 The migration writes nothing else: no occurrence and no agenda row is touched,
-so existing routines keep their materialized run until their next save.
+so existing routines keep their materialized run until their next save that
+carries `lead_days`.
+
+### Deploy order
+
+`0025` must be applied before the new build takes routine writes. Reads survive
+an unmigrated database — `Routine::lead_days` is `#[serde(default)]` — but
+`ROUTINE_INSERT_SQL` and `ROUTINE_UPDATE_SQL` both name the column, so a create
+or update against a pre-migration database fails. The deploy job runs
+`wrangler d1 migrations apply … --remote` before `nx deploy worker`
+(`.github/workflows/ci.yml`); the `deploy` target alone does not.
 
 ### Semantics: a creation rule
 
 An occurrence on rule date D is **created** for
 `today <= D <= today + routine.lead_days`. This is a creation rule and never
 "exists iff": rows already materialized outside the window are not deleted by
-the fill. They outlive the window by design and drain on that routine's next
-save (the prune below).
+the fill. They outlive the window by design and drain when a save carries
+`lead_days` (the prune below).
 
 ### The constants
 
@@ -47,7 +57,9 @@ because Home's default read ends at `today + 6`. `OCCURRENCE_HORIZON_DAYS =
 MAX_LEAD_DAYS + 1` is derived from it, and `resolve_window`'s default read end,
 the rule reconcile, the delete prune and the lead prune all use
 `MAX_LEAD_DAYS` rather than a literal of their own — the coupling is
-structural, not two numbers that happen to agree.
+structural, not two numbers that happen to agree. The web form repeats the `6`
+(`RoutinesPage.tsx`'s `<= 6` and `max={6}`), because it validates before the
+server does; widen `MAX_LEAD_DAYS` and that form bound moves with it.
 
 ### The fill
 
@@ -86,8 +98,9 @@ structural, not two numbers that happen to agree.
 
 ### The refill
 
-After the save, the horizon is refilled when the rule changed **or**
-`lead_days` changed. That refill still starts at **tomorrow**: an edit never
+After the save, the horizon is refilled when the rule changed **or** the body
+carries `lead_days` (changed or not). That refill runs for **tomorrow …
+today + lead_days** and still starts at **tomorrow**: an edit never
 adds an occurrence or agenda row on today; the `*/15` tick owns today. A grown
 lead therefore materializes `tomorrow … today + lead_days` at once.
 

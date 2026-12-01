@@ -478,8 +478,8 @@ pub async fn create_routine(
 ///   empty at `lead_days == MAX_LEAD_DAYS`. A failure here leaves the old
 ///   `lead_days` stored, so the retried save prunes the same window again.
 /// - After the save the horizon is refilled **when the rule changed or
-///   `lead_days` changed**, for **tomorrow through today+6**
-///   (`include_today: false`): the edit never adds an occurrence or agenda row
+///   `lead_days` is present** (changed or not), for **tomorrow …
+///   today + lead_days** (`include_today: false`): the edit never adds an occurrence or agenda row
 ///   on today; the next `*/15` cron tick fills today if the rule covers it. A
 ///   grown lead therefore materializes `tomorrow … today + lead_days` at once.
 ///   That refill is best-effort — a failure must not 500 an edit whose prunes
@@ -554,7 +554,7 @@ pub async fn update_routine(
         .as_deref()
         .map(|rrule| rrule.trim() != existing.rrule.trim())
         .unwrap_or(false);
-    let lead_changed = updates.lead_days.is_some();
+    let lead_present = updates.lead_days.is_some();
     if changed_rule {
         // PRUNE BEFORE SAVING: the new rule text is what decides which
         // untouched rows survive — and if this fails, the stored blob is
@@ -599,7 +599,7 @@ pub async fn update_routine(
         return Err(RoutinesError::NotFound);
     };
 
-    if changed_rule || lead_changed {
+    if changed_rule || lead_present {
         if let Err(_) = fill_occurrence_horizon(
             routine_repo,
             occurrence_repo,
@@ -747,7 +747,8 @@ async fn reconcile_window(
 ///
 /// At `lead_days == MAX_LEAD_DAYS` the pair is inverted (`today+7 … today+6`)
 /// and therefore matches nothing — the helper only performs a range read, and
-/// D1's `BETWEEN` (like the fakes) returns no row for an inverted bound.
+/// `local_date >= ? AND local_date <= ?` (like the fakes) returns no row for
+/// an inverted bound.
 async fn lead_prune_window(
     calendars: &dyn CalendarRepo,
     user_id: &str,

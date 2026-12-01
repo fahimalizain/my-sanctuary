@@ -500,7 +500,8 @@ export interface RoutineRecord {
   rrule: string;
   sort_order: number;
   // Civil days after today the fill materializes this routine's occurrences
-  // (`0` = today only, max 6); a creation rule, so older rows are not deleted.
+  // (`0` = today only, max 6); a creation rule — the fill never deletes, and a
+  // save carrying `lead_days` prunes.
   lead_days: number;
   created_at: string;
   updated_at: string;

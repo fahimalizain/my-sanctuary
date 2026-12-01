@@ -617,8 +617,8 @@ pub struct Routine {
     pub sort_order: i64,
     /// Number of civil days after today for which the fill materializes this
     /// routine's occurrences; `0` = today only. A *creation* rule — rows
-    /// already materialized outside the window survive (they drain on the next
-    /// save of the routine).
+    /// already materialized outside the window survive the fill, and drain
+    /// only when a save carries `lead_days` (every web-form save does).
     #[serde(default)]
     pub lead_days: i64,
     /// RFC 3339 instant.
