@@ -8,9 +8,24 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { civilToday } from '@/app/modules/routines/rrule-preview';
 
 /** Auto-advance cadence for the Daily Inspiration strip. */
 export const QUOTE_ADVANCE_MS = 60_000;
+
+const MS_PER_DAY = 86_400_000;
+
+/** Start offset for a civil day (`YYYY-MM-DD`): every visit that day opens on
+ *  the same quote, each day opens somewhere else. Mixes a day number, not the
+ *  date string — a linear hash would start consecutive days one quote apart. */
+export function dailyQuoteIndex(day: string, length: number): number {
+  const [year, month, date] = day.split('-').map(Number);
+  const days = Date.UTC(year, month - 1, date) / MS_PER_DAY;
+  if (!Number.isFinite(days)) return 0;
+  let h = Math.imul(days, 0x9e3779b1);
+  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
+  return ((h ^ (h >>> 13)) >>> 0) % length;
+}
 
 interface QuotesSectionProps {
   quotes: { text: string; author: string }[];
@@ -18,7 +33,9 @@ interface QuotesSectionProps {
 }
 
 export function QuotesSection({ quotes, className }: QuotesSectionProps) {
-  const [currentIndex, setCurrentIndex] = useState(0);
+  const [currentIndex, setCurrentIndex] = useState(() =>
+    dailyQuoteIndex(civilToday(), quotes.length),
+  );
   const [isReading, setIsReading] = useState(false);
 
   useEffect(() => {
