@@ -1995,8 +1995,8 @@ export function HomePage() {
   //    also starts with a press, and dnd-kit's autoScroll writes `scrollTop`
   //    outside our two compensation effects, so `onDragStart` closes the hold
   //    too — the press state must never hand a row drag an unbudgeted chain.
-  //    Wheel-up, touchmove, and an UP key outside a field — outside an open
-  //    overlay, and not already consumed by a widget — are the other gestures,
+  //    Wheel-up, touchmove, and an UP key outside an editable target — outside
+  //    an open overlay, and not already consumed by a widget — are the others,
   //    all decided by `historyScrollIntent`.
   // 3. Every other scroll is budgeted to one page per sentinel intersection
   //    change: momentum after release, an animated `scrollIntoView`, and any

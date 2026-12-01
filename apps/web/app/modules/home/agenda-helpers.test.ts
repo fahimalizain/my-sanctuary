@@ -1002,13 +1002,13 @@ test('historyScrollIntent: an UP key inside an open overlay is no gesture', () =
   // The overlay the key belongs to: a button in the task modal or the rename
   // dialog, a day in the reschedule popover, an option in the category picker.
   // Its keydowns reach the window listener too, and the widget owns them.
-  const inMenu = fakeTarget({
+  const inOverlay = fakeTarget({
     selector: OPEN_OVERLAY_SELECTOR,
     node: {},
   });
   for (const key of ['PageUp', 'ArrowUp', 'Home']) {
     assert.equal(
-      historyScrollIntent({ type: 'keydown', key, target: inMenu }),
+      historyScrollIntent({ type: 'keydown', key, target: inOverlay }),
       'ignore',
       key,
     );
@@ -1019,7 +1019,7 @@ test('historyScrollIntent: an UP key inside an open overlay is no gesture', () =
     historyScrollIntent({
       type: 'keydown',
       key: 'ArrowUp',
-      target: inMenu,
+      target: inOverlay,
       defaultPrevented: false,
     }),
     'ignore',
