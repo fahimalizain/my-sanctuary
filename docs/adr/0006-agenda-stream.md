@@ -12,6 +12,11 @@ Date: 2026-10-17
 > stream, the one-row-per-task invariant, the occurrence model, and the read
 > contract (as amended) still hold. Current task placement is in
 > `docs/adr/0013-task-status-and-agenda-date.md`.
+>
+> Also amended by ADR 0015 (2026-12-01): the fill's forward window is **per
+> routine** (`routines.lead_days`, capped at `MAX_LEAD_DAYS`), not one fixed
+> seven-day run for every routine. See
+> `docs/adr/0015-routine-lead-days.md`.
 
 ## Context
 
@@ -161,9 +166,10 @@ move-to-today sweep — not a column and not a fifth task status.
 when a living routine's rule covers the window. Bound rules:
 
 - `from` / `to` are inclusive, `to >= from`, span at most **31 days**.
-- **Both omitted → the amended default read:** `anchor_date … today + 6`
-  inclusive plus the `backlog` array (ADR 0007, ADR 0010, ADR 0013). The
-  original anchor week (`anchor_date … anchor_date + 6`) no longer applies.
+- **Both omitted → the amended default read:** `anchor_date` …
+  `today + MAX_LEAD_DAYS` inclusive (still 6 civil days) plus the `backlog`
+  array (ADR 0007, ADR 0010, ADR 0013). The original anchor week
+  (`anchor_date … anchor_date + 6`) no longer applies.
 - Exactly one supplied → 400.
 
 The response carries `items` (ordered by `local_date`, then `sort_order`, then
@@ -183,21 +189,31 @@ add/remove path. A rowless living task is repaired by the fill (ADR 0013).
 
 ### The fill
 
-The horizon is **today … today+6** (`OCCURRENCE_HORIZON_DAYS = 7`). Nothing is
-ever written before today, and a routine whose `DTSTART` lies in the past is not
-backfilled into the past.
+The materialization window is **per routine** (ADR 0015): **today …
+today + routines.lead_days**, with the stored lead clamped into
+`0 … MAX_LEAD_DAYS` (`OCCURRENCE_HORIZON_DAYS = MAX_LEAD_DAYS + 1`, so at most
+7 inclusive civil days at the cap). The default — and every migrated routine —
+is `lead_days = 0`, today only. A routine whose window would end before the
+window start is skipped, never inverted. Nothing is ever written before today,
+and a routine whose `DTSTART` lies in the past is not backfilled into the past.
 
-- The existing `*/15` cron (`run_agenda_fill_cron`) materializes the horizon for
-  every affected user; routine **create** fills the new routine's horizon right
-  away. The fill is idempotent: a second pass with unchanged data writes nothing.
-- A changed `rrule` reconciles **tomorrow … today+6** for that routine:
-  untouched rows the new rule no longer covers are hard-deleted together with
-  their agenda rows, then the horizon is refilled — that refill also starts at
-  **tomorrow**, so the edit itself never gives today a new occurrence or
-  agenda row; the next `*/15` cron tick fills today if the new rule covers it.
-  **Today and every earlier date are never deleted or edited.** A
-  title/estimate/order-only update does no fill work at all. This replaces
-  0004's "rule changes never touch materialized occurrences".
+- The existing `*/15` cron (`run_agenda_fill_cron`) materializes each living
+  routine's own window for every affected user; routine **create** fills the
+  new routine `today … today + lead_days` right away. The fill is idempotent:
+  a second pass with unchanged data writes nothing.
+- A changed `rrule` reconciles **tomorrow … today + MAX_LEAD_DAYS** for that
+  routine: untouched rows the new rule no longer covers are hard-deleted
+  together with their agenda rows, then the horizon is refilled — that refill
+  also starts at **tomorrow**, so the edit itself never gives today a new
+  occurrence or agenda row; the next `*/15` cron tick fills today if the new
+  rule covers it. **Today and every earlier date are never deleted or
+  edited.** A present `lead_days` — changed or not, since migrated routines
+  start at 0 — prunes the untouched rows from `today + lead_days + 1` through
+  `today + MAX_LEAD_DAYS` before the save. An update that changes only
+  title/estimate/order does no fill work at all **when `lead_days` is absent
+  from the body**; the web form always sends the full payload, so a form save
+  drains and refills. This replaces 0004's "rule changes never touch
+  materialized occurrences".
 - Deleting a routine hard-deletes that **same untouched future set** and leaves
   today and the past in D1 — where `done`/`skipped` history renders and
   `pending`/`in_progress` leftovers are hidden.
