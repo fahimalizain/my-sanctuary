@@ -15,8 +15,11 @@
 //!   a **creation** rule, never "exists iff": rows already materialized
 //!   outside a routine's window outlive it by design — the fill never deletes
 //!   them; they drain when a save carries `lead_days`, or on a later prune.
-//! - [`MAX_LEAD_DAYS`] is 6 because Home's default read ends at
-//!   `today + MAX_LEAD_DAYS`; [`OCCURRENCE_HORIZON_DAYS`] is the inclusive
+//! - [`MAX_LEAD_DAYS`] is the **planning horizon**, not a mirror of Home's
+//!   read: Home's default read ends at `today + MAX_LEAD_DAYS`, and 30 keeps
+//!   that forward window at 31 inclusive civil days — the widest window a
+//!   client may request explicitly — so the fill materializes exactly the
+//!   span Home can read. [`OCCURRENCE_HORIZON_DAYS`] is the inclusive
 //!   civil-day count derived from it (`MAX_LEAD_DAYS + 1`).
 //! - Nothing is ever written before today: a routine whose DTSTART lies in the
 //!   past is not backfilled into the past — only the horizon dates its rule
@@ -61,9 +64,12 @@ use crate::tasks::{
     TASK_STATUS_IN_PROGRESS, TASK_STATUS_OPEN, TASK_STATUS_PLANNED, TASK_STATUS_WAITING,
 };
 
-/// Home's default read ends at `today + MAX_LEAD_DAYS`, so this is the largest
-/// per-routine materialization window the UI can show.
-pub const MAX_LEAD_DAYS: i64 = 6;
+/// The routine planning horizon: the fill never materializes an occurrence
+/// further ahead than `today + MAX_LEAD_DAYS`, and Home's default read ends
+/// there. 30 keeps that forward window at 31 inclusive civil days
+/// ([`OCCURRENCE_HORIZON_DAYS`]), the widest window a client may request
+/// explicitly — so the horizon is exactly as wide as Home can ever read.
+pub const MAX_LEAD_DAYS: i64 = 30;
 /// Inclusive civil days the fill can materialize: today … today+MAX_LEAD_DAYS.
 pub const OCCURRENCE_HORIZON_DAYS: i64 = MAX_LEAD_DAYS + 1;
 

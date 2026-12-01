@@ -14,9 +14,10 @@
 //! - `GET /api/agenda?from=&to=` is a **pure range read** of the infinite day
 //!   stream (slice 1 of the agenda revamp): it ensures no occurrence and
 //!   writes no agenda row, even when living routines' rules cover the window.
-//!   Both bounds omitted reads `anchor_date … today+6` — **no 31-day cap** —
-//!   where `anchor_date` is the oldest past date holding a pending item, else
-//!   today, plus the `backlog` array holding every row past `today+6`
+//!   Both bounds omitted reads `anchor_date … today + MAX_LEAD_DAYS` (today+30)
+//!   — with **no 31-day cap** on that span — where `anchor_date` is the oldest
+//!   past date holding a pending item, else today, plus the `backlog` array
+//!   holding every row past that same stream end
 //!   (ADR 0007, amended by ADR 0010: dated rows in stream order, then the
 //!   `PLANNED` warehouse in Planned-column Board order, then `OPEN` in
 //!   Open-column Board order);
@@ -245,8 +246,9 @@ pub struct AgendaResponse {
     /// (orphans and future rows included), else `today`. Independent of the
     /// requested window: the browser's back-scroll floor.
     pub earliest_date: String,
-    /// Rows with `local_date > today+6`. Empty on a history read.
-    /// Dated rows (`< today+10y`) first, then `OPEN` tasks in Board order.
+    /// Rows with `local_date > today + MAX_LEAD_DAYS`. Empty on a history
+    /// read. Dated rows (`< today+10y`) first, then `OPEN` tasks in Board
+    /// order.
     pub backlog: Vec<AgendaItemView>,
 }
 
@@ -382,9 +384,10 @@ pub(crate) async fn user_today(
 ///
 /// Window resolution (trim first; empty/whitespace counts as omitted):
 /// - both omitted → the **default read** (ADR 0007, amended by ADR 0010):
-///   `from = anchor_date`, `to = today + 6` civil days, with **no 31-day
-///   cap** — the window runs back to the anchor even when that is more than
-///   31 days. `backlog` carries the rows past `today+6` in three stretches:
+///   `from = anchor_date`, `to = today + MAX_LEAD_DAYS` civil days (today+30),
+///   with **no 31-day cap** — the window runs back to the anchor even when
+///   that is more than 31 days. `backlog` carries the rows past the stream end
+///   in three stretches:
 ///   dated rows (`local_date < today+10y`) in stream order, then `PLANNED`
 ///   tasks at or past the horizon in **Planned-column Board order**, then
 ///   `OPEN` tasks at or past the horizon in **Open-column Board order**
@@ -460,9 +463,10 @@ pub async fn get_agenda(
             .await?
     };
     // The default read also loads the backlog region — everything past
-    // today+6 (the stream's end, so the query starts the next day). A history
-    // page is strictly before the anchor and never looks there: the backlog
-    // query is skipped outright, not filtered out afterwards.
+    // today + MAX_LEAD_DAYS (the stream's end, so the query starts the next
+    // day). A history page is strictly before the anchor and never looks
+    // there: the backlog query is skipped outright, not filtered out
+    // afterwards.
     let backlog_rows = if history {
         Vec::new()
     } else {
@@ -615,10 +619,11 @@ pub async fn get_agenda(
 /// `to >= from`, and at most 31 inclusive days.
 ///
 /// Both omitted → the **default read** (ADR 0007): `from = anchor_date`, `to
-/// = today + MAX_LEAD_DAYS` civil days, with **no 31-day cap** (the anchor is
-/// always `<= today`, so `from <= to`). That read end is why a routine's
-/// `lead_days` is capped at [`MAX_LEAD_DAYS`]: Home never reads past
-/// `today + MAX_LEAD_DAYS`, so materializing further ahead would be invisible.
+/// = today + MAX_LEAD_DAYS` civil days (today+30), with **no 31-day cap** on
+/// that span (the anchor is always `<= today`, so `from <= to`). The end is
+/// also the routine planning horizon: the fill never materializes further
+/// ahead than `today + MAX_LEAD_DAYS`, and 30 keeps the forward window at the
+/// 31 inclusive days a client may request explicitly.
 /// Both present → a **history** window: the reversed-pair and span checks run
 /// on the **requested** dates, before the clamp, so an overlong window that
 /// also sticks out past the anchor still reports the span error; `to` is then
@@ -698,7 +703,7 @@ fn resolve_window(
 ///
 /// Everything else at or past the horizon is dropped: `IN_PROGRESS` tasks (a
 /// running task is not warehouse work) and any occurrence (the occurrence
-/// horizon ends at today+6).
+/// horizon ends at today + MAX_LEAD_DAYS).
 fn split_backlog(
     rows: Vec<AgendaItemView>,
     today: &str,
@@ -2870,8 +2875,8 @@ mod tests {
         ) -> Routine {
             // Legacy fixture value: the real column defaults to 0, but the
             // horizon assertions predate per-routine leads and cover the full
-            // 7-day ceiling.
-            Self::row_with_lead(id, user_id, title, sort_order, rrule, 6)
+            // capped horizon.
+            Self::row_with_lead(id, user_id, title, sort_order, rrule, MAX_LEAD_DAYS)
         }
 
         fn row_with_lead(
@@ -4601,8 +4606,8 @@ mod tests {
             .cloned()
             .collect();
         if items.is_empty() {
-            // A rescheduled row past today+6 comes back from `backlog`, not
-            // from the stream.
+            // A rescheduled row past the stream end comes back from `backlog`,
+            // not from the stream.
             items = full
                 .backlog
                 .iter()
@@ -4618,8 +4623,8 @@ mod tests {
     }
 
     /// `GET /api/agenda` with both bounds **omitted** — the server resolves
-    /// `anchor_date … today+6` (the fake primary calendar is UTC, so
-    /// `NOW_UNIX` is `2026-08-23`, i.e. `today+6` is `2026-08-29`).
+    /// `anchor_date … today + MAX_LEAD_DAYS` (the fake primary calendar is
+    /// UTC, so `NOW_UNIX` is `2026-08-23` and the stream ends at `2026-09-22`).
     fn get_default(repos: &Repos, user_id: &str) -> Result<AgendaResponse, AgendaError> {
         get_range(repos, user_id, None, None)
     }
@@ -5179,14 +5184,15 @@ mod tests {
     }
 
     #[test]
-    fn get_agenda_without_bounds_reads_through_today_plus_six() {
+    fn get_agenda_without_bounds_reads_through_the_cap() {
         let repos = repos();
         repos.routines.stored.lock().unwrap().push(FakeRoutineRepo::row("rt-1", "u-1", "Fajr", 0, "DTSTART:20260101T053000\nRRULE:FREQ=DAILY"));
 
-        // Both bounds omitted → `anchor_date … today+6` (2026-08-23 in the UTC
-        // primary calendar at NOW_UNIX, and the anchor falls back to today with
-        // nothing pending in the past, so the two coincide here). Nothing was
-        // materialized: a GET is a pure read, so the window is empty.
+        // Both bounds omitted → `anchor_date … today + MAX_LEAD_DAYS` (2026-08-23
+        // in the UTC primary calendar at NOW_UNIX, and the anchor falls back to
+        // today with nothing pending in the past, so the two coincide here).
+        // Nothing was materialized: a GET is a pure read, so the window is
+        // empty.
         let response = get_default(&repos, "u-1").unwrap();
         assert!(
             response.items.is_empty(),
@@ -5194,7 +5200,7 @@ mod tests {
         );
         assert!(
             response.backlog.is_empty(),
-            "nothing is parked past today+6 either"
+            "nothing is parked past the cap either"
         );
         // The array is always serialized, even empty (never
         // `skip_serializing_if`).
@@ -5204,7 +5210,12 @@ mod tests {
         assert_eq!(response.time_zone, "UTC");
         assert_eq!(response.anchor_date, "2026-08-23");
         assert_eq!(response.from, "2026-08-23");
-        assert_eq!(response.to, "2026-08-29", "today+6, 7 inclusive days");
+        assert_eq!(
+            response.to,
+            add_civil_days("2026-08-23", MAX_LEAD_DAYS).unwrap(),
+            "today + MAX_LEAD_DAYS, {} inclusive days",
+            crate::agenda_fill::OCCURRENCE_HORIZON_DAYS
+        );
         assert_eq!(response.earliest_date, "2026-08-23", "no rows → today");
         assert_eq!(repos.occurrences.stored.lock().unwrap().len(), 0);
         assert_eq!(repos.agenda.stored.lock().unwrap().len(), 0);
@@ -5213,18 +5224,21 @@ mod tests {
         let blank_with_from = get_range(&repos, "u-1", Some("   "), Some("")).unwrap();
         assert_eq!(blank_with_from.from, "2026-08-23");
         let blank_with_to = get_range(&repos, "u-1", Some(""), Some("  ")).unwrap();
-        assert_eq!(blank_with_to.to, "2026-08-29");
+        assert_eq!(
+            blank_with_to.to,
+            add_civil_days("2026-08-23", MAX_LEAD_DAYS).unwrap()
+        );
     }
 
     #[test]
     fn get_agenda_default_window_runs_back_to_the_anchor_with_no_31_day_cap() {
         let repos = repos();
         // A living PLANNED task on a real past day pins the anchor. The
-        // default window starts there and runs through today+6 — far more than
-        // the 31 inclusive days a history read is capped at.
+        // default window starts there and runs through today + MAX_LEAD_DAYS —
+        // far more than the 31 inclusive days a history read is capped at.
         repos.tasks.push(task_row("t-june", "u-1", "June | Work", "PLANNED"));
         agenda_row(&repos, "ai-june", "u-1", "2026-06-01", AGENDA_KIND_TASK, "t-june", 0);
-        // An OPEN task parked on the backlog date is past today+6: a backlog
+        // An OPEN task parked on the backlog date is past the cap: a backlog
         // row, never a stream row, and never the anchor.
         repos.tasks.push(task_row("t-open", "u-1", "Open | Work", "OPEN"));
         agenda_row(&repos, "ai-open", "u-1", "2076-08-23", AGENDA_KIND_TASK, "t-open", 0);
@@ -5233,12 +5247,19 @@ mod tests {
         assert_eq!(response.today, "2026-08-23");
         assert_eq!(response.anchor_date, "2026-06-01");
         assert_eq!(response.from, "2026-06-01");
-        assert_eq!(response.to, "2026-08-29", "today+6, not anchor+6");
+        assert_eq!(
+            response.to,
+            add_civil_days("2026-08-23", MAX_LEAD_DAYS).unwrap(),
+            "today + MAX_LEAD_DAYS, not anchor + MAX_LEAD_DAYS"
+        );
         let span_days = civil_date(&response.to)
             .unwrap()
             .signed_duration_since(civil_date(&response.from).unwrap())
             .num_days();
-        assert_eq!(span_days, 89, "the default window has no 31-day cap");
+        assert!(
+            span_days > MAX_LEAD_DAYS,
+            "the default window has no 31-day cap"
+        );
         assert_eq!(
             response
                 .items
@@ -5268,9 +5289,14 @@ mod tests {
         let repos = repos();
         // Occurrence rows need a living routine, or the embed is omitted.
         repos.routines.stored.lock().unwrap().push(FakeRoutineRepo::row("rt-1", "u-1", "Fajr", 0, "DTSTART:20260101T053000\nRRULE:FREQ=DAILY"));
+        // The day after the stream's end is the first backlog day; `past_end`
+        // sits a few days further out, still before the 10-year horizon.
+        let first_backlog_day = add_civil_days("2026-08-23", MAX_LEAD_DAYS + 1).unwrap();
+        let last_stream_day = add_civil_days("2026-08-23", MAX_LEAD_DAYS).unwrap();
+        let past_end = add_civil_days("2026-08-23", MAX_LEAD_DAYS + 3).unwrap();
         repos.occurrences.stored.lock().unwrap().extend([
-            FakeOccurrenceRepo::row("occ-rank1", "rt-1", "u-1", "2026-08-30", OCCURRENCE_STATUS_PENDING),
-            FakeOccurrenceRepo::row("occ-rank0", "rt-1", "u-1", "2026-08-30", OCCURRENCE_STATUS_PENDING),
+            FakeOccurrenceRepo::row("occ-rank1", "rt-1", "u-1", &first_backlog_day, OCCURRENCE_STATUS_PENDING),
+            FakeOccurrenceRepo::row("occ-rank0", "rt-1", "u-1", &first_backlog_day, OCCURRENCE_STATUS_PENDING),
         ]);
         let push_item = |id: &str, date: &str, kind: &str, ref_id: &str, sort_order: i64, created_at: &str| {
             repos.agenda.stored.lock().unwrap().push(AgendaItem {
@@ -5284,12 +5310,12 @@ mod tests {
                 updated_at: "2026-08-23T00:00:00Z".to_string(),
             });
         };
-        // today+7 is the first backlog day: the dated stretch keeps the
+        // The first backlog day: the dated stretch keeps the
         // `(local_date, sort_order, created_at)` query order, so rank 0 comes
         // back first even though its row was created later.
         push_item(
             "ai-occ-rank1",
-            "2026-08-30",
+            &first_backlog_day,
             AGENDA_KIND_OCCURRENCE,
             "occ-rank1",
             1,
@@ -5297,15 +5323,16 @@ mod tests {
         );
         push_item(
             "ai-occ-rank0",
-            "2026-08-30",
+            &first_backlog_day,
             AGENDA_KIND_OCCURRENCE,
             "occ-rank0",
             0,
             "2026-08-24T00:00:00Z",
         );
-        // A rescheduled PLANNED task on a real day, still before the horizon.
+        // A rescheduled PLANNED task on a real day past the stream end, still
+        // before the horizon.
         repos.tasks.push(task_row("t-planned", "u-1", "Planned | Work", "PLANNED"));
-        push_item("ai-planned", "2026-09-15", AGENDA_KIND_TASK, "t-planned", 0, "2026-08-23T00:00:00Z");
+        push_item("ai-planned", &past_end, AGENDA_KIND_TASK, "t-planned", 0, "2026-08-23T00:00:00Z");
         // The Board order is `tasks.sort_order`, ties by task id; the agenda
         // rows' ranks are deliberately the reverse of it, and `t-a2`'s task
         // row is pushed FIRST so a stable sort that forgot the id tie-break
@@ -5344,17 +5371,18 @@ mod tests {
         // read omits it (the self-heal heals it onto today on its next tick).
         repos.tasks.push(task_row("t-running", "u-1", "Running | Work", "IN_PROGRESS"));
         push_item("ai-running", "2076-08-23", AGENDA_KIND_TASK, "t-running", 3, "2026-08-23T00:00:00Z");
-        // A PLANNED row exactly on today+6 is the stream's last day: `items`,
+        // A PLANNED row exactly on the cap is the stream's last day: `items`,
         // never `backlog`.
         repos.tasks.push(task_row("t-last", "u-1", "Last | Work", "PLANNED"));
-        push_item("ai-last", "2026-08-29", AGENDA_KIND_TASK, "t-last", 0, "2026-08-23T00:00:00Z");
+        push_item("ai-last", &last_stream_day, AGENDA_KIND_TASK, "t-last", 0, "2026-08-23T00:00:00Z");
 
         let response = get_default(&repos, "u-1").unwrap();
         assert_eq!(response.today, "2026-08-23");
         assert_eq!(response.anchor_date, "2026-08-23", "nothing pends in the past");
         assert_eq!(response.from, "2026-08-23", "the stream window");
         assert_eq!(
-            response.to, "2026-08-29",
+            response.to,
+            last_stream_day,
             "never the backlog query's bounds"
         );
         assert_eq!(
@@ -5364,7 +5392,7 @@ mod tests {
                 .map(|item| item.id.as_str())
                 .collect::<Vec<_>>(),
             vec!["ai-last"],
-            "today+6 closes the stream: no backlog row joins it"
+            "the cap closes the stream: no backlog row joins it"
         );
         assert_eq!(
             response
@@ -5395,10 +5423,11 @@ mod tests {
         // A pending PLANNED row on 2026-08-20 pins the anchor.
         repos.tasks.push(task_row("t-past", "u-1", "Past | Work", "PLANNED"));
         agenda_row(&repos, "ai-past", "u-1", "2026-08-20", AGENDA_KIND_TASK, "t-past", 0);
-        // A row past today+6: part of the default backlog, invisible to a
-        // history page.
+        // A row past the stream end: part of the default backlog, invisible to
+        // a history page.
+        let past_end = add_civil_days("2026-08-23", MAX_LEAD_DAYS + 1).unwrap();
         repos.tasks.push(task_row("t-later", "u-1", "Later | Work", "PLANNED"));
-        agenda_row(&repos, "ai-later", "u-1", "2026-09-01", AGENDA_KIND_TASK, "t-later", 0);
+        agenda_row(&repos, "ai-later", "u-1", &past_end, AGENDA_KIND_TASK, "t-later", 0);
 
         // The anchor day itself belongs to the default stream, so `to` is
         // clamped to the day before it. A window that starts at/after the
@@ -5433,7 +5462,7 @@ mod tests {
         assert_eq!(history.anchor_date, "2026-08-20");
         assert!(
             history.items.is_empty(),
-            "the 2026-09-01 row is not in the window"
+            "the row past the stream end is not in the window"
         );
         assert!(
             history.backlog.is_empty(),
@@ -5469,7 +5498,10 @@ mod tests {
         repos.agenda.reset_calls();
         let default = get_default(&repos, "u-1").unwrap();
         assert_eq!(default.from, "2026-08-20");
-        assert_eq!(default.to, "2026-08-29");
+        assert_eq!(
+            default.to,
+            add_civil_days("2026-08-23", MAX_LEAD_DAYS).unwrap()
+        );
         assert_eq!(
             default
                 .items
@@ -5485,7 +5517,7 @@ mod tests {
                 .map(|item| item.id.as_str())
                 .collect::<Vec<_>>(),
             vec!["ai-later"],
-            "the 2026-09-01 row is backlog on the default read"
+            "the row past the stream end is backlog on the default read"
         );
         assert_eq!(
             repos.agenda.call_counts().list_by_user_and_date_range,
@@ -5560,11 +5592,14 @@ mod tests {
 
         // The default read is the read now: an explicit window must end before
         // the anchor, and nothing pends in the past here, so the anchor is
-        // today and the stream is `2026-08-23 … 2026-08-29`.
+        // today and the stream is `2026-08-23 … today + MAX_LEAD_DAYS`.
         let response = get_default(&repos, "u-1").unwrap();
         assert!(response.items.is_empty(), "no rows were ever written");
         assert_eq!(response.from, "2026-08-23");
-        assert_eq!(response.to, "2026-08-29");
+        assert_eq!(
+            response.to,
+            add_civil_days("2026-08-23", MAX_LEAD_DAYS).unwrap()
+        );
         assert_eq!(
             repos.occurrences.stored.lock().unwrap().len(),
             0,
@@ -5601,8 +5636,9 @@ mod tests {
         push_item("ai-2", "2026-08-23", "t-1", 1);
         push_item("ai-3", "2026-08-23", "t-3", 0);
 
-        // The default read (anchor … today+6) covers both days: the stream
-        // order is the repo's contract and is the same for either mode.
+        // The default read (anchor … today + MAX_LEAD_DAYS) covers both days:
+        // the stream order is the repo's contract and is the same for either
+        // mode.
         let response = get_default(&repos, "u-1").unwrap();
         let order: Vec<(&str, i64)> = response
             .items
@@ -5615,7 +5651,10 @@ mod tests {
             "(local_date, sort_order) order across the window"
         );
         assert_eq!(response.from, "2026-08-23");
-        assert_eq!(response.to, "2026-08-29");
+        assert_eq!(
+            response.to,
+            add_civil_days("2026-08-23", MAX_LEAD_DAYS).unwrap()
+        );
         assert_eq!(
             response.earliest_date, "2026-08-23",
             "the min row date, not the window start"
@@ -5679,11 +5718,15 @@ mod tests {
         push_item("ai-today-task", "2026-08-23", AGENDA_KIND_TASK, "t-today");
 
         // Both bounds omitted → the window starts at the anchor and runs
-        // through today+6 (never anchor+6).
+        // through today + MAX_LEAD_DAYS (never anchor + MAX_LEAD_DAYS).
         let response = get_default(&repos, "u-1").unwrap();
         assert_eq!(response.anchor_date, "2026-08-20");
         assert_eq!(response.from, "2026-08-20");
-        assert_eq!(response.to, "2026-08-29", "today+6 civil days");
+        assert_eq!(
+            response.to,
+            add_civil_days("2026-08-23", MAX_LEAD_DAYS).unwrap(),
+            "today + MAX_LEAD_DAYS civil days"
+        );
         assert_eq!(response.earliest_date, "2026-08-18");
     }
 
@@ -5784,9 +5827,9 @@ mod tests {
             },
         ]);
 
-        // The default read (anchor … today+6) contains neither row: the old
-        // one is before `from`, the future one is past `to` and is dropped
-        // from the backlog too (a task-kind orphan has no task to embed).
+        // The default read (anchor … today + MAX_LEAD_DAYS) contains neither
+        // row: the old one is before `from`, the future one is past `to` and is
+        // dropped from the backlog too (a task-kind orphan has no task to embed).
         let response = get_default(&repos, "u-1").unwrap();
         assert!(response.items.is_empty(), "the old row is before the window");
         assert!(
@@ -5912,9 +5955,9 @@ mod tests {
         push_item("ai-running", "2026-08-26", AGENDA_KIND_OCCURRENCE, "occ-running");
         push_item("ai-task", "2026-08-27", AGENDA_KIND_TASK, "t-gone");
 
-        // The default read covers 2026-08-23 … 2026-08-29, the old explicit
-        // window. (It is no longer a legal explicit window: it ends after the
-        // anchor.)
+        // The default read spans today … today + MAX_LEAD_DAYS, so every
+        // fixture row is inside it. (Those dates are no longer a legal
+        // explicit window: it would end after the anchor.)
         let response = get_default(&repos, "u-1").unwrap();
         let ids: Vec<&str> = response.items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(
@@ -5978,8 +6021,8 @@ mod tests {
         assert_eq!(agenda.get_by_ref, 0, "no per-row get_by_ref on a read");
         assert_eq!(agenda.list_by_refs, 0, "no membership check on a read");
         assert_eq!(agenda.list_by_user_and_date, 0, "no single-date pile read");
-        // Two range reads now: the stream (anchor … today+6) and the backlog
-        // region (today+7 … the `9999-12-31` ceiling).
+        // Two range reads now: the stream (anchor … today + MAX_LEAD_DAYS) and
+        // the backlog region (the next day … the `9999-12-31` ceiling).
         assert_eq!(
             agenda.list_by_user_and_date_range, 2,
             "the stream page + the backlog page"
@@ -9653,6 +9696,21 @@ mod tests {
             .collect()
     }
 
+    /// The Mondays inside [`horizon_dates`] — what a
+    /// `FREQ=WEEKLY;BYDAY=MO` rule covers from today (2026-08-23 is a Sunday).
+    fn monday_dates() -> Vec<String> {
+        use chrono::Datelike;
+
+        horizon_dates()
+            .into_iter()
+            .filter(|date| {
+                civil_date(date)
+                    .map(|date| date.weekday() == chrono::Weekday::Mon)
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
     /// `fill_occurrence_horizon` with the shared repos and the test clock —
     /// `include_today: true`, the cron/create window.
     fn fill_horizon(
@@ -9841,7 +9899,7 @@ mod tests {
     }
 
     #[test]
-    fn fill_covers_today_through_today_plus_six_and_writes_nothing_twice() {
+    fn fill_covers_today_through_the_cap_and_writes_nothing_twice() {
         let repos = repos();
         // A daily rule whose DTSTART is in January: the past is NOT
         // backfilled, only the horizon dates the rule covers.
@@ -9859,7 +9917,7 @@ mod tests {
         assert_eq!(
             occurrence_dates_in_store(&repos, "u-1"),
             expected,
-            "exactly today … today+6"
+            "exactly today … today + MAX_LEAD_DAYS"
         );
         assert!(
             repos
@@ -9906,15 +9964,15 @@ mod tests {
 
         fill_horizon(&repos, "u-1", None).unwrap();
 
-        // 2026-08-24 is the one Monday inside today … today+6.
-        assert_eq!(occurrence_dates_in_store(&repos, "u-1"), ["2026-08-24"]);
+        // Every Monday inside today … today + MAX_LEAD_DAYS, and nothing else.
+        let mondays = monday_dates();
+        assert_eq!(occurrence_dates_in_store(&repos, "u-1"), mondays);
         assert_eq!(
             membership_triples(&repos, "u-1"),
-            vec![(
-                occurrence_on(&repos, "rt-1", "2026-08-24").id,
-                0,
-                "2026-08-24".to_string()
-            )]
+            mondays
+                .iter()
+                .map(|date| (occurrence_on(&repos, "rt-1", date).id, 0, date.clone()))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -9960,7 +10018,7 @@ mod tests {
         );
         assert_eq!(
             occurrence_dates_in_store(&repos, "u-1").len(),
-            7,
+            crate::agenda_fill::OCCURRENCE_HORIZON_DAYS as usize,
             "nothing was added or removed"
         );
     }
@@ -10142,7 +10200,7 @@ mod tests {
                 "Fajr",
                 0,
                 "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
-                6,
+                crate::agenda_fill::MAX_LEAD_DAYS,
             ),
             FakeRoutineRepo::row_with_lead(
                 "rt-short",
@@ -10169,7 +10227,7 @@ mod tests {
         assert_eq!(
             dates_of("rt-long"),
             horizon_dates(),
-            "the lead-6 routine keeps the full horizon"
+            "the at-cap routine keeps the full horizon"
         );
         assert_eq!(
             dates_of("rt-short"),
@@ -10183,7 +10241,11 @@ mod tests {
                 "exactly one agenda row per scored occurrence"
             );
         }
-        assert_eq!(membership_triples(&repos, "u-1").len(), 8, "7 + 1");
+        assert_eq!(
+            membership_triples(&repos, "u-1").len(),
+            crate::agenda_fill::OCCURRENCE_HORIZON_DAYS as usize + 1,
+            "the full horizon plus the lead-0 routine's one day"
+        );
     }
 
     #[test]
@@ -10242,8 +10304,8 @@ mod tests {
     #[test]
     fn fill_appends_no_membership_for_a_short_routine_inside_a_wider_read() {
         let repos = repos();
-        // The wide read reaches today+6 because of the lead-6 routine, and
-        // returns the short routine's legacy rows along with it.
+        // The wide read reaches today + MAX_LEAD_DAYS because of the at-cap
+        // routine, and returns the short routine's legacy rows along with it.
         repos.routines.stored.lock().unwrap().extend([
             FakeRoutineRepo::row_with_lead(
                 "rt-long",
@@ -10307,7 +10369,11 @@ mod tests {
                 "the long routine gets one agenda row per date"
             );
         }
-        assert_eq!(membership_triples(&repos, "u-1").len(), 8, "7 + 1");
+        assert_eq!(
+            membership_triples(&repos, "u-1").len(),
+            crate::agenda_fill::OCCURRENCE_HORIZON_DAYS as usize + 1,
+            "the full horizon plus the lead-0 routine's one day"
+        );
     }
 
     #[test]
@@ -10346,7 +10412,11 @@ mod tests {
             dates.sort();
             dates
         };
-        assert_eq!(dates_of("rt-high"), horizon_dates(), "99 clamps to 6");
+        assert_eq!(
+            dates_of("rt-high"),
+            horizon_dates(),
+            "99 clamps to MAX_LEAD_DAYS"
+        );
         assert_eq!(
             dates_of("rt-low"),
             ["2026-08-23"],
@@ -10957,17 +11027,24 @@ mod tests {
         .unwrap();
         assert_eq!(updated.routine.rrule, "DTSTART:20260101T053000\nRRULE:FREQ=WEEKLY;BYDAY=MO");
 
+        // Today, the four touched rows, and every Monday the new rule covers
+        // from tomorrow through the cap; every other untouched day went.
+        let mut expected: Vec<String> = [
+            "2026-08-23", // today (a Sunday) is NEVER deleted
+            "2026-08-25", // rescheduled: kept
+            "2026-08-26", // done: kept
+            "2026-08-27", // renamed: kept
+            "2026-08-28", // Google chip: kept
+        ]
+        .iter()
+        .map(|date| (*date).to_string())
+        .collect();
+        expected.extend(monday_dates());
+        expected.sort();
         assert_eq!(
             occurrence_dates_in_store(&repos, "u-1"),
-            [
-                "2026-08-23", // today (a Sunday) is NEVER deleted
-                "2026-08-24", // the one Monday the new rule covers
-                "2026-08-25", // rescheduled: kept
-                "2026-08-26", // done: kept
-                "2026-08-27", // renamed: kept
-                "2026-08-28", // Google chip: kept
-            ],
-            "only the untouched 2026-08-29 row went"
+            expected,
+            "the untouched 2026-08-29 row and the other uncovered days went"
         );
         assert!(items_of(&repos, &doomed_id).is_empty(), "its agenda row went with it");
         assert_eq!(
@@ -10997,9 +11074,8 @@ mod tests {
     #[test]
     fn update_routine_rule_edit_never_adds_an_occurrence_on_today() {
         let repos = repos();
-        // A Monday-only rule whose DTSTART is in the past: create fills the
-        // horizon with the one Monday it covers (2026-08-24; today, the 23rd,
-        // is a Sunday).
+        // A Monday-only rule whose DTSTART is in the past: create fills every
+        // Monday of the horizon (today, the 23rd, is a Sunday).
         let created = create_with_lead(
             &repos,
             "u-1",
@@ -11009,7 +11085,7 @@ mod tests {
         )
         .unwrap();
         let routine_id = created.routine.id.clone();
-        assert_eq!(occurrence_dates_in_store(&repos, "u-1"), ["2026-08-24"]);
+        assert_eq!(occurrence_dates_in_store(&repos, "u-1"), monday_dates());
 
         update(
             &repos,
@@ -11028,26 +11104,18 @@ mod tests {
                 .is_none(),
             "the edit itself never materializes today"
         );
+        let expected_refill = horizon_dates()[1..].to_vec();
         assert_eq!(
             occurrence_dates_in_store(&repos, "u-1"),
-            [
-                "2026-08-24", // tomorrow, and the rule's first horizon date
-                "2026-08-25",
-                "2026-08-26",
-                "2026-08-27",
-                "2026-08-28",
-                "2026-08-29", // today+6
-            ],
-            "the edit refills tomorrow … today+6"
+            expected_refill,
+            "the edit refills tomorrow … today + MAX_LEAD_DAYS"
         );
         assert_eq!(
             membership_triples(&repos, "u-1")
                 .iter()
                 .map(|(_, _, date)| date.clone())
                 .collect::<Vec<_>>(),
-            [
-                "2026-08-24", "2026-08-25", "2026-08-26", "2026-08-27", "2026-08-28", "2026-08-29"
-            ],
+            expected_refill,
             "no agenda row is appended on today"
         );
         // The cron's next tick owns today: with the new DAILY rule it fills.
@@ -11237,10 +11305,11 @@ mod tests {
         );
     }
 
-    /// A `lead_days == MAX_LEAD_DAYS` save inverts the prune window (`today+7 …
-    /// today+6`), so it must leave the stored set alone: no delete and no
-    /// re-insert. Created at the cap so a prune with any non-empty window would
-    /// show up.
+    /// A `lead_days == MAX_LEAD_DAYS` save inverts the prune window (from
+    /// `MAX_LEAD_DAYS + 1` days ahead back to `MAX_LEAD_DAYS` days ahead, i.e.
+    /// `today+31 … today+30`), so it must leave the stored set alone: no delete
+    /// and no re-insert. Created at the cap so a prune with any non-empty
+    /// window would show up.
     #[test]
     fn update_lead_days_to_the_cap_keeps_every_stored_row() {
         let repos = repos();
@@ -11364,8 +11433,8 @@ mod tests {
         assert_eq!(occurrence_dates_in_store(&repos, "u-1"), ["2026-08-23"]);
 
         // The migration-drain shape: a fill from before the lead existed wrote
-        // the whole 7-day wall for this now lead-0 routine. One row per
-        // "the user touched it" shape, each with its own membership.
+        // every day out to the then-current cap for this now lead-0 routine.
+        // One row per "the user touched it" shape, each with its own membership.
         let seed = |date: &str| -> String {
             pollster::block_on(repos.occurrences.insert(NewRoutineOccurrence {
                 routine_id: routine_id.clone(),
