@@ -108,6 +108,11 @@ export function SortableRoutineRow({
       <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
         <span>{rruleSummary(routine.rrule)}</span>
         <span>{routine.estimated_minutes} min</span>
+        <span className="text-muted-foreground/80">
+          {routine.lead_days === 0
+            ? 'today only'
+            : `${routine.lead_days} days ahead`}
+        </span>
         {nextDates.length > 0 && (
           <span className="text-muted-foreground/80">
             next: {nextDates.slice(0, 3).join(' · ')}

@@ -499,6 +499,9 @@ export interface RoutineRecord {
   // Z/TZID) + `RRULE:<body>`. No EXDATE/RDATE/EXRULE/TZID anywhere.
   rrule: string;
   sort_order: number;
+  // Civil days after today the fill materializes this routine's occurrences
+  // (`0` = today only, max 6); a creation rule, so older rows are not deleted.
+  lead_days: number;
   created_at: string;
   updated_at: string;
   // Computed per title with the same matcher as tasks (never fails — an
@@ -529,6 +532,8 @@ export interface NewRoutineInput {
   title: string;
   estimated_minutes?: number;
   rrule: string;
+  // Defaults to 0 server-side; `0..=6`, anything else is a 400.
+  lead_days?: number;
 }
 
 // Request body for PATCH /api/routines/:id — every field optional. A present
@@ -539,6 +544,8 @@ export interface UpdateRoutineInput {
   estimated_minutes?: number;
   rrule?: string;
   sort_order?: number;
+  // A present value (`0..=6`) prunes untouched rows beyond the new window.
+  lead_days?: number;
 }
 
 // ──────────────────────────────────────────
