@@ -45,6 +45,7 @@ import {
   canMoveToBacklog,
   canReschedule,
   canUnschedule,
+  completedSectionLabel,
   CONTENTEDITABLE_SELECTOR,
   crossDaySortOrder,
   DAY_ID_PREFIX,
@@ -52,6 +53,7 @@ import {
   eachCivilDate,
   EDITABLE_FIELD_SELECTOR,
   EDITABLE_HOST_SELECTOR,
+  emptyMainPileLabel,
   groupItemsByDate,
   historyPageZero,
   historyScrollIntent,
@@ -2747,6 +2749,22 @@ test('shouldShowWaitingSection: empty days only drop while dragging', () => {
   assert.equal(shouldShowWaitingSection(0, false, true), true);
   // The past is never a drop target, even mid-drag.
   assert.equal(shouldShowWaitingSection(0, true, true), false);
+});
+
+test('completedSectionLabel: collapsed copy carries the count', () => {
+  assert.equal(completedSectionLabel(0), 'No completed items');
+  assert.equal(completedSectionLabel(1), '1 completed');
+  assert.equal(completedSectionLabel(5), '5 completed');
+});
+
+test('emptyMainPileLabel: a Completed dump alone is not "Nothing planned"', () => {
+  // An empty day keeps the plain placeholder.
+  assert.equal(emptyMainPileLabel(0, 0), 'Nothing planned');
+  // Waiting rows above make the main pile "else".
+  assert.equal(emptyMainPileLabel(2, 0), 'Nothing else planned');
+  assert.equal(emptyMainPileLabel(2, 3), 'Nothing else planned');
+  // Completed rows below are the day's content: no placeholder at all.
+  assert.equal(emptyMainPileLabel(0, 3), null);
 });
 
 // ── resolveAgendaDrop (ADR 0011 Waiting drag matrix) ───────────────────

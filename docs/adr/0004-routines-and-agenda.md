@@ -46,6 +46,14 @@ DISCARDED`; an occurrence-kind item parks when its embed status is `done`.
 > a completed task parks on **every** day it is pinned; occurrence `done` is
 > per instance. The optimistic complete stamps the embed `updated_at` so the
 > row jumps into the dump immediately. § Surfaces (Home) is amended.
+>
+> Amendment (2026-12-01): the **Completed** dump collapses behind its count,
+> mirroring the Waiting section (ADR 0011): the header reads "3 completed"
+> ("No completed items" at zero, though the section stays hidden then) and
+> clicking it slides the rows open. It starts collapsed, expands when a row is
+> checked off into it or when the success notice's Show targets a parked row,
+> and a day whose only content is the dump paints no "Nothing planned" line
+> above it. Membership, sort order, and drag rules are unchanged.
 
 > Amendment (2026-08-24): a dedicated **reopen** verb joins the occurrence
 > matrix: `POST /api/occurrences/:id/reopen` returns `done`/`skipped` →
