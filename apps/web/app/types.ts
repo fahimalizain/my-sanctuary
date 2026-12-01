@@ -500,8 +500,8 @@ export interface RoutineRecord {
   rrule: string;
   sort_order: number;
   // Civil days after today the fill materializes this routine's occurrences
-  // (`0` = today only, max 6); a creation rule — the fill never deletes, and a
-  // save carrying `lead_days` prunes.
+  // (`0` = today only, `0..=30` — the server's `MAX_LEAD_DAYS`); a creation
+  // rule — the fill never deletes, and a save carrying `lead_days` prunes.
   lead_days: number;
   created_at: string;
   updated_at: string;
@@ -533,7 +533,8 @@ export interface NewRoutineInput {
   title: string;
   estimated_minutes?: number;
   rrule: string;
-  // Defaults to 0 server-side; `0..=6`, anything else is a 400.
+  // Defaults to 0 server-side; `0..=30` (the server's `MAX_LEAD_DAYS`), anything
+  // else is a 400.
   lead_days?: number;
 }
 
@@ -545,7 +546,8 @@ export interface UpdateRoutineInput {
   estimated_minutes?: number;
   rrule?: string;
   sort_order?: number;
-  // A present value (`0..=6`) prunes untouched rows beyond the new window.
+  // A present value (`0..=30` — the server's `MAX_LEAD_DAYS`) prunes untouched
+  // rows beyond the new window.
   lead_days?: number;
 }
 

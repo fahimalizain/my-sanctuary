@@ -48,6 +48,7 @@ import {
   rruleParts,
   untilMatchesDtstartTime,
 } from './rrule-preview';
+import { MAX_LEAD_DAYS, isLeadDaysValid } from './lead-days';
 import { SortableRoutineRow } from './RoutineRow';
 import { planRoutineReorder } from './reorder';
 
@@ -317,8 +318,8 @@ export function RoutinesPage() {
   const rruleBlob = composeRruleBlob(dtstart, rruleBody);
   const ruleValid = isValidRruleBody(rruleBlob);
   const estimateValid = Number(estimatedMinutes) >= 1;
-  // Non-negative integer at most 6; an empty string is invalid.
-  const leadValid = /^\d+$/.test(leadDays.trim()) && Number(leadDays) <= 6;
+  // Non-negative integer at most MAX_LEAD_DAYS; an empty string is invalid.
+  const leadValid = isLeadDaysValid(leadDays);
 
   /** Live preview: the next 8 civil dates in the 30-day window from today —
    *  the same expansion the list rows use. */
@@ -651,16 +652,18 @@ export function RoutinesPage() {
               <input
                 type="number"
                 min={0}
-                max={6}
+                max={MAX_LEAD_DAYS}
                 value={leadDays}
                 onChange={(e) => setLeadDays(e.target.value)}
                 className="w-full px-4 py-3 rounded-xl border border-input bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
               />
               <p className="text-xs text-muted-foreground">
-                0 = today only. Home shows at most 6.
+                {`0 = today only. Home shows at most ${MAX_LEAD_DAYS}.`}
               </p>
               {!leadValid && (
-                <p className="text-xs text-destructive">Must be 0 to 6 days</p>
+                <p className="text-xs text-destructive">
+                  Must be 0 to {MAX_LEAD_DAYS} days
+                </p>
               )}
             </div>
 
