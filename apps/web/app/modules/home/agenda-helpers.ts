@@ -1072,6 +1072,27 @@ export function shouldShowWaitingSection(
   return waitingCount > 0 || (dragging && !isPast);
 }
 
+/** The collapsed Completed section's whole header copy: the count is the
+ *  summary and clicking reveals the parked rows. The dump covers finished
+ *  tasks (completed or discarded) and done occurrences alike, so the copy
+ *  names no kind. */
+export function completedSectionLabel(count: number): string {
+  if (count <= 0) return 'No completed items';
+  return `${count} completed`;
+}
+
+/** The main pile's placeholder copy when it holds no rows — `null` means the
+ *  day paints no placeholder. A Completed dump alone is the day's content, so
+ *  "Nothing planned" above it would contradict the rows below. Waiting rows
+ *  keep the "else" form: their own section above holds the plan. */
+export function emptyMainPileLabel(
+  waitingCount: number,
+  completedCount: number,
+): string | null {
+  if (waitingCount > 0) return 'Nothing else planned';
+  return completedCount > 0 ? null : 'Nothing planned';
+}
+
 /** What one dnd-kit drop should do — the pure decision HomePage's
  *  `handleDragEnd` acts on. `items` is `streamItemsOf` (page `items` plus
  *  `backlog`), and `streamItemIds` names the rows painted in a day stream
