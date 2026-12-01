@@ -479,9 +479,10 @@ pub async fn create_routine(
 ///   `lead_days` stored, so the retried save prunes the same window again.
 /// - After the save the horizon is refilled **when the rule changed or
 ///   `lead_days` is present** (changed or not), for **tomorrow …
-///   today + lead_days** (`include_today: false`): the edit never adds an occurrence or agenda row
-///   on today; the next `*/15` cron tick fills today if the rule covers it. A
-///   grown lead therefore materializes `tomorrow … today + lead_days` at once.
+///   today + lead_days** (`include_today: false`): the edit never adds an
+///   occurrence or agenda row on today; the next `*/15` cron tick fills today
+///   if the rule covers it. A grown lead therefore materializes
+///   `tomorrow … today + lead_days` at once.
 ///   That refill is best-effort — a failure must not 500 an edit whose prunes
 ///   already happened. Today and the past are never deleted or edited, and
 ///   neither is any row the user touched. A body with neither a changed rule
