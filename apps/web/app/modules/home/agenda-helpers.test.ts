@@ -721,18 +721,37 @@ test('isProgrammaticScroll: the tolerance is a parameter', () => {
 
 // ── historyScrollIntent ─────────────────────────────────────────────────
 
+/** The shape of one node in a fake target: a host may expose a boolean, an
+ *  attribute reader, both, or neither. */
+type FakeNode = {
+  isContentEditable?: boolean;
+  getAttribute?: (name: string) => string | null;
+};
+
 /** A fake element that answers `closest` for exactly the EXPORTED selectors the
  *  rule asks about, so a rule edit that renames a selector fails here instead of
  *  drifting past a hand-written string. */
 function fakeTarget(
   ...nodes: {
     selector: string;
-    node: { isContentEditable?: boolean };
+    node: FakeNode;
   }[]
 ): HistoryScrollTarget {
   return {
     closest: (selector) =>
       nodes.find((entry) => entry.selector === selector)?.node ?? null,
+  };
+}
+
+/** A `[contenteditable]` host that exposes NO `isContentEditable` boolean — an
+ *  SVG-typed host or a duck-typed stub — and can only report its own attribute:
+ *  `getAttribute('contenteditable')` answers `attribute`. `'no-reader'` models a
+ *  node with no `getAttribute` at all, the shape the rule must treat as not
+ *  editable. */
+function attributeHost(attribute: string | null | 'no-reader'): FakeNode {
+  if (attribute === 'no-reader') return {};
+  return {
+    getAttribute: (name) => (name === 'contenteditable' ? attribute : null),
   };
 }
 
@@ -781,10 +800,15 @@ test('historyScrollIntent: an UP key inside a field never pages history', () => 
 test('historyScrollIntent: contenteditable="false" is NOT editable', () => {
   // The naive `closest('[contenteditable]')` swallows the keys here: a widget
   // that disables a region is a real opt-out, not an editing surface.
-  const disabled = fakeTarget({
-    selector: CONTENTEDITABLE_SELECTOR,
-    node: { isContentEditable: false },
-  });
+  const disabled = fakeTarget(
+    {
+      selector: CONTENTEDITABLE_SELECTOR,
+      node: { isContentEditable: false },
+    },
+    // The editable ancestor `closest(EDITABLE_HOST_SELECTOR)` really returns
+    // from inside the island, so a rule that trusts that walk would page.
+    { selector: EDITABLE_HOST_SELECTOR, node: { isContentEditable: true } },
+  );
   for (const key of ['PageUp', 'ArrowUp', 'Home']) {
     assert.equal(
       historyScrollIntent({ type: 'keydown', key, target: disabled }),
@@ -815,32 +839,52 @@ test('historyScrollIntent: the nearest [contenteditable] host decides', () => {
     'ignore',
     '<input> is a field',
   );
-  // A host with no boolean to expose: the explicit-value selector decides.
-  const unknownHost = fakeTarget(
-    { selector: CONTENTEDITABLE_SELECTOR, node: {} },
+  // A host with no `isContentEditable` boolean to expose — an SVG-typed host, a
+  // duck-typed stub — is resolved by its OWN attribute: the three editable
+  // spellings are editable, `false` is the opt-out, and "no opinion" (attribute
+  // absent, unreadable, or no `getAttribute` at all) is NOT editable. That last
+  // direction is deliberate: one history page in a case no shipped UI produces
+  // beats paging from inside an opted-out island.
+  const attributeCases: {
+    attribute: string | null | 'no-reader';
+    expected: 'intent' | 'ignore';
+  }[] = [
+    { attribute: 'true', expected: 'ignore' },
+    { attribute: '', expected: 'ignore' }, // the bare attribute
+    { attribute: 'plaintext-only', expected: 'ignore' },
+    { attribute: 'false', expected: 'intent' }, // the opt-out
+    { attribute: 'inherit', expected: 'intent' }, // an unrecognised value
+    { attribute: null, expected: 'intent' }, // no attribute at all
+    { attribute: 'no-reader', expected: 'intent' }, // no getAttribute
+  ];
+  for (const entry of attributeCases) {
+    const target = fakeTarget({
+      selector: CONTENTEDITABLE_SELECTOR,
+      node: attributeHost(entry.attribute),
+    });
+    for (const key of ['ArrowUp', 'PageUp', 'Home']) {
+      assert.equal(
+        historyScrollIntent({ type: 'keydown', key, target }),
+        entry.expected,
+        `${key} on contenteditable=${String(entry.attribute)}`,
+      );
+    }
+  }
+  // Not even the attribute read may fall back to the up-the-tree walk: a host
+  // that can only report `contenteditable="false"` is the opt-out even with an
+  // editable ancestor behind it.
+  const noBooleanIsland = fakeTarget(
+    { selector: CONTENTEDITABLE_SELECTOR, node: attributeHost('false') },
     { selector: EDITABLE_HOST_SELECTOR, node: { isContentEditable: true } },
   );
   assert.equal(
     historyScrollIntent({
       type: 'keydown',
       key: 'ArrowUp',
-      target: unknownHost,
-    }),
-    'ignore',
-    'fallback selector',
-  );
-  const unknownHostWithoutMatch = fakeTarget({
-    selector: CONTENTEDITABLE_SELECTOR,
-    node: {},
-  });
-  assert.equal(
-    historyScrollIntent({
-      type: 'keydown',
-      key: 'ArrowUp',
-      target: unknownHostWithoutMatch,
+      target: noBooleanIsland,
     }),
     'intent',
-    'no explicit editable value',
+    'no boolean, opted out, editable ancestor',
   );
 });
 
@@ -878,10 +922,15 @@ test('historyScrollIntent: a field outranks the host, and the nearest host outra
     },
     {
       shape: 'caret in a contenteditable="false" island',
-      target: fakeTarget({
-        selector: CONTENTEDITABLE_SELECTOR,
-        node: { isContentEditable: false },
-      }),
+      target: fakeTarget(
+        {
+          selector: CONTENTEDITABLE_SELECTOR,
+          node: { isContentEditable: false },
+        },
+        // A real DOM returns the OUTER editable host here; trusting that walk
+        // would answer 'ignore' from inside the opted-out island.
+        { selector: EDITABLE_HOST_SELECTOR, node: { isContentEditable: true } },
+      ),
       expected: 'intent',
     },
     {
@@ -1161,6 +1210,42 @@ test('visibleAgendaDays: an itemless past anchor day is NOT painted (ADR 0016)',
   assert.deepEqual(visibleAgendaDays(days, empty, TODAY), [TODAY]);
   // The spine itself is untouched: scrolling and anchoring still read it.
   assert.ok(days.includes('2026-08-15'));
+});
+
+test('visibleAgendaDays: a completed-only day is still painted', () => {
+  // The rule is "has any row at all", never "has a LIVING row": the amber
+  // pending count and the drag grips filter on `isAgendaItemPending`, and a
+  // living-row filter copied from them here would drop this day. A COMPLETED
+  // dump is a real reason to show a day.
+  const completed = groupItemsByDate([
+    taskItemAt('done', 'COMPLETED', '2026-08-21'),
+  ]);
+  assert.deepEqual(visibleAgendaDays(['2026-08-21'], completed, TODAY), [
+    '2026-08-21',
+  ]);
+  // Same for a `done` occurrence of a living routine.
+  const done = groupItemsByDate([
+    occurrenceItemAt('run', 'done', '2026-08-22'),
+  ]);
+  assert.deepEqual(visibleAgendaDays(['2026-08-22'], done, TODAY), [
+    '2026-08-22',
+  ]);
+});
+
+test('visibleAgendaDays: finished-only days paint in spine order, the empty day between stays out', () => {
+  // One spine with today absent on purpose, an empty day (26) between a
+  // completed-only day (25) and a done-occurrence-only day (27): both paint and
+  // the empty day does not, so order is pinned too. A living-row filter would
+  // paint neither and hide the empty-day rule behind an empty result.
+  const days = ['2026-08-25', '2026-08-26', '2026-08-27'];
+  const byDate = groupItemsByDate([
+    taskItemAt('done', 'COMPLETED', '2026-08-25'),
+    occurrenceItemAt('run', 'done', '2026-08-27'),
+  ]);
+  assert.deepEqual(visibleAgendaDays(days, byDate, TODAY), [
+    '2026-08-25',
+    '2026-08-27',
+  ]);
 });
 
 // ── anchorLandingPlan ───────────────────────────────────────────────────

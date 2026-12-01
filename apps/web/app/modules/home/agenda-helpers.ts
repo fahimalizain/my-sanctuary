@@ -392,8 +392,15 @@ export const EDITABLE_FIELD_SELECTOR = 'input, textarea, select';
 /** ANY `[contenteditable]` host, whatever its value — the value decides, and
  *  `contenteditable="false"` is a real, non-editable opt-out. */
 export const CONTENTEDITABLE_SELECTOR = '[contenteditable]';
-/** The host selector that excludes `contenteditable="false"` explicitly, for a
- *  node that cannot tell us its own resolution. */
+/** The query a `closest()` walk would use to ask "is anything editable up the
+ *  tree": the field tags plus the three editable `contenteditable` spellings.
+ *  This rule deliberately does NOT ask it — from a caret inside a
+ *  `contenteditable="false"` island that sits inside an editable host, that
+ *  walk steps past the opt-out and answers `true`, so a key aimed at the
+ *  widget would page history. The nearest host, and its OWN boolean-or-
+ *  attribute, decide instead. Kept exported because the tests model the trap
+ *  with it: they answer it with the editable ancestor a real DOM returns from
+ *  inside an island, so an implementation that trusts the walk fails them. */
 export const EDITABLE_HOST_SELECTOR =
   'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
 
@@ -416,8 +423,35 @@ function editableStateOf(node: unknown): boolean | null {
   return typeof state === 'boolean' ? state : null;
 }
 
+/** A matched node's own `contenteditable` ATTRIBUTE, for a host that exposes no
+ *  `isContentEditable` boolean (an SVG-typed host, a duck-typed stub). `''`
+ *  (the bare attribute), `true` and `plaintext-only` are editable, `false` is
+ *  the opt-out, and an absent attribute is no opinion. So is a node that cannot
+ *  report the attribute at all, or reports a value that is none of those
+ *  spellings — see `isEditableTarget` for why that direction is the safe one. */
+function editableAttributeOf(node: unknown): boolean | null {
+  if (typeof node !== 'object' || node === null) return null;
+  const { getAttribute } = node as {
+    getAttribute?: (name: string) => string | null;
+  };
+  if (typeof getAttribute !== 'function') return null;
+  const raw = getAttribute.call(node, 'contenteditable');
+  if (raw === '' || raw === 'true' || raw === 'plaintext-only') return true;
+  if (raw === 'false') return false;
+  return null;
+}
+
 /** A field or an editable host is editing, not paging: `historyScrollIntent`
- *  must never read a caret moving as a request for older weeks. */
+ *  must never read a caret moving as a request for older weeks. The field probe
+ *  comes FIRST (`<input>` reports `isContentEditable` false), then the nearest
+ *  `[contenteditable]` host decides by its own `isContentEditable` boolean and
+ *  then by its own attribute — never by a `closest()` walk for "anything
+ *  editable up the tree", which steps past a `contenteditable="false"` island
+ *  to an editable ancestor and answers `true` from inside the opt-out.
+ *  The approximation: an unrecognised `contenteditable` value and a node that
+ *  cannot expose its attribute are treated as NOT editable. That is the
+ *  deliberate direction — the cost is one history page load in a case no
+ *  shipped UI produces, against paging from inside an opted-out island. */
 function isEditableTarget(
   target: HistoryScrollTarget | null | undefined,
 ): boolean {
@@ -435,7 +469,7 @@ function isEditableTarget(
   if (!host) return false;
   const resolved = editableStateOf(host);
   if (resolved !== null) return resolved;
-  return Boolean(target.closest(EDITABLE_HOST_SELECTOR));
+  return editableAttributeOf(host) === true;
 }
 
 export type HistoryScrollIntentType =
