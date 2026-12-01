@@ -1765,9 +1765,12 @@ export function HomePage() {
   // the content under it does not move.
   const historyLoadingRowRef = useRef<HTMLDivElement>(null);
   const historyLoadingRowHeightRef = useRef(0);
-  // The `scrollTop` our last programmatic write landed on (post-clamp), so a
-  // `scroll` event reporting exactly that position is recognised as ours and
-  // dropped by value. Cleared on every `scroll` event: see the listener below.
+  // The `scrollTop` our last programmatic write MOVED to, so a `scroll` event
+  // reporting exactly that position is recognised as ours and dropped by value.
+  // Only a write that moved is recorded here: a write the browser clamps to
+  // where the container already was dispatches no `scroll` event, so recording
+  // it would leave a value nothing consumes. Cleared on every `scroll` event:
+  // see the listener below.
   const expectedScrollTopRef = useRef<number | null>(null);
   // A press on the stream is a STATE, not an event: a scrollbar drag is one
   // press and many scrolls, so the hold stays open until a release is seen —
@@ -1800,6 +1803,17 @@ export function HomePage() {
   // before the user has seen the anchor. Armed at the end of the landing layout
   // effect (see below), whether or not the anchor day itself is painted.
   const historyArmedRef = useRef(false);
+  // Does a history fetch already have a start in flight? `isFetchingOlderHistory`
+  // is RENDERED state, and one press dispatches `pointerdown` AND `mousedown`,
+  // both of which ask in the same task — before a re-render can make the flag
+  // true — so that flag alone would let the second ask cancel and restart the
+  // page the first one started. This synchronous half-gate closes that window.
+  // Cleared when the eager fetch settles, and once the `historyEnabled` flip has
+  // rendered (the query's own in-flight flag gates from then on).
+  const historyStartInFlightRef = useRef(false);
+  const clearHistoryStartInFlight = useCallback(() => {
+    historyStartInFlightRef.current = false;
+  }, []);
   // Scroll geometry captured before a history week loads, so the extra height
   // can be added to `scrollTop` afterwards — the anchor must not jump.
   const prependRef = useRef<{
@@ -1908,9 +1922,25 @@ export function HomePage() {
       ) {
         return false;
       }
+      // One press, one start: the second input event of a click's
+      // `pointerdown`+`mousedown` pair lands before `isFetchingOlderHistory` has
+      // re-rendered true, so this synchronous ref is the half of the gate the
+      // rendered flag cannot cover.
+      if (historyStartInFlightRef.current) return false;
+      historyStartInFlightRef.current = true;
       rememberPrepend();
-      if (historyEnabled) void fetchOlderHistory();
-      else setHistoryEnabled(true);
+      if (historyEnabled) {
+        // The eager fetch owns the start flag until it settles; both arms, or a
+        // rejected page would leave it stuck and block every later fetch.
+        void fetchOlderHistory().then(
+          clearHistoryStartInFlight,
+          clearHistoryStartInFlight,
+        );
+      } else {
+        // No local promise: the state flip opens the query, and the effect below
+        // clears the flag once that state has rendered.
+        setHistoryEnabled(true);
+      }
       if (mode === 'auto') {
         autoLoadRef.current = recordHistoryAutoPage(autoLoadRef.current);
       }
@@ -1924,6 +1954,7 @@ export function HomePage() {
       isFetchingOlderHistory,
       fetchOlderHistory,
       rememberPrepend,
+      clearHistoryStartInFlight,
     ],
   );
 
@@ -1937,17 +1968,24 @@ export function HomePage() {
     maybeFetchPreviousPage();
   }, [maybeFetchPreviousPage]);
 
+  // The enable path's start gate: the state that consumes the start has
+  // rendered, so the query's own in-flight flag is the gate from here on.
+  useEffect(() => {
+    if (historyEnabled) historyStartInFlightRef.current = false;
+  }, [historyEnabled]);
+
   // THE policy for the top edge, in one place: the budget ref above and the
   // `HistoryAutoLoad` docs point here rather than restating it.
   //
   // 1. Our own `scrollTop` writes are dropped by value. Home writes it for the
   //    loading row's ±32px and for the week prepend's delta, and each write
-  //    dispatches `scroll`; the write sites record the position the browser
-  //    actually landed on, and a `scroll` reporting that position is ours. The
-  //    expectation is cleared on EVERY event — consumed or not — so one that
-  //    produced no matching event can never swallow a later real scroll. This
-  //    check runs FIRST, before the press state: a compensation write is never
-  //    intent, even mid-drag.
+  //    that MOVES dispatches `scroll`; the write sites record the position the
+  //    browser landed on, and a `scroll` reporting that position is ours. A
+  //    write the browser clamps to where the container already was dispatches
+  //    no event at all, so it records nothing; and the expectation is cleared
+  //    on EVERY event — consumed or not — so a stale one cannot survive to
+  //    swallow a later real scroll. This check runs FIRST, before the press
+  //    state: a compensation write is never intent, even mid-drag.
   // 2. A press in progress is not budgeted. `pointerdown`/`mousedown` opens a
   //    hold, and every `scroll` while it is held is intent — one press, many
   //    scrolls, so a scrollbar drag walks the history instead of loading one
@@ -1992,6 +2030,8 @@ export function HomePage() {
       type: event.type as HistoryScrollIntentEvent['type'],
       key: event instanceof KeyboardEvent ? event.key : undefined,
       deltaY: event instanceof WheelEvent ? event.deltaY : undefined,
+      // A key some widget already handled is not a history gesture.
+      defaultPrevented: event.defaultPrevented,
       // EventTarget is not structurally a target: the helper duck-types it.
       target: event.target as HistoryScrollTarget | null,
     });
@@ -2005,19 +2045,27 @@ export function HomePage() {
     };
     // Every path that ends a press, in one place: the page sees no `pointerup`
     // for a release outside the window, so blur and visibility have to close it
-    // or the hold sticks for the life of the page. `mouseup` on the root is the
-    // older-engine fallback.
+    // or the hold sticks for the life of the page.
     const onVisibilityChange = () => {
       if (document.hidden) clearPointerHold();
     };
+    // The release listeners live on the WINDOW, in the capture phase — not on
+    // the container. A press can start on the stream and end over the header,
+    // the nav, or outside the element, and a container-bound listener never
+    // hears that release, which would leave every later scroll unbudgeted.
+    // Capture keeps the release ahead of any handler that might stop
+    // propagation, and the same options object removes it, so the removal
+    // cannot silently miss. `mouseup` stays as the older-engine fallback for a
+    // browser without pointer events.
+    const releaseOptions: AddEventListenerOptions = { capture: true };
     root.addEventListener('scroll', onScroll, { passive: true });
     root.addEventListener('wheel', onInput, { passive: true });
     root.addEventListener('pointerdown', onInput, { passive: true });
     root.addEventListener('mousedown', onInput, { passive: true });
     root.addEventListener('touchmove', onInput, { passive: true });
-    root.addEventListener('pointerup', clearPointerHold);
-    root.addEventListener('pointercancel', clearPointerHold);
-    root.addEventListener('mouseup', clearPointerHold);
+    window.addEventListener('pointerup', clearPointerHold, releaseOptions);
+    window.addEventListener('pointercancel', clearPointerHold, releaseOptions);
+    window.addEventListener('mouseup', clearPointerHold, releaseOptions);
     window.addEventListener('keydown', onInput);
     window.addEventListener('blur', clearPointerHold);
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -2027,9 +2075,13 @@ export function HomePage() {
       root.removeEventListener('pointerdown', onInput);
       root.removeEventListener('mousedown', onInput);
       root.removeEventListener('touchmove', onInput);
-      root.removeEventListener('pointerup', clearPointerHold);
-      root.removeEventListener('pointercancel', clearPointerHold);
-      root.removeEventListener('mouseup', clearPointerHold);
+      window.removeEventListener('pointerup', clearPointerHold, releaseOptions);
+      window.removeEventListener(
+        'pointercancel',
+        clearPointerHold,
+        releaseOptions,
+      );
+      window.removeEventListener('mouseup', clearPointerHold, releaseOptions);
       window.removeEventListener('keydown', onInput);
       window.removeEventListener('blur', clearPointerHold);
       document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -2121,10 +2173,14 @@ export function HomePage() {
     prependRef.current = null;
     const delta = root.scrollHeight - recorded.scrollHeight;
     if (delta > 0) {
+      const before = root.scrollTop;
       root.scrollTop += delta;
-      // The value the browser actually landed on (it clamps at the edges), so
-      // the `scroll` event this write dispatches matches it and is dropped.
-      expectedScrollTopRef.current = root.scrollTop;
+      // Only a write that MOVED dispatches `scroll`; one the browser clamps to
+      // where the container already was records nothing, so it cannot leave an
+      // expectation behind for a later real scroll to match by accident.
+      if (root.scrollTop !== before) {
+        expectedScrollTopRef.current = root.scrollTop;
+      }
       // The new height pushes the top sentinel out of view (well past the
       // observer's 240px margin), but its stale "intersecting" flag would let
       // the scroll event from this very write start another prepend. The next
@@ -2144,8 +2200,14 @@ export function HomePage() {
     const previous = historyLoadingRowHeightRef.current;
     if (next === previous) return;
     historyLoadingRowHeightRef.current = next;
+    const before = root.scrollTop;
     root.scrollTop += next - previous;
-    expectedScrollTopRef.current = root.scrollTop;
+    // Unmounting the row at the top edge clamps this to 0 and dispatches no
+    // `scroll` event at all; recording 0 there would let the next genuine
+    // scroll within the tolerance be dropped as ours.
+    if (root.scrollTop !== before) {
+      expectedScrollTopRef.current = root.scrollTop;
+    }
   }, [hasPages, isLoadingOlderHistory]);
 
   // The history fetch settled without growing the cache into a new oldest week

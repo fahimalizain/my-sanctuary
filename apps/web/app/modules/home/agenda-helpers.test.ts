@@ -20,7 +20,8 @@
 // otherwise chain a fetch per settle. `isProgrammaticScroll` pins the value
 // guard that keeps Home's own `scrollTop` writes from reading as user scrolls,
 // and `historyScrollIntent` pins the deliberate-gesture rule — keys, wheel
-// direction and the editable-target exclusion — as one pure function.
+// direction, and the editable-target and open-overlay exclusions — as one pure
+// function.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -64,6 +65,7 @@ import {
   moveItemToBacklog,
   moveStreamItem,
   noteHistoryIntersection,
+  OPEN_OVERLAY_SELECTOR,
   openTaskMoveTargetAt,
   partitionAgendaItems,
   placeUndatedTaskOnToday,
@@ -649,11 +651,15 @@ test('isProgrammaticScroll: nothing pending means never ours', () => {
   assert.equal(isProgrammaticScroll(999, null), false);
 });
 
-test('isProgrammaticScroll: a clamp is recorded, not the computed target', () => {
-  // Writing `−32` at `scrollTop 0` leaves the browser at 0, so the recorded
-  // expectation is 0 and the event it dispatches reports 0.
+test('isProgrammaticScroll: the comparison is by value, within the tolerance', () => {
+  // Home records only a write that MOVED the container, so the recorded value
+  // is where the browser actually landed — a clamped write fires no `scroll`
+  // event, so there is no expectation to recognise. What this pins is the
+  // comparison: a real scroll that lands within the tolerance of the recorded
+  // position is indistinguishable from ours by design, and two pixels off it is
+  // a real scroll. (The clamp case is Home's: it records nothing there.)
   assert.equal(isProgrammaticScroll(0, 0), true);
-  // Two pixels off a recorded 0 is a real scroll, not the clamp.
+  assert.equal(isProgrammaticScroll(0.6, 0), true);
   assert.equal(isProgrammaticScroll(2, 0), false);
 });
 
@@ -894,6 +900,128 @@ test('historyScrollIntent: a press or a touch move is always intent', () => {
       historyScrollIntent({ type, target: { isContentEditable: true } }),
       'intent',
       `${type} in a contenteditable`,
+    );
+  }
+});
+
+test('historyScrollIntent: a keydown a widget already consumed is no gesture', () => {
+  // A handled key still bubbles to the window listener, so `defaultPrevented`
+  // is the only thing that can tell it apart from an unhandled one.
+  assert.equal(
+    historyScrollIntent({
+      type: 'keydown',
+      key: 'ArrowUp',
+      defaultPrevented: true,
+    }),
+    'ignore',
+  );
+  for (const key of ['PageUp', 'ArrowUp', 'Home']) {
+    assert.equal(
+      historyScrollIntent({ type: 'keydown', key, defaultPrevented: false }),
+      'intent',
+      `${key} unconsumed`,
+    );
+    assert.equal(
+      historyScrollIntent({ type: 'keydown', key, defaultPrevented: true }),
+      'ignore',
+      `${key} consumed`,
+    );
+  }
+  // Absent means nothing consumed it.
+  assert.equal(
+    historyScrollIntent({ type: 'keydown', key: 'ArrowUp' }),
+    'intent',
+  );
+});
+
+test('historyScrollIntent: an UP key inside an open overlay is no gesture', () => {
+  // The overlay the key belongs to: a dropdown item being arrowed through, a
+  // button in a dialog, the reschedule popover. Its keydowns reach the window
+  // listener too, and the widget owns them.
+  const inMenu = fakeTarget({
+    selector: OPEN_OVERLAY_SELECTOR,
+    node: {},
+  });
+  for (const key of ['PageUp', 'ArrowUp', 'Home']) {
+    assert.equal(
+      historyScrollIntent({ type: 'keydown', key, target: inMenu }),
+      'ignore',
+      key,
+    );
+  }
+  // The overlay wins over a plain, non-editable target — both exclusions are
+  // keydown-only, so an arrow in a menu is not "an arrow on a <div>".
+  assert.equal(
+    historyScrollIntent({
+      type: 'keydown',
+      key: 'ArrowUp',
+      target: inMenu,
+      defaultPrevented: false,
+    }),
+    'ignore',
+  );
+});
+
+test('historyScrollIntent: an UP key outside the stream is still a gesture', () => {
+  // The regression guard for the rejected `root.contains(event.target)`:
+  // keyboard paging runs with focus on `body` (or on nothing at all), which the
+  // stream does not contain, so a containment rule would answer 'ignore' for
+  // the ordinary case and kill keyboard paging. Only an open overlay may
+  // exclude a target.
+  const bare: (HistoryScrollTarget | null | undefined)[] = [
+    { tagName: 'DIV' },
+    { tagName: 'BODY' },
+    { tagName: 'SPAN', isContentEditable: false },
+    null,
+    undefined,
+  ];
+  for (const target of bare) {
+    assert.equal(
+      historyScrollIntent({ type: 'keydown', key: 'ArrowUp', target }),
+      'intent',
+      JSON.stringify(target),
+    );
+  }
+  // A duck-typed target that CAN answer `closest` but hits no overlay: nothing
+  // to exclude either.
+  assert.equal(
+    historyScrollIntent({
+      type: 'keydown',
+      key: 'ArrowUp',
+      target: fakeTarget(),
+    }),
+    'intent',
+    'plain <div>',
+  );
+});
+
+test('historyScrollIntent: an overlay excludes only the keydown answer', () => {
+  // An exclusion on the target is a keydown rule, not a target rule: a wheel,
+  // a held scroll and a press mean the same thing over a dialog as elsewhere.
+  const inDialog = fakeTarget({
+    selector: OPEN_OVERLAY_SELECTOR,
+    node: {},
+  });
+  assert.equal(
+    historyScrollIntent({ type: 'wheel', deltaY: -120, target: inDialog }),
+    'intent',
+    'wheel up',
+  );
+  assert.equal(
+    historyScrollIntent({ type: 'wheel', deltaY: 120, target: inDialog }),
+    'ignore',
+    'wheel down',
+  );
+  assert.equal(
+    historyScrollIntent({ type: 'scroll', held: true, target: inDialog }),
+    'intent',
+    'held scroll',
+  );
+  for (const type of ['pointerdown', 'mousedown', 'touchmove'] as const) {
+    assert.equal(
+      historyScrollIntent({ type, target: inDialog }),
+      'intent',
+      type,
     );
   }
 });

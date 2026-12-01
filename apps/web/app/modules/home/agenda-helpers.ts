@@ -340,12 +340,14 @@ export function recordHistoryAutoPage(state: HistoryAutoLoad): HistoryAutoLoad {
 
 /** Whether a `scroll` event reports a position WE wrote (the loading-row
  *  compensation, the prepend compensation) rather than a user scroll. HomePage
- *  records the value the browser actually landed on — post-clamp, so a
- *  write of `−32` at `scrollTop 0` records `0` — and this compares against it
- *  within `tolerancePx` (fractional device pixels on a zoomed display).
- *  `expected === null` is "no write is pending": never ours. The caller clears
- *  the expectation on EVERY scroll event, so a stale one cannot swallow a later
- *  real scroll. */
+ *  records the value only when its write actually MOVED `scrollTop`, and the
+ *  value it records is the position the browser landed on; a write the browser
+ *  clamps to where the container already was dispatches no `scroll` event, so
+ *  it records nothing at all. What is left to compare is a distance:
+ *  `|scrollTop − expected| <= tolerancePx` (fractional device pixels on a
+ *  zoomed display). `expected === null` is "no write is pending": never ours.
+ *  The caller clears the expectation on EVERY scroll event, so a stale one
+ *  cannot swallow a later real scroll. */
 export function isProgrammaticScroll(
   scrollTop: number,
   expected: number | null,
@@ -382,6 +384,14 @@ export const CONTENTEDITABLE_SELECTOR = '[contenteditable]';
  *  node that cannot tell us its own resolution. */
 export const EDITABLE_HOST_SELECTOR =
   'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
+
+/** An open overlay's own chrome: a Radix `PopoverContent`/`DialogContent`
+ *  carries `data-state="open"` and `role="dialog"`, and a dropdown's content
+ *  carries `role="menu"`. A keydown whose target sits inside one of these
+ *  belongs to that widget — the menu item being arrowed through, a button in a
+ *  dialog, the reschedule popover — not to the history stream. */
+export const OPEN_OVERLAY_SELECTOR =
+  '[data-state="open"], [role="dialog"], [role="menu"]';
 
 const EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
 
@@ -429,6 +439,9 @@ export interface HistoryScrollIntentEvent {
   key?: string;
   deltaY?: number;
   target?: HistoryScrollTarget | null;
+  /** For `keydown`: has a widget already consumed this key? A handled key still
+   *  reaches the window listener, so the rule has to drop it by itself. */
+  defaultPrevented?: boolean;
   /** For `scroll`: is a press (or a row drag) still in progress? */
   held?: boolean;
 }
@@ -438,23 +451,45 @@ function assertNever(value: never): never {
   throw new Error(`Unhandled history scroll intent: ${String(value)}`);
 }
 
+/** A keydown aimed at a widget inside an open overlay is that widget's, not the
+ *  stream's. A duck-typed target with no `closest` has nothing to match, so it
+ *  cannot be inside one. */
+function isInsideOpenOverlay(
+  target: HistoryScrollTarget | null | undefined,
+): boolean {
+  if (!target || typeof target.closest !== 'function') return false;
+  return Boolean(target.closest(OPEN_OVERLAY_SELECTOR));
+}
+
 /** The whole deliberate-gesture rule, in ONE helper: which input event on the
  *  stream counts as the user asking for older weeks. HomePage only listens and
  *  forwards, so moving, reusing or re-wiring a listener cannot drop a clause —
  *  notably the editable-target exclusion that keeps ArrowUp in the routine
  *  form's Days-ahead field from paging history.
  *
- *  `keydown` needs an UP key (`isHistoryScrollKey`) outside a field; `wheel`
- *  needs an upward delta; a `scroll` needs a press still held (a scrollbar drag
- *  is one press and many scrolls); a press or a touch move on the container is
- *  always intent (`null`/absent target included — nothing to prove editable). */
+ *  `keydown` needs an UP key (`isHistoryScrollKey`), outside a field, outside
+ *  an open overlay, and not already consumed. The last two exist because the
+ *  listener sits on the window: an `ArrowUp` inside a Radix menu item, a button
+ *  in a dialog or the reschedule popover (`OPEN_OVERLAY_SELECTOR`) belongs to
+ *  that widget, and a key a widget already handled (`preventDefault`) is not
+ *  ours either. Containment in the stream (`root.contains(event.target)`) was
+ *  rejected as the overlay exclusion: it would also reject the ordinary case,
+ *  where focus sits on `body` and `body` is therefore not contained by the
+ *  stream — keyboard paging would stop working altogether.
+ *
+ *  `wheel` needs an upward delta; a `scroll` needs a press still held (a
+ *  scrollbar drag is one press and many scrolls); a press or a touch move on
+ *  the container is always intent (`null`/absent target included — nothing to
+ *  prove editable). */
 export function historyScrollIntent(
   event: HistoryScrollIntentEvent,
 ): 'intent' | 'ignore' {
   switch (event.type) {
     case 'keydown':
+      if (event.defaultPrevented === true) return 'ignore';
       return isHistoryScrollKey(event.key ?? '') &&
-        !isEditableTarget(event.target)
+        !isEditableTarget(event.target) &&
+        !isInsideOpenOverlay(event.target)
         ? 'intent'
         : 'ignore';
     case 'wheel':
