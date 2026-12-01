@@ -223,6 +223,18 @@ export function streamBounds(
   return { from: first.from, to: last.to };
 }
 
+/** True when a row dated `date` sits in the **Backlog's dated stretch**: it is
+ *  past the loaded stream's last day, a day the stream never paints (ADR 0007),
+ *  so a move there has to say where the row went. `streamEnd` is the default
+ *  read's own `to` (server-side `today + MAX_LEAD_DAYS`), never a locally
+ *  re-derived bound — the client mirrors the server, and the server's constant
+ *  is what sets the stream end. The boundary day itself is a normal stream row.
+ *  An absent/empty `streamEnd` is "unknown", and unknown must never claim
+ *  Backlog: this helper is the ONE home of that rule, so no caller guards it. */
+export function isInDatedBacklog(date: string, streamEnd: string): boolean {
+  return !!streamEnd && date > streamEnd;
+}
+
 /** The next history window to request (ADR 0007): the default read ends at
  *  `today + MAX_LEAD_DAYS` and every history page sits strictly before the
  *  anchor, so this is the ONE read that pages BACK. The window is 7 inclusive

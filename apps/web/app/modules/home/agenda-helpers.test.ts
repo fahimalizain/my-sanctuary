@@ -58,6 +58,7 @@ import {
   type HistoryScrollTarget,
   isAgendaItemParked,
   isAgendaItemPending,
+  isInDatedBacklog,
   isOpenBacklogTask,
   isPlannedBacklogTask,
   isProgrammaticScroll,
@@ -470,6 +471,48 @@ test('streamBounds: the first page starts the span, the last ends it', () => {
     from: '2026-08-23',
     to: '2026-08-29',
   });
+});
+
+// ── isInDatedBacklog ────────────────────────────────────────────────────
+
+/** The default read's own `to`: server-side `today + MAX_LEAD_DAYS` (30). */
+const STREAM_END = '2026-09-22';
+
+test('isInDatedBacklog: a row on the stream end is a normal stream row', () => {
+  // The regression the review found: the stream PAINTS its last day, so a row
+  // sitting on it is not in the Backlog's dated stretch.
+  assert.equal(isInDatedBacklog(STREAM_END, STREAM_END), false);
+});
+
+test('isInDatedBacklog: the day after the stream end is dated backlog', () => {
+  assert.equal(isInDatedBacklog('2026-09-23', STREAM_END), true);
+});
+
+test('isInDatedBacklog: a mid-stream future day is not backlog', () => {
+  // The pre-0015 rule was `today + 6`, so today+7 was labelled Backlog even
+  // though the 30-day stream paints it — the mislabel this helper removes.
+  assert.equal(isInDatedBacklog('2026-08-30', STREAM_END), false);
+});
+
+test('isInDatedBacklog: the sentinel is backlog, a day inside the stream is not', () => {
+  assert.equal(isInDatedBacklog(BACKLOG_DATE, STREAM_END), true);
+  assert.equal(isInDatedBacklog('2026-09-21', STREAM_END), false);
+});
+
+test('isInDatedBacklog: an absent stream end is unknown, never backlog', () => {
+  // The helper is the ONE owner of this rule: an absent stream end is
+  // "unknown", and unknown must never claim Backlog.
+  assert.equal(isInDatedBacklog(TODAY, ''), false);
+  assert.equal(isInDatedBacklog(BACKLOG_DATE, ''), false);
+});
+
+test('isInDatedBacklog: the caller supplies the bound', () => {
+  // Never a re-derivation of `today + MAX_LEAD_DAYS`: the same date follows
+  // whatever `streamEnd` the caller passes.
+  const date = '2026-09-01';
+  assert.equal(isInDatedBacklog(date, date), false);
+  assert.equal(isInDatedBacklog(date, '2026-09-02'), false);
+  assert.equal(isInDatedBacklog(date, '2026-08-31'), true);
 });
 
 // ── previousHistoryWindow / historyPageZero ─────────────────────────────

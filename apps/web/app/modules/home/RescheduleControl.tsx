@@ -31,12 +31,12 @@ import {
 import { cn } from '@/lib/utils';
 import type { AgendaItemRecord } from '../../types';
 import { WEEK_DAYS, monthGridDays } from '../calendar/lib/week-layout';
-import { addCivilDays } from '../routines/rrule-preview';
 import {
   agendaDateLabel,
   agendaShortDateLabel,
   canMoveToBacklog,
   canUnschedule,
+  isInDatedBacklog,
   rescheduleMaxDate,
   reschedulePickerMonth,
   reschedulePresets,
@@ -89,6 +89,9 @@ export interface RescheduleControlProps {
   item: AgendaItemRecord;
   label: string;
   serverToday: string;
+  /** The loaded stream's last day, from the default read's `to` — a row dated
+   *  past it is in the Backlog's dated stretch (ADR 0007). */
+  streamEnd: string;
   /** Shared row action styling (the 24px icon button). */
   triggerClassName: string;
   /** This row's calendar move is the request in flight: the trigger swaps to
@@ -109,6 +112,7 @@ export function RescheduleControl({
   item,
   label,
   serverToday,
+  streamEnd,
   triggerClassName,
   busy = false,
   disabled = false,
@@ -157,9 +161,7 @@ export function RescheduleControl({
   const beyondDateRange =
     !!serverToday && !!maxDate && item.local_date > maxDate;
   const inDatedBacklog =
-    !!serverToday &&
-    !beyondDateRange &&
-    item.local_date > addCivilDays(serverToday, 6);
+    !beyondDateRange && isInDatedBacklog(item.local_date, streamEnd);
   const currentLabel = beyondDateRange
     ? item.task?.status === 'PLANNED'
       ? 'Planned'

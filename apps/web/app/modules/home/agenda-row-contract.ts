@@ -23,6 +23,11 @@ export interface AgendaRowHandlers {
   /** The slot whose request is in flight for this row, or null — feeds
    *  `AgendaItemRow`'s `pending` spinner/disabled contract. */
   pendingOf: (itemId: string) => RowBusySlot | null;
+  /** The loaded stream's last day (the default read's `to`). A row dated past
+   *  it lives in the Backlog's dated stretch, not the stream (ADR 0007).
+   *  It rides on this object because every row already receives it, and
+   *  HomePage is its only owner. */
+  streamEnd: string;
 }
 
 /** The one control on a row that shows the spinner while its mutation is in

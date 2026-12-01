@@ -106,8 +106,6 @@ import {
 } from './agenda-row-contract';
 import { BacklogSection } from './BacklogSection';
 import { PlannedSection } from './PlannedSection';
-import { addCivilDays } from '../routines/rrule-preview';
-import { MAX_LEAD_DAYS } from '../routines/lead-days';
 import {
   addMonthsClamp,
   agendaDateLabel,
@@ -127,6 +125,7 @@ import {
   type HistoryAutoLoad,
   type HistoryScrollIntentEvent,
   type HistoryScrollTarget,
+  isInDatedBacklog,
   isProgrammaticScroll,
   mayAutoLoadHistory,
   moveItemToBacklog,
@@ -181,6 +180,8 @@ export function HomePage() {
   // every read; anchors the day headers, the Play gate, the reschedule floor
   // and the Today button.
   const serverToday = currentPage?.today ?? '';
+  // The default read's last day — the stream's own end (`isInDatedBacklog`).
+  const streamEnd = currentPage?.to ?? '';
   const anchorDate = currentPage?.anchor_date ?? '';
   // The server's oldest row — the floor of the history walk (`earliest_date`),
   // and what decides whether history has anything to load at all.
@@ -513,15 +514,11 @@ export function HomePage() {
 
   /** Confirmation for a successful move. A target past the loaded stream's
    *  last day lives in the Backlog's dated stretch; saying so prevents "it
-   *  disappeared" when the row leaves the main stream. The stream end is the
-   *  default read's own `to` (today + the lead horizon), so a row that lands
-   *  inside it is never mislabelled as backlog. */
+   *  disappeared" when the row leaves the main stream. `isInDatedBacklog` owns
+   *  both that rule and its unknown-stream-end answer. */
   const showMoveNotice = (moved: AgendaItemRecord) => {
     const date = moved.local_date;
-    const streamEnd =
-      currentPage?.to ||
-      (serverToday ? addCivilDays(serverToday, MAX_LEAD_DAYS) : '');
-    const inDatedBacklog = !!streamEnd && date > streamEnd;
+    const inDatedBacklog = isInDatedBacklog(date, streamEnd);
     const relative = agendaDateLabel(date, serverToday);
     const absolute = agendaShortDateLabel(date, serverToday);
     const dateLabel =
@@ -2332,6 +2329,7 @@ export function HomePage() {
     onPauseOccurrence: (entry) => void handlePauseOccurrence(entry),
     onRenameOccurrence: (entry) => openRename(entry),
     pendingOf,
+    streamEnd,
   };
 
   return (
