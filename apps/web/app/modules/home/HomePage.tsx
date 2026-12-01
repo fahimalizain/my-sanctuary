@@ -1784,11 +1784,13 @@ export function HomePage() {
   // CHANGES, so a moored sentinel needs this to be re-checked after every
   // fetch settles (see `maybeFetchMore`).
   const topVisibleRef = useRef(false);
-  // The auto path's page budget — the backstop half of the top-edge policy
-  // (`isProgrammaticScroll` is the other). The observer is rebuilt on every
-  // settle and reports the (still-visible) sentinel again, and a page that
-  // paints no height — every day on it hidden — never pushes it out of view, so
-  // without this a settle would chain another fetch.
+  // The auto path's page budget — the budget half of the top-edge policy, with
+  // `isProgrammaticScroll` (our own writes) and the held press as the other
+  // two; the scroll listener's comment below states the whole rule. The
+  // observer is rebuilt on every settle and reports the (still-visible)
+  // sentinel again, and a page that paints no height — every day on it hidden —
+  // never pushes it out of view, so without this a settle would chain another
+  // fetch.
   const autoLoadRef = useRef<HistoryAutoLoad>({
     intersecting: false,
     loaded: 0,
@@ -1935,7 +1937,8 @@ export function HomePage() {
     maybeFetchPreviousPage();
   }, [maybeFetchPreviousPage]);
 
-  // THE policy for the top edge, in one place.
+  // THE policy for the top edge, in one place: the budget ref above and the
+  // `HistoryAutoLoad` docs point here rather than restating it.
   //
   // 1. Our own `scrollTop` writes are dropped by value. Home writes it for the
   //    loading row's ±32px and for the week prepend's delta, and each write

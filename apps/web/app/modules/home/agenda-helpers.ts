@@ -288,24 +288,20 @@ export function historyPageZero(
   ]);
 }
 
-/** The top sentinel's auto-load budget — the backstop half of the policy. Our
- *  own `scrollTop` writes are ignored by VALUE (`isProgrammaticScroll`), and a
- *  real input event — decided in ONE place by `historyScrollIntent`: an upward
- *  wheel, a touch move, a press on the container, or one of the scroll keys —
- *  is a deliberate gesture and bypasses this budget. EVERY other scroll is
- *  budgeted here to one page per sentinel intersection change: momentum after a
- *  fling, an animated `scrollIntoView`, and a scrollbar drag's own events
- *  between its presses.
+/** The top-edge auto-load budget — the budget half of the top-edge policy. The
+ *  scroll listener's comment in `HomePage` is the one statement of the whole
+ *  rule; `isProgrammaticScroll` (our own writes, dropped by value) and the held
+ *  press plus `historyScrollIntent` (deliberate input) are the other two. What
+ *  this half alone needs explaining:
  *
- *  Why a budget is still needed on top of the value guard: the observer is
- *  rebuilt whenever a fetch settles — so it fires an initial callback on every
- *  settle — and a page that paints no height (every day in it hidden, ADR 0016)
- *  leaves the sentinel moored in view, so a naive "still intersecting ⇒ fetch"
- *  chains one request per settle. `loaded` counts auto-started pages since the
- *  sentinel's last intersection CHANGE; one page per change is the whole
- *  budget. The walk itself still stops at `earliest_date`
- *  (`previousHistoryWindow`), and a gesture burst cannot chain either:
- *  `canLoad` is false while a fetch is in flight. */
+ *  The observer is rebuilt whenever a fetch settles — so it fires an initial
+ *  callback on every settle — and a page that paints no height (every day in it
+ *  hidden, ADR 0016) leaves the sentinel moored in view, so a naive "still
+ *  intersecting ⇒ fetch" chains one request per settle. `loaded` counts
+ *  auto-started pages since the sentinel's last intersection CHANGE; one page
+ *  per change is the whole budget. The walk itself still stops at
+ *  `earliest_date` (`previousHistoryWindow`), and a gesture burst cannot chain
+ *  either: `canLoad` is false while a fetch is in flight. */
 export interface HistoryAutoLoad {
   intersecting: boolean;
   /** Auto-started pages since the sentinel's last intersection CHANGE. */
@@ -437,6 +433,11 @@ export interface HistoryScrollIntentEvent {
   held?: boolean;
 }
 
+/** Compile-time exhaustiveness: a new intent type fails here, naming itself. */
+function assertNever(value: never): never {
+  throw new Error(`Unhandled history scroll intent: ${String(value)}`);
+}
+
 /** The whole deliberate-gesture rule, in ONE helper: which input event on the
  *  stream counts as the user asking for older weeks. HomePage only listens and
  *  forwards, so moving, reusing or re-wiring a listener cannot drop a clause —
@@ -465,7 +466,7 @@ export function historyScrollIntent(
     case 'touchmove':
       return 'intent';
   }
-  return 'ignore';
+  return assertNever(event.type);
 }
 
 /** All loaded items bucketed by their civil `local_date`, each bucket in the
