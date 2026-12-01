@@ -3,15 +3,16 @@
 // 0009, slice 7). One vertically scrolling run of civil days inside its own
 // scroll container: opening the page lands on the server's `anchor_date` (the
 // oldest past day that still has something pending), scroll UP for history,
-// DOWN to the end of today+6. There is NO future page — each loaded page paints
-// its own `from…to`, so a history page and a later anchor never get gap-filled
-// into a wall of empty days. The cache itself is two reads
-// (`queries/agenda.ts`): the default window (`anchor_date … today+6` plus the
-// backlog) is a plain query, and history is a second, lazy query keyed by the
-// anchor it walks behind — so a refetch can never drop today. Each day keeps
-// the two piles (living rows ranked by `sort_order`, then the muted Completed
-// dump), plus a sticky header; a past day with pending work shows an amber
-// count and a one-tap "Move all to today". Under the last day sit the two
+// DOWN to the end of `today + MAX_LEAD_DAYS`. There is NO future page — each
+// loaded page paints its own `from…to`, so a history page and a later anchor
+// never get gap-filled into a wall of empty days. The cache itself is two reads
+// (`queries/agenda.ts`): the default window (`anchor_date …
+// today + MAX_LEAD_DAYS` plus the backlog) is a plain query, and history is a
+// second, lazy query keyed by the anchor it walks behind — so a refetch can
+// never drop today. Each day keeps the two piles (living rows ranked by
+// `sort_order`, then the muted Completed dump), plus a sticky header; a past
+// day with pending work shows an amber count and a one-tap "Move all to
+// today". Under the last day sit the two
 // warehouses: **Planned** (the `PLANNED` rows at the sentinel, in the Planned
 // column's Board order) and then the **Backlog** (the dated future stretch
 // grouped by day, then the `OPEN` rows at the sentinel in the Open column's
@@ -105,11 +106,11 @@ import {
 } from './agenda-row-contract';
 import { BacklogSection } from './BacklogSection';
 import { PlannedSection } from './PlannedSection';
-import { addCivilDays } from '../routines/rrule-preview';
 import {
   addMonthsClamp,
   agendaDateLabel,
   agendaShortDateLabel,
+  anchorLandingPlan,
   appendRankOnStream,
   applyAgendaMove,
   applyOpenTaskReorder,
@@ -120,12 +121,21 @@ import {
   eachCivilDate,
   groupItemsByDate,
   historyPageZero,
+  historyScrollIntent,
+  type HistoryAutoLoad,
+  type HistoryScrollIntentEvent,
+  type HistoryScrollTarget,
+  isInDatedBacklog,
+  isProgrammaticScroll,
+  mayAutoLoadHistory,
   moveItemToBacklog,
   moveStreamItem,
+  noteHistoryIntersection,
   planOpenItem,
   planWaitingToDateSecondWrite,
   PLANNED_DROPPABLE_ID,
   placeUndatedTaskOnToday,
+  recordHistoryAutoPage,
   replaceCachedTask,
   resolveAgendaDrop,
   restoreHandedOffRow,
@@ -134,6 +144,7 @@ import {
   streamItemsOf,
   unscheduleItem,
   updateStreamItem,
+  visibleAgendaDays,
 } from './agenda-helpers';
 import type {
   AgendaItemRecord,
@@ -160,15 +171,17 @@ function currentAnchor(): string {
 
 export function HomePage() {
   // The two agenda reads (ADR 0004 amendment, ADR 0007): the default window —
-  // `anchor_date … today+6` plus the backlog — is a plain query, so an
-  // invalidation always refetches today; history is a second, lazy query keyed
-  // by the anchor it walks behind.
+  // `anchor_date … today + MAX_LEAD_DAYS` plus the backlog — is a plain query,
+  // so an invalidation always refetches today; history is a second, lazy query
+  // keyed by the anchor it walks behind.
   const current = useAgendaCurrent();
   const currentPage = current.data;
   // The server's civil today (primary calendar time zone) — refreshed from
   // every read; anchors the day headers, the Play gate, the reschedule floor
   // and the Today button.
   const serverToday = currentPage?.today ?? '';
+  // The default read's last day — the stream's own end (`isInDatedBacklog`).
+  const streamEnd = currentPage?.to ?? '';
   const anchorDate = currentPage?.anchor_date ?? '';
   // The server's oldest row — the floor of the history walk (`earliest_date`),
   // and what decides whether history has anything to load at all.
@@ -223,6 +236,15 @@ export function HomePage() {
     [pages],
   );
   const byDate = useMemo(() => groupItemsByDate(items), [items]);
+  // What is PAINTED: a day renders iff it has items or it is today (ADR 0016).
+  // The spine (`days`) stays the source of truth for scrolling, anchoring and
+  // the today-visibility observer — only the render list is filtered, so a
+  // loaded-but-hidden day never becomes a drop target or a wall of
+  // "Nothing planned".
+  const visibleDays = useMemo(
+    () => visibleAgendaDays(days, byDate, serverToday),
+    [days, byDate, serverToday],
+  );
   // The two warehouses (ADR 0007, ADR 0010): the DEFAULT read's `backlog`
   // array (a history read always answers with an empty one), split into the
   // dated stretch (grouped by day), the Planned stretch and the OPEN stretch —
@@ -490,12 +512,13 @@ export function HomePage() {
     }
   };
 
-  /** Confirmation for a successful move. A target past the default window's
-   *  last day (today+6) lives in the Backlog's dated stretch; saying so
-   *  prevents "it disappeared" when the row leaves the main stream. */
+  /** Confirmation for a successful move. A target past the loaded stream's
+   *  last day lives in the Backlog's dated stretch; saying so prevents "it
+   *  disappeared" when the row leaves the main stream. `isInDatedBacklog` owns
+   *  both that rule and its unknown-stream-end answer. */
   const showMoveNotice = (moved: AgendaItemRecord) => {
     const date = moved.local_date;
-    const inDatedBacklog = !!serverToday && date > addCivilDays(serverToday, 6);
+    const inDatedBacklog = isInDatedBacklog(date, streamEnd);
     const relative = agendaDateLabel(date, serverToday);
     const absolute = agendaShortDateLabel(date, serverToday);
     const dateLabel =
@@ -1739,15 +1762,55 @@ export function HomePage() {
   // the content under it does not move.
   const historyLoadingRowRef = useRef<HTMLDivElement>(null);
   const historyLoadingRowHeightRef = useRef(0);
+  // The `scrollTop` our last programmatic write MOVED to, so a `scroll` event
+  // reporting exactly that position is recognised as ours and dropped by value.
+  // Only a write that moved is recorded here: a write the browser clamps to
+  // where the container already was dispatches no `scroll` event, so recording
+  // it would leave a value nothing consumes. Cleared on every `scroll` event:
+  // see the listener below.
+  const expectedScrollTopRef = useRef<number | null>(null);
+  // A press on the stream is a STATE, not an event: a scrollbar drag is one
+  // press and many scrolls, so the hold stays open until a release is seen —
+  // and every path that can miss that release closes it.
+  const pointerHeldRef = useRef(false);
+  /** The ONE closer for the press state: the listener effect binds it to the
+   *  release paths, and a row drag calls it too (dnd-kit's autoScroll writes
+   *  `scrollTop` outside our compensation effects, so a drag must never keep
+   *  the hold open). */
+  const clearPointerHold = useCallback(() => {
+    pointerHeldRef.current = false;
+  }, []);
   // Last known intersection of the top sentinel — the observer only fires on
   // CHANGES, so a moored sentinel needs this to be re-checked after every
   // fetch settles (see `maybeFetchMore`).
   const topVisibleRef = useRef(false);
-  // History loads stay off until the anchor landing scroll has been placed:
-  // an auto-load during that first paint would fetch a week and shift the
-  // stream before the user has seen the anchor. Armed at the end of the
-  // landing layout effect (see below).
+  // The auto path's page budget — the budget half of the top-edge policy, with
+  // `isProgrammaticScroll` (our own writes) and the held press as the other
+  // two; the scroll listener's comment below states the whole rule. The
+  // observer is rebuilt on every settle and reports the (still-visible)
+  // sentinel again, and a page that paints no height — every day on it hidden —
+  // never pushes it out of view, so without this a settle would chain another
+  // fetch.
+  const autoLoadRef = useRef<HistoryAutoLoad>({
+    intersecting: false,
+    loaded: 0,
+  });
+  // History loads stay off until the default read has painted its days: an
+  // auto-load during that first paint would fetch a week and shift the stream
+  // before the user has seen the anchor. Armed at the end of the landing layout
+  // effect (see below), whether or not the anchor day itself is painted.
   const historyArmedRef = useRef(false);
+  // Does a history fetch already have a start in flight? `isFetchingOlderHistory`
+  // is RENDERED state, and one press dispatches `pointerdown` AND `mousedown`,
+  // both of which ask in the same task — before a re-render can make the flag
+  // true — so that flag alone would let the second ask cancel and restart the
+  // page the first one started. This synchronous half-gate closes that window.
+  // Cleared when the eager fetch settles, and once the `historyEnabled` flip has
+  // rendered (the query's own in-flight flag gates from then on).
+  const historyStartInFlightRef = useRef(false);
+  const clearHistoryStartInFlight = useCallback(() => {
+    historyStartInFlightRef.current = false;
+  }, []);
   // Scroll geometry captured before a history week loads, so the extra height
   // can be added to `scrollTop` afterwards — the anchor must not jump.
   const prependRef = useRef<{
@@ -1830,62 +1893,206 @@ export function HomePage() {
    *
    *  The first hit is what turns the history query on (state, so the hook
    *  re-renders and page 0 — the anchor's eve week — loads); every later hit
-   *  appends the week before the oldest loaded one. */
-  const maybeFetchPreviousPage = useCallback((): boolean => {
-    if (!historyArmedRef.current) return false; // still landing on the anchor
-    const root = scrollRef.current;
-    if (!root) return false;
-    if (root.scrollTop > 1 && !topVisibleRef.current) return false;
-    if (!historyEnabled) {
-      // Nothing older than the anchor: there is no page 0, so Home never asks
-      // for an empty week (the query stays off).
-      if (!anchorDate || !historyPageZero(anchorDate, earliestDate)) {
+   *  appends the week before the oldest loaded one.
+   *
+   *  `mode` splits the two audiences: `'auto'` is every path the PAGE takes —
+   *  the sentinel observer, the landing frame, and any `scroll` that is not one
+   *  of our own writes — and spends the one-page-per-intersection-change budget
+   *  in `autoLoadRef`. `'gesture'` is a real input event (`historyScrollIntent`
+   *  says which: an upward wheel, a touch move, a press on the container, an UP
+   *  key outside an editable target — outside an open overlay, and not already
+   *  consumed by a widget) and is the only path that skips the budget; the
+   *  scroll gate above still applies. */
+  const maybeFetchPreviousPage = useCallback(
+    (mode: 'auto' | 'gesture' = 'auto'): boolean => {
+      if (!historyArmedRef.current) return false; // still landing on the anchor
+      const root = scrollRef.current;
+      if (!root) return false;
+      if (root.scrollTop > 1 && !topVisibleRef.current) return false;
+      // The caller's own gate. Nothing older than the anchor means there is no
+      // page 0, so Home never asks for an empty week (the query stays off).
+      const canLoad = historyEnabled
+        ? hasOlderHistory && !isFetchingOlderHistory
+        : Boolean(anchorDate && historyPageZero(anchorDate, earliestDate));
+      if (!canLoad) return false;
+      if (
+        mode === 'auto' &&
+        !mayAutoLoadHistory(autoLoadRef.current, canLoad)
+      ) {
         return false;
       }
+      // One press, one start: the second input event of a click's
+      // `pointerdown`+`mousedown` pair lands before `isFetchingOlderHistory` has
+      // re-rendered true, so this synchronous ref is the half of the gate the
+      // rendered flag cannot cover.
+      if (historyStartInFlightRef.current) return false;
+      historyStartInFlightRef.current = true;
       rememberPrepend();
-      setHistoryEnabled(true);
+      if (historyEnabled) {
+        // The eager fetch owns the start flag until it settles; both arms, or a
+        // rejected page would leave it stuck and block every later fetch.
+        void fetchOlderHistory().then(
+          clearHistoryStartInFlight,
+          clearHistoryStartInFlight,
+        );
+      } else {
+        // No local promise: the state flip opens the query, and the effect below
+        // clears the flag once that state has rendered.
+        setHistoryEnabled(true);
+      }
+      if (mode === 'auto') {
+        autoLoadRef.current = recordHistoryAutoPage(autoLoadRef.current);
+      }
       return true;
-    }
-    if (!hasOlderHistory || isFetchingOlderHistory) return false;
-    rememberPrepend();
-    void fetchOlderHistory();
-    return true;
-  }, [
-    anchorDate,
-    earliestDate,
-    historyEnabled,
-    hasOlderHistory,
-    isFetchingOlderHistory,
-    fetchOlderHistory,
-    rememberPrepend,
-  ]);
+    },
+    [
+      anchorDate,
+      earliestDate,
+      historyEnabled,
+      hasOlderHistory,
+      isFetchingOlderHistory,
+      fetchOlderHistory,
+      rememberPrepend,
+      clearHistoryStartInFlight,
+    ],
+  );
 
-  /** Load the previous week when the viewport asks for it. Called from the
-   *  sentinel observer and — because an observer only fires on intersection
-   *  CHANGES, and the sentinel can already be moored in view — from the
-   *  scroll listener and after each settle. There is no forward counterpart:
-   *  the stream ends at today+6. */
+  /** Load the previous week when the viewport asks for it — from the sentinel
+   *  observer and, because an observer only fires on intersection CHANGES while
+   *  the sentinel can already be moored in view, from the landing frame and
+   *  after each settle. Both are the AUTO path: `maybeFetchPreviousPage` lets
+   *  one page through per sentinel intersection change. There is no forward
+   *  counterpart — the stream ends at the default read's own `to`. */
   const maybeFetchMore = useCallback(() => {
     maybeFetchPreviousPage();
   }, [maybeFetchPreviousPage]);
 
-  // Any scroll re-checks the top edge: after the landing scroll the container
-  // is parked at `scrollTop ≈ 0`, where an upward gesture cannot produce
-  // another scroll event, and the observer already reported the sentinel as
-  // intersecting — this call is what makes sitting at the top load history.
+  // The enable path's start gate: the state that consumes the start has
+  // rendered, so the query's own in-flight flag is the gate from here on.
+  useEffect(() => {
+    if (historyEnabled) historyStartInFlightRef.current = false;
+  }, [historyEnabled]);
+
+  // THE policy for the top edge, in one place: the budget ref above and the
+  // `HistoryAutoLoad` docs point here rather than restating it.
+  //
+  // 1. Our own `scrollTop` writes are dropped by value. Home writes it for the
+  //    loading row's ±32px and for the week prepend's delta, and each write
+  //    that MOVES dispatches `scroll`; the write sites record the position the
+  //    browser landed on, and a `scroll` reporting that position is ours. A
+  //    write the browser clamps to where the container already was dispatches
+  //    no event at all, so it records nothing; and the expectation is cleared
+  //    on EVERY event — consumed or not — so a stale one cannot survive to
+  //    swallow a later real scroll. This check runs FIRST, before the press
+  //    state: a compensation write is never intent, even mid-drag.
+  // 2. A press in progress is not budgeted. `pointerdown`/`mousedown` opens a
+  //    hold, and every `scroll` while it is held is intent — one press, many
+  //    scrolls, so a scrollbar drag walks the history instead of loading one
+  //    page and then falling back to the budget. The hold closes through
+  //    `clearPointerHold` on `pointerup`/`pointercancel`/`mouseup`, on window
+  //    `blur`, and when the document is hidden: a release the page never sees
+  //    (drag out of the window, Cmd+Tab, an OS-cancelled touch) would otherwise
+  //    leave every later scroll unbudgeted for the life of the page. A ROW drag
+  //    also starts with a press, and dnd-kit's autoScroll writes `scrollTop`
+  //    outside our two compensation effects, so `onDragStart` closes the hold
+  //    too — the press state must never hand a row drag an unbudgeted chain.
+  //    Wheel-up, touchmove, and an UP key outside an editable target — outside
+  //    an open overlay, and not already consumed by a widget — are the others,
+  //    all decided by `historyScrollIntent`.
+  // 3. Every other scroll is budgeted to one page per sentinel intersection
+  //    change: momentum after release, an animated `scrollIntoView`, and any
+  //    scroll the page never saw a press for.
+  //
+  // A burst cannot chain — `canLoad` is false while a fetch is in flight — and
+  // the walk still stops at `earliest_date` (`previousHistoryWindow`).
   useEffect(() => {
     const root = scrollRef.current;
     if (!root) return;
     const onScroll = () => {
-      maybeFetchPreviousPage();
+      // Order is the policy: our writes win and return, THEN the press state.
+      const ours = isProgrammaticScroll(
+        root.scrollTop,
+        expectedScrollTopRef.current,
+      );
+      expectedScrollTopRef.current = null;
+      if (ours) return;
+      const held = pointerHeldRef.current;
+      maybeFetchPreviousPage(
+        historyScrollIntent({ type: 'scroll', held }) === 'intent'
+          ? 'gesture'
+          : 'auto',
+      );
     };
+    // `historyScrollIntent` reasons about this shape, not the DOM's event
+    // classes: only the five input listeners below call this, so the runtime
+    // `type` is always one of the union's names.
+    const asIntentEvent = (event: Event): HistoryScrollIntentEvent => ({
+      type: event.type as HistoryScrollIntentEvent['type'],
+      key: event instanceof KeyboardEvent ? event.key : undefined,
+      deltaY: event instanceof WheelEvent ? event.deltaY : undefined,
+      // A key some widget already handled is not a history gesture.
+      defaultPrevented: event.defaultPrevented,
+      // EventTarget is not structurally a target: the helper duck-types it.
+      target: event.target as HistoryScrollTarget | null,
+    });
+    const onInput = (event: Event) => {
+      const intent = asIntentEvent(event);
+      if (historyScrollIntent(intent) === 'ignore') return;
+      if (intent.type === 'pointerdown' || intent.type === 'mousedown') {
+        pointerHeldRef.current = true;
+      }
+      maybeFetchPreviousPage('gesture');
+    };
+    // Every path that ends a press, in one place: the page sees no `pointerup`
+    // for a release outside the window, so blur and visibility have to close it
+    // or the hold sticks for the life of the page.
+    const onVisibilityChange = () => {
+      if (document.hidden) clearPointerHold();
+    };
+    // The release listeners live on the WINDOW, in the capture phase — not on
+    // the container. A press can start on the stream and end over the header,
+    // the nav, or outside the element, and a container-bound listener never
+    // hears that release, which would leave every later scroll unbudgeted.
+    // Capture keeps the release ahead of any handler that might stop
+    // propagation, and the same options object removes it, so the removal
+    // cannot silently miss. `mouseup` stays as the older-engine fallback for a
+    // browser without pointer events.
+    const releaseOptions: AddEventListenerOptions = { capture: true };
     root.addEventListener('scroll', onScroll, { passive: true });
-    return () => root.removeEventListener('scroll', onScroll);
-  }, [maybeFetchPreviousPage]);
+    root.addEventListener('wheel', onInput, { passive: true });
+    root.addEventListener('pointerdown', onInput, { passive: true });
+    root.addEventListener('mousedown', onInput, { passive: true });
+    root.addEventListener('touchmove', onInput, { passive: true });
+    window.addEventListener('pointerup', clearPointerHold, releaseOptions);
+    window.addEventListener('pointercancel', clearPointerHold, releaseOptions);
+    window.addEventListener('mouseup', clearPointerHold, releaseOptions);
+    window.addEventListener('keydown', onInput);
+    window.addEventListener('blur', clearPointerHold);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      root.removeEventListener('scroll', onScroll);
+      root.removeEventListener('wheel', onInput);
+      root.removeEventListener('pointerdown', onInput);
+      root.removeEventListener('mousedown', onInput);
+      root.removeEventListener('touchmove', onInput);
+      window.removeEventListener('pointerup', clearPointerHold, releaseOptions);
+      window.removeEventListener(
+        'pointercancel',
+        clearPointerHold,
+        releaseOptions,
+      );
+      window.removeEventListener('mouseup', clearPointerHold, releaseOptions);
+      window.removeEventListener('keydown', onInput);
+      window.removeEventListener('blur', clearPointerHold);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [clearPointerHold, maybeFetchPreviousPage]);
 
   // The history sentinel inside the stream's own scroll container. The
   // observer is rebuilt whenever a fetch settles so a still-visible sentinel
-  // gets a fresh initial callback.
+  // gets a fresh initial callback — which is exactly why the callback folds the
+  // intersection into the auto budget: a page that paints no height leaves the
+  // sentinel moored, and only a real exit/re-entry re-arms a fetch.
   useEffect(() => {
     const root = scrollRef.current;
     const top = topSentinelRef.current;
@@ -1895,6 +2102,10 @@ export function HomePage() {
         for (const entry of entries) {
           if (entry.target === top) {
             topVisibleRef.current = entry.isIntersecting;
+            autoLoadRef.current = noteHistoryIntersection(
+              autoLoadRef.current,
+              entry.isIntersecting,
+            );
           }
         }
         maybeFetchMore();
@@ -1909,23 +2120,37 @@ export function HomePage() {
   // prepends must NOT re-run this (the height compensation below keeps the
   // anchor exactly where the user left it).
   useLayoutEffect(() => {
-    if (!anchorDate) return;
     const root = scrollRef.current;
-    const target = root?.querySelector<HTMLElement>(
-      `#${dayElementId(anchorDate)}`,
-    );
-    if (!target) return;
-    if (!landedOnAnchorRef.current) {
+    const target =
+      anchorDate && root
+        ? root.querySelector<HTMLElement>(`#${dayElementId(anchorDate)}`)
+        : null;
+    // The landing scroll is placed only when the anchor day is painted, and it
+    // then starts at the stream's top edge, which is exactly where history
+    // begins. Only from there does "at the top" mean "load the previous week" —
+    // the previous code waited for a >4px upward scroll that this edge never
+    // leaves room for. A hidden anchor has no edge to reach: a day with nothing
+    // on it is filtered out of the paint (ADR 0016), so no landing scroll is
+    // placed and the container keeps whatever position it had; arming still
+    // happens (see below), so history is loadable without that edge. Either way
+    // the next frame re-checks once the scroll has settled, because a wheel
+    // gesture at `scrollTop ≈ 0` cannot move the container and would fire no
+    // event.
+    const plan = anchorLandingPlan({
+      anchor: anchorDate,
+      readPainted: days.length > 0,
+      anchorPainted: Boolean(target),
+      landed: landedOnAnchorRef.current,
+    });
+    if (!plan) return;
+    if (plan.scroll && target) {
       landedOnAnchorRef.current = true;
       target.scrollIntoView({ block: 'start' });
     }
-    // The landing scroll is placed: the anchor day now starts at the stream's
-    // top edge, which is exactly where history begins. Only from here on does
-    // "at the top" mean "load the previous week" — the previous code waited
-    // for a >4px upward scroll that this edge never leaves room for. The next
-    // frame re-checks once the scroll has settled, because a wheel gesture at
-    // `scrollTop ≈ 0` cannot move the container and would fire no event.
-    historyArmedRef.current = true;
+    // The arming verdict comes from the plan (`anchorLandingPlan`), which arms
+    // unconditionally — target or not: a day with nothing on it is filtered out
+    // of the paint (ADR 0016), and a hidden anchor must not cost back-scroll.
+    if (plan.armHistory) historyArmedRef.current = true;
     const frame = requestAnimationFrame(() => maybeFetchMore());
     return () => cancelAnimationFrame(frame);
   }, [anchorDate, days, maybeFetchMore]);
@@ -1953,7 +2178,14 @@ export function HomePage() {
     prependRef.current = null;
     const delta = root.scrollHeight - recorded.scrollHeight;
     if (delta > 0) {
+      const before = root.scrollTop;
       root.scrollTop += delta;
+      // Only a write that MOVED dispatches `scroll`; one the browser clamps to
+      // where the container already was records nothing, so it cannot leave an
+      // expectation behind for a later real scroll to match by accident.
+      if (root.scrollTop !== before) {
+        expectedScrollTopRef.current = root.scrollTop;
+      }
       // The new height pushes the top sentinel out of view (well past the
       // observer's 240px margin), but its stale "intersecting" flag would let
       // the scroll event from this very write start another prepend. The next
@@ -1973,7 +2205,14 @@ export function HomePage() {
     const previous = historyLoadingRowHeightRef.current;
     if (next === previous) return;
     historyLoadingRowHeightRef.current = next;
+    const before = root.scrollTop;
     root.scrollTop += next - previous;
+    // Unmounting the row at the top edge clamps this to 0 and dispatches no
+    // `scroll` event at all; recording 0 there would let the next genuine
+    // scroll within the tolerance be dropped as ours.
+    if (root.scrollTop !== before) {
+      expectedScrollTopRef.current = root.scrollTop;
+    }
   }, [hasPages, isLoadingOlderHistory]);
 
   // The history fetch settled without growing the cache into a new oldest week
@@ -2018,10 +2257,11 @@ export function HomePage() {
   }, [serverToday, pageCount, days]);
 
   /** The floating Today button: today sits on the default read (`anchor_date
-   *  <= today <= today+6`), which is always loaded once Home paints, so this
-   *  only has to scroll its header into view — no crawling up through history
-   *  to search unloaded days. The scroll itself is placed by the layout effect
-   *  below: the day is not in the DOM until the read commits its days. */
+   *  <= today <= today + MAX_LEAD_DAYS`), which is always loaded once Home
+   *  paints, so this only has to scroll its header into view — no crawling up
+   *  through history to search unloaded days. The scroll itself is placed by
+   *  the layout effect below: the day is not in the DOM until the read commits
+   *  its days. */
   const scrollToToday = () => {
     if (!scrollRef.current || !serverToday) return;
     historyArmedRef.current = true;
@@ -2097,6 +2337,7 @@ export function HomePage() {
     onPauseOccurrence: (entry) => void handlePauseOccurrence(entry),
     onRenameOccurrence: (entry) => openRename(entry),
     pendingOf,
+    streamEnd,
   };
 
   return (
@@ -2249,17 +2490,21 @@ export function HomePage() {
                     sensors={sensors}
                     collisionDetection={agendaCollision}
                     autoScroll
-                    onDragStart={(event) =>
+                    onDragStart={(event) => {
+                      // A row drag starts with a press on the container, and
+                      // dnd-kit's autoScroll writes `scrollTop` outside our two
+                      // compensation effects: the hold must not survive into it.
+                      clearPointerHold();
                       setActiveDrag(
                         streamItemsOf(readStream()).find(
                           (entry) => entry.id === event.active.id,
                         ) ?? null,
-                      )
-                    }
+                      );
+                    }}
                     onDragEnd={handleDragEnd}
                     onDragCancel={() => setActiveDrag(null)}
                   >
-                    {days.map((day) => (
+                    {visibleDays.map((day) => (
                       <AgendaDay
                         key={day}
                         day={day}

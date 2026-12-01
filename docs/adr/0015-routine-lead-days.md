@@ -6,13 +6,16 @@ Date: 2026-12-01
 > Amends ADR 0006 § The read and § The fill, and ADR 0004 § Editing a rule.
 > The agenda stream, the read window's meaning, and ADR 0007 / ADR 0013 are
 > untouched: only how far ahead the fill materializes a given routine changes.
+> The cap is also Home's default read end, so widening it widens the read;
+> ADR 0016 is what keeps the extra days off the screen.
 
 ## Context
 
-The fill materialized one fixed `today … today + 6` window for every living
-routine (`OCCURRENCE_HORIZON_DAYS = 7`), and Home renders that whole run — the
-default read is `anchor_date … today + 6`. A daily routine therefore paints
-seven identical pending rows and six of them are noise: seven
+The fill used to materialize one fixed `today … today + 6` window for every
+living routine (`OCCURRENCE_HORIZON_DAYS = 7`), and Home painted that whole
+run — the default read was `anchor_date … today + 6`; it now ends at
+`today + MAX_LEAD_DAYS` (§ The constants). A daily routine therefore painted
+seven identical pending rows and six of them were noise: seven
 `routine_occurrences` rows, seven `agenda_items` rows, and all of it inside the
 range-read payload.
 
@@ -52,14 +55,32 @@ the fill. They outlive the window by design and drain when a save carries
 
 ### The constants
 
-`MAX_LEAD_DAYS = 6` is the primary constant, in `api_core::agenda_fill`,
-because Home's default read ends at `today + 6`. `OCCURRENCE_HORIZON_DAYS =
-MAX_LEAD_DAYS + 1` is derived from it, and `resolve_window`'s default read end,
-the rule reconcile, the delete prune and the lead prune all use
-`MAX_LEAD_DAYS` rather than a literal of their own — the coupling is
-structural, not two numbers that happen to agree. The web form repeats the `6`
-(`RoutinesPage.tsx`'s `<= 6` and `max={6}`), because it validates before the
-server does; widen `MAX_LEAD_DAYS` and that form bound moves with it.
+`MAX_LEAD_DAYS = 30` is the primary constant, in `api_core::agenda_fill` — not
+a bound borrowed from the read, but the **planning horizon**: the furthest day
+the fill will materialize a routine on, and therefore the furthest day Home
+shows. 30 is a product decision: **a month is the planning unit**, and because
+`lead_days` is **opt-in per routine** (default 0), the cap's job is to bound
+**what the fill may honour** — one ambitious or hand-edited row can never paint
+an arbitrarily long forward run. It is not derived from, and does not mirror,
+any other limit.
+
+The default read's end derives from it (`resolve_window` answers both-omitted
+with `anchor_date … today + MAX_LEAD_DAYS`), and so do the rule reconcile, the
+delete prune and the lead prune — each names `MAX_LEAD_DAYS` rather than a
+literal of its own, so the coupling is structural, not numbers that happen to
+agree. `OCCURRENCE_HORIZON_DAYS = MAX_LEAD_DAYS + 1` — the 31 inclusive civil
+days at the cap — is just that `+1`: a count, not a second decision. Its
+equality with the 31-day explicit-window span is a **coincidence**, not a
+derivation: an explicit window is history only (`resolve_window` clamps `to` to
+`anchor_date - 1`), and the default read — the only forward read — has no span
+cap at all, pinned by
+`get_agenda_default_window_runs_back_to_the_anchor_with_no_31_day_cap`. Do not
+derive either bound from the other; a reader who notices the two 31s should
+leave both alone.
+
+The web keeps **one** copy of the number,
+`apps/web/app/modules/routines/lead-days.ts`; the form's validation, its `max`
+attribute and its helper copy all read that constant rather than repeating it.
 
 ### The fill
 
@@ -76,8 +97,11 @@ server does; widen `MAX_LEAD_DAYS` and that form bound moves with it.
 
 ### Validation
 
-`lead_days` must be `0..=6` on create and update. Anything else is a 400
-(`lead_days must be between 0 and 6`), never a silent clamp.
+`lead_days` must be `0..=MAX_LEAD_DAYS` on create and update. Anything else is
+a 400 (`lead_days must be between 0 and {MAX_LEAD_DAYS}`, formatted from the
+constant), never a silent clamp. Both server tests that assert that message
+build it from `MAX_LEAD_DAYS` instead of transcribing it, so the expectation
+follows the constant.
 
 ### The prune
 
@@ -90,9 +114,9 @@ server does; widen `MAX_LEAD_DAYS` and that form bound moves with it.
 - The prune runs **before** the routine row is written. A failure therefore
   leaves the old values stored, and the retried save prunes the same window
   again; saving first would make the failure unrepeatable.
-- At `lead_days == MAX_LEAD_DAYS` the window is inverted (`today+7 … today+6`)
-  and matches nothing, which is correct: there is nothing beyond the cap to
-  drain.
+- At `lead_days == MAX_LEAD_DAYS` the window is inverted
+  (`today + MAX_LEAD_DAYS + 1` … `today + MAX_LEAD_DAYS`) and matches nothing,
+  which is correct: there is nothing beyond the cap to drain.
 - Rows the user touched — not `pending`, renamed, carrying a Google chip, or
   rescheduled — always survive, the same "untouched" definition ADR 0006 uses.
 
@@ -106,9 +130,9 @@ lead therefore materializes `tomorrow … today + lead_days` at once.
 
 ### Web
 
-- The routine form has a **Days ahead** field (integer, 0–6) and posts the whole
-  payload on create and update, so every save from the UI carries `lead_days`
-  and prunes.
+- The routine form has a **Days ahead** field (integer, `0..=MAX_LEAD_DAYS`) and
+  posts the whole payload on create and update, so every save from the UI
+  carries `lead_days` and prunes.
 - Each row on `/routines` shows `today only` / `N days ahead` next to the
   estimate. The existing 30-day `next:` preview stays a **rule** preview, not a
   materialization preview — the chip is what tells the truth about what is
@@ -122,7 +146,8 @@ These are decisions, not bugs:
    its next rule date. The user asked for a one-day window; the window is
    honest.
 2. The migration itself writes nothing, so a routine that is never re-saved
-   keeps its legacy rows draining for up to 6 days.
+   keeps its legacy rows draining for up to 6 days (the pre-0015
+   `today … today + 6` window).
 3. A missed `*/15` tick at lead 0 never backfills, because the fill never
    writes the past. That day simply has no occurrence.
 
@@ -138,8 +163,11 @@ would still be unexpressible.
 
 - A routine nobody touches keeps its previous stock. The fill is a creation
   rule, so those rows stay correct until a save prunes them.
-- A hand-edited `lead_days` outside `0..=6` (the column has no CHECK) is only
-  clamped by the fill. The API still 400s, so the web app cannot produce one.
-- The cap is Home's read end. Widening Home's read without widening
-  `MAX_LEAD_DAYS` would silently reinstate a fixed-looking wall for every
-  routine whose lead equals the old cap.
+- A hand-edited `lead_days` outside `0..=MAX_LEAD_DAYS` (the column has no
+  CHECK) is only clamped by the fill. The API still 400s, so the web app cannot
+  produce one.
+- The read end and the cap are the **same** constant, so the default read is
+  now `OCCURRENCE_HORIZON_DAYS` days wide. Without ADR 0016's hidden-day rule
+  that read is a wall of empty "Nothing planned" sections on an account that
+  plans a few days out; the filter, not the window, is what keeps the width
+  free.

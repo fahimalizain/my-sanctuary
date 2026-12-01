@@ -125,9 +125,9 @@ pub async fn list_routines(
 /// `POST /api/routines` → 200 `{"routine":{...}}`. Body:
 /// `{title, estimated_minutes?, rrule, lead_days?}` — `rrule` is the two-line
 /// recurrence blob (`DTSTART:` line + `RRULE:` line) and `lead_days` must be
-/// `0..=6` (400 otherwise). Invalid rrule or a title that does not uniquely
-/// classify is 400; nothing is persisted then. A successful create fills the
-/// routine's own window (today … today + `lead_days`).
+/// `0..=MAX_LEAD_DAYS` (400 otherwise). Invalid rrule or a title that does not
+/// uniquely classify is 400; nothing is persisted then. A successful create
+/// fills the routine's own window (today … today + `lead_days`).
 pub async fn create_routine(
     mut req: Request,
     ctx: RouteContext<Option<api_core::Config>>,
@@ -192,10 +192,10 @@ pub async fn reorder_routines(
 
 /// `PATCH /api/routines/:id` → 200 `{"routine":{...}}`. Body:
 /// `{title?, estimated_minutes?, rrule?, sort_order?, lead_days?}` — at least
-/// one field required (400 otherwise); `lead_days` must be `0..=6` (400
-/// otherwise). A changed `rrule` reconciles the horizon: only untouched rows
-/// from tomorrow through today+6 are rewritten. A present `lead_days` prunes
-/// the untouched rows beyond the new window before the save.
+/// one field required (400 otherwise); `lead_days` must be `0..=MAX_LEAD_DAYS`
+/// (400 otherwise). A changed `rrule` reconciles the horizon: only untouched
+/// rows from tomorrow through today + MAX_LEAD_DAYS are rewritten. A present
+/// `lead_days` prunes the untouched rows beyond the new window before the save.
 pub async fn update_routine(
     mut req: Request,
     ctx: RouteContext<Option<api_core::Config>>,
@@ -235,8 +235,9 @@ pub async fn update_routine(
 }
 
 /// `DELETE /api/routines/:id` → 200 `{"success":true}` (soft delete; the
-/// routine's untouched rows from tomorrow through today+6 — the fixed future
-/// set, whatever its `lead_days` — are hard-deleted with their agenda items).
+/// routine's untouched rows from tomorrow through today + MAX_LEAD_DAYS — the
+/// fixed future set, whatever its `lead_days` — are hard-deleted with their
+/// agenda items).
 pub async fn delete_routine(
     req: Request,
     ctx: RouteContext<Option<api_core::Config>>,

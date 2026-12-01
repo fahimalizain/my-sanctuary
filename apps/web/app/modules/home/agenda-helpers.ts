@@ -2,7 +2,8 @@
 // 0007 — slice 6, ADR 0010 — slice 7): the day label, the move presets /
 // picker bounds, the reorder rank math, the living / Completed dump split, the
 // backlog split into its dated / Planned / Open stretches, the date-window
-// walk, and the optimistic edits over React Query's infinite `{ pages }` cache.
+// walk, the anchor landing decision, and the optimistic edits over React
+// Query's infinite `{ pages }` cache.
 // Kept React-free so `node:test` can cover them (HomePage.tsx is presentational
 // glue on top).
 
@@ -28,7 +29,8 @@ export const BACKLOG_DROPPABLE_ID = 'backlog';
  *  never the sentinel date: a day header at 2076 would be a future droppable
  *  and the API would 400 the reschedule it implies. */
 export const PLANNED_DROPPABLE_ID = 'planned';
-/** A dated stretch group inside the Backlog (past today+6 … today+10y−1). */
+/** A dated stretch group inside the Backlog (past `today + MAX_LEAD_DAYS` …
+ *  today+10y−1). */
 export const BACKLOG_DAY_ID_PREFIX = 'backlog-day-';
 
 const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -221,11 +223,24 @@ export function streamBounds(
   return { from: first.from, to: last.to };
 }
 
+/** True when a row dated `date` sits in the **Backlog's dated stretch**: it is
+ *  past the loaded stream's last day, a day the stream never paints (ADR 0007),
+ *  so a move there has to say where the row went. `streamEnd` is the default
+ *  read's own `to` (server-side `today + MAX_LEAD_DAYS`), never a locally
+ *  re-derived bound — the client mirrors the server, and the server's constant
+ *  is what sets the stream end. The boundary day itself is a normal stream row.
+ *  An absent/empty `streamEnd` is "unknown", and unknown must never claim
+ *  Backlog: this helper is the ONE home of that rule, so no caller guards it. */
+export function isInDatedBacklog(date: string, streamEnd: string): boolean {
+  return !!streamEnd && date > streamEnd;
+}
+
 /** The next history window to request (ADR 0007): the default read ends at
- *  `today+6` and every history page sits strictly before the anchor, so this
- *  is the ONE read that pages BACK. The window is 7 inclusive days ending the
- *  day before the oldest loaded date, capped so `from` never falls before
- *  `earliest_date`, and `undefined` says there is nothing older to ask for.
+ *  `today + MAX_LEAD_DAYS` and every history page sits strictly before the
+ *  anchor, so this is the ONE read that pages BACK. The window is 7 inclusive
+ *  days ending the day before the oldest loaded date, capped so `from` never
+ *  falls before `earliest_date`, and `undefined` says there is nothing older to
+ *  ask for.
  *  A gap between the oldest loaded page and the anchor is filled FIRST: the
  *  window then ends on the anchor's eve.
  *  The result always has `to < anchor_date`: the server no longer rejects a
@@ -285,6 +300,267 @@ export function historyPageZero(
   ]);
 }
 
+/** The top-edge auto-load budget — the budget half of the top-edge policy. The
+ *  scroll listener's comment in `HomePage` is the one statement of the whole
+ *  rule; `isProgrammaticScroll` (our own writes, dropped by value) and the held
+ *  press plus `historyScrollIntent` (deliberate input) are the other two. What
+ *  this half alone needs explaining:
+ *
+ *  The observer is rebuilt whenever a fetch settles — so it fires an initial
+ *  callback on every settle — and a page that paints no height (every day in it
+ *  hidden, ADR 0016) leaves the sentinel moored in view, so a naive "still
+ *  intersecting ⇒ fetch" chains one request per settle. `loaded` counts
+ *  auto-started pages since the sentinel's last intersection CHANGE; one page
+ *  per change is the whole budget. The walk itself still stops at
+ *  `earliest_date` (`previousHistoryWindow`), and a gesture burst cannot chain
+ *  either: `canLoad` is false while a fetch is in flight. */
+export interface HistoryAutoLoad {
+  intersecting: boolean;
+  /** Auto-started pages since the sentinel's last intersection CHANGE. */
+  loaded: number;
+}
+
+/** Folds one sentinel callback into the budget. Only a CHANGE of
+ *  `intersecting` re-arms (resets `loaded`): a repeat callback — the observer's
+ *  initial one after a settle, or the sentinel still sitting in view — leaves
+ *  the budget spent. */
+export function noteHistoryIntersection(
+  state: HistoryAutoLoad,
+  intersecting: boolean,
+): HistoryAutoLoad {
+  if (state.intersecting === intersecting) return state;
+  return { intersecting, loaded: 0 };
+}
+
+/** May the automatic path start a page now? `canLoad` is the caller's own gate
+ *  (a page exists to load and none is in flight); on top of it the sentinel
+ *  must be intersecting and no page may have been auto-started since its last
+ *  intersection change. Every automatic caller asks; a deliberate input event
+ *  skips this — that is HomePage's call, so this helper has no gesture mode. */
+export function mayAutoLoadHistory(
+  state: HistoryAutoLoad,
+  canLoad: boolean,
+): boolean {
+  return canLoad && state.intersecting && state.loaded === 0;
+}
+
+/** Spends the budget once an automatic path has actually started a page — both
+ *  the page-0 enable and an appended page count as one. */
+export function recordHistoryAutoPage(state: HistoryAutoLoad): HistoryAutoLoad {
+  return { ...state, loaded: state.loaded + 1 };
+}
+
+/** Whether a `scroll` event reports a position WE wrote (the loading-row
+ *  compensation, the prepend compensation) rather than a user scroll. HomePage
+ *  records the value only when its write actually MOVED `scrollTop`, and the
+ *  value it records is the position the browser landed on; a write the browser
+ *  clamps to where the container already was dispatches no `scroll` event, so
+ *  it records nothing at all. What is left to compare is a distance:
+ *  `|scrollTop − expected| <= tolerancePx` (fractional device pixels on a
+ *  zoomed display). `expected === null` is "no write is pending": never ours.
+ *  The caller clears the expectation on EVERY scroll event, so a stale one
+ *  cannot swallow a later real scroll. */
+export function isProgrammaticScroll(
+  scrollTop: number,
+  expected: number | null,
+  tolerancePx = 1,
+): boolean {
+  if (expected === null) return false;
+  return Math.abs(scrollTop - expected) <= tolerancePx;
+}
+
+/** The keys whose job is to scroll the focused container UP, so a keydown on
+ *  one asks for older weeks. Private: `historyScrollIntent` is the only caller,
+ *  so the key set has one home and one owner. */
+function isHistoryScrollKey(key: string): boolean {
+  return key === 'PageUp' || key === 'ArrowUp' || key === 'Home';
+}
+
+/** An event target, duck-typed so `historyScrollIntent` needs no DOM and can be
+ *  tested with plain objects. */
+export interface HistoryScrollTarget {
+  tagName?: string;
+  isContentEditable?: boolean;
+  /** Real DOM: matches an ancestor too (a caret in a <span> inside a
+   *  [contenteditable] host is still editing). */
+  closest?: (selector: string) => unknown;
+}
+
+/** A field is editable whatever `isContentEditable` says: an `<input>` reports
+ *  `false` there, which is exactly why this query comes before the host one. */
+export const EDITABLE_FIELD_SELECTOR = 'input, textarea, select';
+/** ANY `[contenteditable]` host, whatever its value — the value decides, and
+ *  `contenteditable="false"` is a real, non-editable opt-out. */
+export const CONTENTEDITABLE_SELECTOR = '[contenteditable]';
+/** The query a `closest()` walk would use to ask "is anything editable up the
+ *  tree": the field tags plus the three editable `contenteditable` spellings.
+ *  This rule deliberately does NOT ask it — from a caret inside a
+ *  `contenteditable="false"` island that sits inside an editable host, that
+ *  walk steps past the opt-out and answers `true`, so a key aimed at the
+ *  widget would page history. The nearest host, and its OWN boolean-or-
+ *  attribute, decide instead. Kept exported because the tests model the trap
+ *  with it: they answer it with the editable ancestor a real DOM returns from
+ *  inside an island, so an implementation that trusts the walk fails them. */
+export const EDITABLE_HOST_SELECTOR =
+  'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
+
+/** An open overlay's own chrome, by ARIA role. `[role="dialog"]` covers every
+ *  overlay Home opens — Radix `DialogContent` and `PopoverContent` both render
+ *  it: the task modal, the rename dialog, the reschedule popover.
+ *  `[role="listbox"]` is the category picker's open panel, which already sits
+ *  inside the task modal's dialog; it is matched on its own in case the picker
+ *  is ever reused outside that dialog or portaled.
+ *  `data-state="open"` is deliberately not matched: Radix sets it on the
+ *  trigger as well as the content, so a merely-open reschedule button would
+ *  read as an overlay and swallow the paging key, and an in-stream
+ *  `Collapsible`, `Accordion` or `Tabs` carries it too. `[role="menu"]` is
+ *  absent because no menu widget ships: add the role here alongside the widget,
+ *  as for any overlay that renders outside a dialog. A keydown whose target
+ *  sits inside one of these belongs to that widget — a button in the task
+ *  modal, a day in the reschedule popover, an option in the category picker —
+ *  not to the history stream. */
+export const OPEN_OVERLAY_SELECTOR = '[role="dialog"], [role="listbox"]';
+
+const EDITABLE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
+
+/** A matched node's own resolution, when it exposes one: `contenteditable` is
+ *  inherited and the nearest host decides, so `false` on that host means the
+ *  caret is not editing — even under an editable ancestor. */
+function editableStateOf(node: unknown): boolean | null {
+  if (typeof node !== 'object' || node === null) return null;
+  const state = (node as { isContentEditable?: unknown }).isContentEditable;
+  return typeof state === 'boolean' ? state : null;
+}
+
+/** A matched node's own `contenteditable` ATTRIBUTE, for a host that exposes no
+ *  `isContentEditable` boolean (an SVG-typed host, a duck-typed stub). `''`
+ *  (the bare attribute), `true` and `plaintext-only` are editable, `false` is
+ *  the opt-out, and an absent attribute is no opinion. So is a node that cannot
+ *  report the attribute at all, or reports a value that is none of those
+ *  spellings — see `isEditableTarget` for why that direction is the safe one. */
+function editableAttributeOf(node: unknown): boolean | null {
+  if (typeof node !== 'object' || node === null) return null;
+  const { getAttribute } = node as {
+    getAttribute?: (name: string) => string | null;
+  };
+  if (typeof getAttribute !== 'function') return null;
+  const raw = getAttribute.call(node, 'contenteditable');
+  if (raw === '' || raw === 'true' || raw === 'plaintext-only') return true;
+  if (raw === 'false') return false;
+  return null;
+}
+
+/** A field or an editable host is editing, not paging: `historyScrollIntent`
+ *  must never read a caret moving as a request for older weeks. The field probe
+ *  comes FIRST (`<input>` reports `isContentEditable` false), then the nearest
+ *  `[contenteditable]` host decides by its own `isContentEditable` boolean and
+ *  then by its own attribute — never by a `closest()` walk for "anything
+ *  editable up the tree", which steps past a `contenteditable="false"` island
+ *  to an editable ancestor and answers `true` from inside the opt-out.
+ *  The approximation: an unrecognised `contenteditable` value and a node that
+ *  cannot expose its attribute are treated as NOT editable. That is the
+ *  deliberate direction — the cost is one history page load in a case no
+ *  shipped UI produces, against paging from inside an opted-out island. */
+function isEditableTarget(
+  target: HistoryScrollTarget | null | undefined,
+): boolean {
+  if (!target) return false;
+  if (typeof target.closest !== 'function') {
+    // Nothing to walk: a duck-typed node is editable only if it says so.
+    return (
+      target.isContentEditable === true ||
+      (typeof target.tagName === 'string' &&
+        EDITABLE_TAGS.has(target.tagName.toUpperCase()))
+    );
+  }
+  if (target.closest(EDITABLE_FIELD_SELECTOR)) return true;
+  const host = target.closest(CONTENTEDITABLE_SELECTOR);
+  if (!host) return false;
+  const resolved = editableStateOf(host);
+  if (resolved !== null) return resolved;
+  return editableAttributeOf(host) === true;
+}
+
+export type HistoryScrollIntentType =
+  | 'keydown'
+  | 'wheel'
+  | 'pointerdown'
+  | 'mousedown'
+  | 'touchmove'
+  | 'scroll';
+
+export interface HistoryScrollIntentEvent {
+  type: HistoryScrollIntentType;
+  key?: string;
+  deltaY?: number;
+  target?: HistoryScrollTarget | null;
+  /** For `keydown`: has a widget already consumed this key? A handled key still
+   *  reaches the window listener, so the rule has to drop it by itself. */
+  defaultPrevented?: boolean;
+  /** For `scroll`: is a press (or a row drag) still in progress? */
+  held?: boolean;
+}
+
+/** Compile-time exhaustiveness: a new intent type fails here, naming itself. */
+function assertNever(value: never): never {
+  throw new Error(`Unhandled history scroll intent: ${String(value)}`);
+}
+
+/** A keydown aimed at a widget inside an open overlay is that widget's, not the
+ *  stream's. A duck-typed target with no `closest` has nothing to match, so it
+ *  cannot be inside one. */
+function isInsideOpenOverlay(
+  target: HistoryScrollTarget | null | undefined,
+): boolean {
+  if (!target || typeof target.closest !== 'function') return false;
+  return Boolean(target.closest(OPEN_OVERLAY_SELECTOR));
+}
+
+/** The whole deliberate-gesture rule, in ONE helper: which input event on the
+ *  stream counts as the user asking for older weeks. HomePage only listens and
+ *  forwards, so moving, reusing or re-wiring a listener cannot drop a clause —
+ *  notably the editable-target exclusion that keeps ArrowUp in the routine
+ *  form's Days-ahead field from paging history.
+ *
+ *  `keydown` needs an UP key (`isHistoryScrollKey`), outside an editable
+ *  target, outside an open overlay, and not already consumed. The last two
+ *  exist because the
+ *  listener sits on the window: an `ArrowUp` inside the task modal, the rename
+ *  dialog, the reschedule popover or the category picker
+ *  (`OPEN_OVERLAY_SELECTOR`) belongs to that widget, and a key a widget already
+ *  handled (`preventDefault`) is not ours either. Containment in the stream
+ *  (`root.contains(event.target)`) was rejected as the overlay exclusion: it
+ *  would also reject the ordinary case, where focus sits on `body` and `body`
+ *  is therefore not contained by the stream — keyboard paging would stop
+ *  working altogether.
+ *
+ *  `wheel` needs an upward delta; a `scroll` needs a press still held (a
+ *  scrollbar drag is one press and many scrolls); a press or a touch move on
+ *  the container is always intent (`null`/absent target included — nothing to
+ *  prove editable). */
+export function historyScrollIntent(
+  event: HistoryScrollIntentEvent,
+): 'intent' | 'ignore' {
+  switch (event.type) {
+    case 'keydown':
+      if (event.defaultPrevented === true) return 'ignore';
+      return isHistoryScrollKey(event.key ?? '') &&
+        !isEditableTarget(event.target) &&
+        !isInsideOpenOverlay(event.target)
+        ? 'intent'
+        : 'ignore';
+    case 'wheel':
+      return (event.deltaY ?? 0) < 0 ? 'intent' : 'ignore';
+    case 'scroll':
+      return event.held === true ? 'intent' : 'ignore';
+    case 'pointerdown':
+    case 'mousedown':
+    case 'touchmove':
+      return 'intent';
+  }
+  return assertNever(event.type);
+}
+
 /** All loaded items bucketed by their civil `local_date`, each bucket in the
  *  order the stream returned it (which is already `sort_order` asc per day). */
 export function groupItemsByDate(
@@ -297,6 +573,48 @@ export function groupItemsByDate(
     else byDate.set(item.local_date, [item]);
   }
   return byDate;
+}
+
+/** The days of the spine Home PAINTS, in spine order (ADR 0016): a day
+ *  survives iff it is today or its bucket holds at least one item — a day with
+ *  nothing on it is not a drop target, so rescheduling onto it goes through the
+ *  row's calendar menu. Filters only: it never adds a day `days` does not hold
+ *  (a today missing from the spine stays absent) and never reorders. The spine
+ *  itself is untouched — scrolling, anchoring and the today-visibility
+ *  observer still read it. */
+export function visibleAgendaDays(
+  days: string[],
+  byDate: Map<string, AgendaItemRecord[]>,
+  today: string,
+): string[] {
+  return days.filter(
+    (day) => day === today || (byDate.get(day)?.length ?? 0) > 0,
+  );
+}
+
+export interface AnchorLandingInput {
+  anchor: string;
+  /** The default read has painted its day spine. */
+  readPainted: boolean;
+  /** The anchor day's section is actually in the DOM. */
+  anchorPainted: boolean;
+  /** The one-time landing scroll has already been placed. */
+  landed: boolean;
+}
+
+/** What the landing effect may do on this commit — the decision
+ *  HomePage's layout effect carries out. `null` means "do nothing": there is no
+ *  anchor yet, or its read has not committed (`armHistory` must never fire
+ *  before the stream paints, or history would shift the view before the user
+ *  has seen the anchor). Otherwise the scroll is the one-time landing, and
+ *  `armHistory` is **unconditional** — an anchor day with nothing on it is
+ *  filtered out of the paint (ADR 0016), and a hidden anchor must not cost
+ *  back-scroll. */
+export function anchorLandingPlan(
+  input: AnchorLandingInput,
+): { scroll: boolean; armHistory: boolean } | null {
+  if (!input.anchor || !input.readPainted) return null;
+  return { scroll: input.anchorPainted && !input.landed, armHistory: true };
 }
 
 /** The living task statuses (ADR 0004 § Agenda rules, ADR 0011): terminal

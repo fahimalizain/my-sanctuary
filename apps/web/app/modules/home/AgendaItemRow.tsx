@@ -73,6 +73,9 @@ interface AgendaItemRowProps {
   /** The server's civil today — the Play gate (start is today-only on the
    *  API) and the RescheduleControl's floor. */
   serverToday: string;
+  /** The loaded stream's last day (the default read's `to`) — what tells a row
+   *  dated past it that it sits in the Backlog's dated stretch (ADR 0007). */
+  streamEnd: string;
   /** Move the slot to another day (`YYYY-MM-DD`) — HomePage fires
    *  `POST /api/agenda/items/:id/reschedule` optimistically. */
   onReschedule: (item: AgendaItemRecord, date: string) => void;
@@ -474,6 +477,7 @@ function OccurrenceRow({
   showHandle,
   pending,
   serverToday,
+  streamEnd,
   onReschedule,
   highlighted,
   domId,
@@ -491,6 +495,7 @@ function OccurrenceRow({
   showHandle: boolean;
   pending: 'check' | 'play' | 'calendar' | 'grip' | null;
   serverToday: string;
+  streamEnd: string;
   onReschedule: AgendaItemRowProps['onReschedule'];
   highlighted: boolean;
   domId: string;
@@ -617,6 +622,7 @@ function OccurrenceRow({
                   item={item}
                   label={occurrence.resolved_title}
                   serverToday={serverToday}
+                  streamEnd={streamEnd}
                   triggerClassName={ICON_BTN}
                   busy={pending === 'calendar'}
                   disabled={busy && pending !== 'calendar'}
@@ -640,6 +646,7 @@ function TaskRow({
   showHandle,
   pending,
   serverToday,
+  streamEnd,
   onReschedule,
   onMoveToBacklog,
   onUnschedule,
@@ -658,6 +665,7 @@ function TaskRow({
   showHandle: boolean;
   pending: 'check' | 'play' | 'calendar' | 'grip' | null;
   serverToday: string;
+  streamEnd: string;
   onReschedule: AgendaItemRowProps['onReschedule'];
   onMoveToBacklog: AgendaItemRowProps['onMoveToBacklog'];
   onUnschedule: AgendaItemRowProps['onUnschedule'];
@@ -761,6 +769,7 @@ function TaskRow({
                 item={item}
                 label={task.display_title}
                 serverToday={serverToday}
+                streamEnd={streamEnd}
                 triggerClassName={ICON_BTN}
                 busy={pending === 'calendar'}
                 disabled={busy && pending !== 'calendar'}
@@ -793,6 +802,7 @@ export function AgendaItemRow(props: AgendaItemRowProps) {
         showHandle={showHandle}
         pending={pending}
         serverToday={props.serverToday}
+        streamEnd={props.streamEnd}
         onReschedule={props.onReschedule}
         highlighted={highlighted}
         domId={domId}
@@ -815,6 +825,7 @@ export function AgendaItemRow(props: AgendaItemRowProps) {
         showHandle={showHandle}
         pending={pending}
         serverToday={props.serverToday}
+        streamEnd={props.streamEnd}
         onReschedule={props.onReschedule}
         onMoveToBacklog={props.onMoveToBacklog}
         onUnschedule={props.onUnschedule}

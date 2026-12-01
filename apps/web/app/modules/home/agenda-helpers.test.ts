@@ -13,6 +13,15 @@
 // change. Status and date are decoupled: a plan (OPEN -> PLANNED) keeps a dated
 // row on its day and only re-inserts an undated/warehoused row into the Planned
 // stretch, and `placeUndatedTaskOnToday` dates only an undated row on today.
+// `visibleAgendaDays` pins ADR 0016 (a day paints iff it has items or it is
+// today), `anchorLandingPlan` pins that a filtered-out anchor day still arms
+// history, and the history auto-load budget pins ONE auto-started page per
+// sentinel intersection change — the hidden-empty-page case that would
+// otherwise chain a fetch per settle. `isProgrammaticScroll` pins the value
+// guard that keeps Home's own `scrollTop` writes from reading as user scrolls,
+// and `historyScrollIntent` pins the deliberate-gesture rule — keys, wheel
+// direction, and the editable-target and open-overlay exclusions — as one pure
+// function.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -28,6 +37,7 @@ import {
   agendaMoveTarget,
   agendaMoveTargetAt,
   agendaShortDateLabel,
+  anchorLandingPlan,
   appendRankOnStream,
   applyAgendaMove,
   applyOpenTaskReorder,
@@ -36,19 +46,29 @@ import {
   canReschedule,
   canUnschedule,
   completedSectionLabel,
+  CONTENTEDITABLE_SELECTOR,
   crossDaySortOrder,
   DAY_ID_PREFIX,
   dedupeAgendaItems,
   eachCivilDate,
+  EDITABLE_FIELD_SELECTOR,
+  EDITABLE_HOST_SELECTOR,
   emptyMainPileLabel,
   groupItemsByDate,
   historyPageZero,
+  historyScrollIntent,
+  type HistoryScrollTarget,
   isAgendaItemParked,
   isAgendaItemPending,
+  isInDatedBacklog,
   isOpenBacklogTask,
   isPlannedBacklogTask,
+  isProgrammaticScroll,
+  mayAutoLoadHistory,
   moveItemToBacklog,
   moveStreamItem,
+  noteHistoryIntersection,
+  OPEN_OVERLAY_SELECTOR,
   openTaskMoveTargetAt,
   partitionAgendaItems,
   placeUndatedTaskOnToday,
@@ -56,6 +76,7 @@ import {
   planWaitingToDateSecondWrite,
   PLANNED_DROPPABLE_ID,
   previousHistoryWindow,
+  recordHistoryAutoPage,
   replaceCachedTask,
   resolveAgendaDrop,
   restoreHandedOffRow,
@@ -70,6 +91,7 @@ import {
   streamItemsOf,
   unscheduleItem,
   updateStreamItem,
+  visibleAgendaDays,
   waitingSectionLabel,
   WAITING_DAY_ID_PREFIX,
 } from './agenda-helpers';
@@ -453,6 +475,48 @@ test('streamBounds: the first page starts the span, the last ends it', () => {
   });
 });
 
+// ── isInDatedBacklog ────────────────────────────────────────────────────
+
+/** The default read's own `to`: server-side `today + MAX_LEAD_DAYS` (30). */
+const STREAM_END = '2026-09-22';
+
+test('isInDatedBacklog: a row on the stream end is a normal stream row', () => {
+  // The regression the review found: the stream PAINTS its last day, so a row
+  // sitting on it is not in the Backlog's dated stretch.
+  assert.equal(isInDatedBacklog(STREAM_END, STREAM_END), false);
+});
+
+test('isInDatedBacklog: the day after the stream end is dated backlog', () => {
+  assert.equal(isInDatedBacklog('2026-09-23', STREAM_END), true);
+});
+
+test('isInDatedBacklog: a mid-stream future day is not backlog', () => {
+  // The pre-0015 rule was `today + 6`, so today+7 was labelled Backlog even
+  // though the 30-day stream paints it — the mislabel this helper removes.
+  assert.equal(isInDatedBacklog('2026-08-30', STREAM_END), false);
+});
+
+test('isInDatedBacklog: the sentinel is backlog, a day inside the stream is not', () => {
+  assert.equal(isInDatedBacklog(BACKLOG_DATE, STREAM_END), true);
+  assert.equal(isInDatedBacklog('2026-09-21', STREAM_END), false);
+});
+
+test('isInDatedBacklog: an absent stream end is unknown, never backlog', () => {
+  // The helper is the ONE owner of this rule: an absent stream end is
+  // "unknown", and unknown must never claim Backlog.
+  assert.equal(isInDatedBacklog(TODAY, ''), false);
+  assert.equal(isInDatedBacklog(BACKLOG_DATE, ''), false);
+});
+
+test('isInDatedBacklog: the caller supplies the bound', () => {
+  // Never a re-derivation of `today + MAX_LEAD_DAYS`: the same date follows
+  // whatever `streamEnd` the caller passes.
+  const date = '2026-09-01';
+  assert.equal(isInDatedBacklog(date, date), false);
+  assert.equal(isInDatedBacklog(date, '2026-09-02'), false);
+  assert.equal(isInDatedBacklog(date, '2026-08-31'), true);
+});
+
 // ── previousHistoryWindow / historyPageZero ─────────────────────────────
 
 test('previousHistoryWindow: the anchor day alone names the week before it', () => {
@@ -549,6 +613,485 @@ test('previousHistoryWindow: clamps to earliest_date and never reaches the ancho
   assert.ok(window && eachCivilDate(window.from, window.to).length <= 7);
 });
 
+// ── the history auto-load budget ────────────────────────────────────────
+
+test('history auto-load: one page per intersection change, however many settles', () => {
+  // The hidden-empty-page case: the fetched week paints no height, so the
+  // sentinel never leaves the (240px-margined) view and the rebuilt observer
+  // keeps reporting it. Only the FIRST callback of an intersection may start a
+  // page — ten settles in a row must not start ten.
+  let state = { intersecting: false, loaded: 0 };
+  state = noteHistoryIntersection(state, true);
+  assert.equal(mayAutoLoadHistory(state, true), true);
+  state = recordHistoryAutoPage(state);
+  assert.equal(mayAutoLoadHistory(state, true), false);
+  for (let settle = 0; settle < 10; settle += 1) {
+    state = noteHistoryIntersection(state, true);
+    assert.equal(mayAutoLoadHistory(state, true), false, `settle ${settle}`);
+  }
+});
+
+test('history auto-load: leaving and re-entering view re-arms exactly one page', () => {
+  let state = noteHistoryIntersection({ intersecting: false, loaded: 0 }, true);
+  state = recordHistoryAutoPage(state);
+  assert.equal(mayAutoLoadHistory(state, true), false);
+  // A real exit: not intersecting, and the budget is re-armed for the return.
+  state = noteHistoryIntersection(state, false);
+  assert.equal(mayAutoLoadHistory(state, true), false, 'not intersecting');
+  state = noteHistoryIntersection(state, true);
+  assert.equal(mayAutoLoadHistory(state, true), true);
+  state = recordHistoryAutoPage(state);
+  assert.equal(mayAutoLoadHistory(state, true), false, 'one re-arm, one page');
+});
+
+test('history auto-load: canLoad gates even an armed, intersecting sentinel', () => {
+  // No next page, or a fetch already in flight: never a page, armed or not.
+  const armed = noteHistoryIntersection(
+    { intersecting: false, loaded: 0 },
+    true,
+  );
+  assert.equal(mayAutoLoadHistory(armed, false), false);
+  assert.equal(mayAutoLoadHistory(recordHistoryAutoPage(armed), false), false);
+});
+
+// ── isProgrammaticScroll ────────────────────────────────────────────────
+
+test('isProgrammaticScroll: the position our own write landed on is ours', () => {
+  assert.equal(isProgrammaticScroll(0, 0), true);
+  assert.equal(isProgrammaticScroll(448, 448), true);
+  // A fractional landing (zoomed display) is still the same position.
+  assert.equal(isProgrammaticScroll(128.5, 128), true);
+});
+
+test('isProgrammaticScroll: nothing pending means never ours', () => {
+  assert.equal(isProgrammaticScroll(0, null), false);
+  assert.equal(isProgrammaticScroll(999, null), false);
+});
+
+test('isProgrammaticScroll: the comparison is by value, within the tolerance', () => {
+  // Home records only a write that MOVED the container, so the recorded value
+  // is where the browser actually landed — a clamped write fires no `scroll`
+  // event, so there is no expectation to recognise. What this pins is the
+  // comparison: a real scroll that lands within the tolerance of the recorded
+  // position is indistinguishable from ours by design, and two pixels off it is
+  // a real scroll. (The clamp case is Home's: it records nothing there.)
+  assert.equal(isProgrammaticScroll(0, 0), true);
+  assert.equal(isProgrammaticScroll(0.6, 0), true);
+  assert.equal(isProgrammaticScroll(2, 0), false);
+});
+
+test('isProgrammaticScroll: past the tolerance the event is not ours', () => {
+  assert.equal(isProgrammaticScroll(450, 448), false);
+  // The predicate is a distance, so it never assumes a sign.
+  assert.equal(isProgrammaticScroll(-448, -448), true);
+  assert.equal(isProgrammaticScroll(-447, -448), true);
+  assert.equal(isProgrammaticScroll(-446, -448), false);
+});
+
+test('isProgrammaticScroll: the tolerance is a parameter', () => {
+  assert.equal(isProgrammaticScroll(455, 448, 8), true);
+  assert.equal(isProgrammaticScroll(470, 448, 8), false);
+});
+
+// ── historyScrollIntent ─────────────────────────────────────────────────
+
+/** The shape of one node in a fake target: a host may expose a boolean, an
+ *  attribute reader, both, or neither. */
+type FakeNode = {
+  isContentEditable?: boolean;
+  getAttribute?: (name: string) => string | null;
+};
+
+/** A fake element that answers `closest` for exactly the EXPORTED selectors the
+ *  rule asks about, so a rule edit that renames a selector fails here instead of
+ *  drifting past a hand-written string. */
+function fakeTarget(
+  ...nodes: {
+    selector: string;
+    node: FakeNode;
+  }[]
+): HistoryScrollTarget {
+  return {
+    closest: (selector) =>
+      nodes.find((entry) => entry.selector === selector)?.node ?? null,
+  };
+}
+
+/** A `[contenteditable]` host that exposes NO `isContentEditable` boolean — an
+ *  SVG-typed host or a duck-typed stub — and can only report its own attribute:
+ *  `getAttribute('contenteditable')` answers `attribute`. `'no-reader'` models a
+ *  node with no `getAttribute` at all, the shape the rule must treat as not
+ *  editable. */
+function attributeHost(attribute: string | null | 'no-reader'): FakeNode {
+  if (attribute === 'no-reader') return {};
+  return {
+    getAttribute: (name) => (name === 'contenteditable' ? attribute : null),
+  };
+}
+
+test('historyScrollIntent: keydown is intent only for the UP keys', () => {
+  for (const key of ['PageUp', 'ArrowUp', 'Home']) {
+    assert.equal(historyScrollIntent({ type: 'keydown', key }), 'intent', key);
+    assert.equal(
+      historyScrollIntent({ type: 'keydown', key, target: { tagName: 'DIV' } }),
+      'intent',
+      key,
+    );
+    assert.equal(
+      historyScrollIntent({ type: 'keydown', key, target: null }),
+      'intent',
+      key,
+    );
+    assert.equal(
+      historyScrollIntent({ type: 'keydown', key, target: undefined }),
+      'intent',
+      key,
+    );
+  }
+});
+
+test('historyScrollIntent: an UP key inside a field never pages history', () => {
+  // The routine form's Days-ahead field: ArrowUp moves a caret, not the stream.
+  const targets = [
+    { tagName: 'INPUT' },
+    { tagName: 'textarea' },
+    { tagName: 'Select' },
+    { isContentEditable: true },
+    // An editable ancestor, found by the selector walk.
+    fakeTarget({ selector: EDITABLE_FIELD_SELECTOR, node: {} }),
+  ];
+  for (const key of ['PageUp', 'ArrowUp', 'Home']) {
+    for (const target of targets) {
+      assert.equal(
+        historyScrollIntent({ type: 'keydown', key, target }),
+        'ignore',
+        `${key} on ${JSON.stringify(target)}`,
+      );
+    }
+  }
+});
+
+test('historyScrollIntent: contenteditable="false" is NOT editable', () => {
+  // The naive `closest('[contenteditable]')` swallows the keys here: a widget
+  // that disables a region is a real opt-out, not an editing surface.
+  const disabled = fakeTarget(
+    {
+      selector: CONTENTEDITABLE_SELECTOR,
+      node: { isContentEditable: false },
+    },
+    // The editable ancestor `closest(EDITABLE_HOST_SELECTOR)` really returns
+    // from inside the island, so a rule that trusts that walk would page.
+    { selector: EDITABLE_HOST_SELECTOR, node: { isContentEditable: true } },
+  );
+  for (const key of ['PageUp', 'ArrowUp', 'Home']) {
+    assert.equal(
+      historyScrollIntent({ type: 'keydown', key, target: disabled }),
+      'intent',
+      key,
+    );
+  }
+});
+
+test('historyScrollIntent: the nearest [contenteditable] host decides', () => {
+  // A host that resolves to true is editable, whatever the attribute said.
+  const editable = fakeTarget({
+    selector: CONTENTEDITABLE_SELECTOR,
+    node: { isContentEditable: true },
+  });
+  assert.equal(
+    historyScrollIntent({ type: 'keydown', key: 'ArrowUp', target: editable }),
+    'ignore',
+  );
+  // A field is editable even though `<input>` reports isContentEditable false —
+  // the field query has to come BEFORE the host one.
+  const input = fakeTarget(
+    { selector: EDITABLE_FIELD_SELECTOR, node: { isContentEditable: false } },
+    { selector: CONTENTEDITABLE_SELECTOR, node: { isContentEditable: false } },
+  );
+  assert.equal(
+    historyScrollIntent({ type: 'keydown', key: 'ArrowUp', target: input }),
+    'ignore',
+    '<input> is a field',
+  );
+  // A host with no `isContentEditable` boolean to expose — an SVG-typed host, a
+  // duck-typed stub — is resolved by its OWN attribute: the three editable
+  // spellings are editable, `false` is the opt-out, and "no opinion" (attribute
+  // absent, unreadable, or no `getAttribute` at all) is NOT editable. That last
+  // direction is deliberate: one history page in a case no shipped UI produces
+  // beats paging from inside an opted-out island.
+  const attributeCases: {
+    attribute: string | null | 'no-reader';
+    expected: 'intent' | 'ignore';
+  }[] = [
+    { attribute: 'true', expected: 'ignore' },
+    { attribute: '', expected: 'ignore' }, // the bare attribute
+    { attribute: 'plaintext-only', expected: 'ignore' },
+    { attribute: 'false', expected: 'intent' }, // the opt-out
+    { attribute: 'inherit', expected: 'intent' }, // an unrecognised value
+    { attribute: null, expected: 'intent' }, // no attribute at all
+    { attribute: 'no-reader', expected: 'intent' }, // no getAttribute
+  ];
+  for (const entry of attributeCases) {
+    const target = fakeTarget({
+      selector: CONTENTEDITABLE_SELECTOR,
+      node: attributeHost(entry.attribute),
+    });
+    for (const key of ['ArrowUp', 'PageUp', 'Home']) {
+      assert.equal(
+        historyScrollIntent({ type: 'keydown', key, target }),
+        entry.expected,
+        `${key} on contenteditable=${String(entry.attribute)}`,
+      );
+    }
+  }
+  // Not even the attribute read may fall back to the up-the-tree walk: a host
+  // that can only report `contenteditable="false"` is the opt-out even with an
+  // editable ancestor behind it.
+  const noBooleanIsland = fakeTarget(
+    { selector: CONTENTEDITABLE_SELECTOR, node: attributeHost('false') },
+    { selector: EDITABLE_HOST_SELECTOR, node: { isContentEditable: true } },
+  );
+  assert.equal(
+    historyScrollIntent({
+      type: 'keydown',
+      key: 'ArrowUp',
+      target: noBooleanIsland,
+    }),
+    'intent',
+    'no boolean, opted out, editable ancestor',
+  );
+});
+
+test('historyScrollIntent: a field outranks the host, and the nearest host outranks any ancestor', () => {
+  // The four shapes that only answer correctly under the real precedence: the
+  // field probe FIRST, then the nearest [contenteditable] host's OWN resolution
+  // — never an ancestor's. Case 2 is the discriminating one: consulted
+  // host-first, its `false` would answer 'intent' and the assertion would fail.
+  const cases: {
+    shape: string;
+    target: HistoryScrollTarget;
+    expected: 'intent' | 'ignore';
+  }[] = [
+    {
+      shape: 'plain <input>',
+      target: fakeTarget({
+        selector: EDITABLE_FIELD_SELECTOR,
+        node: { isContentEditable: false },
+      }),
+      expected: 'ignore',
+    },
+    {
+      shape: '<input> inside a contenteditable="false" host',
+      target: fakeTarget(
+        {
+          selector: EDITABLE_FIELD_SELECTOR,
+          node: { isContentEditable: false },
+        },
+        {
+          selector: CONTENTEDITABLE_SELECTOR,
+          node: { isContentEditable: false },
+        },
+      ),
+      expected: 'ignore',
+    },
+    {
+      shape: 'caret in a contenteditable="false" island',
+      target: fakeTarget(
+        {
+          selector: CONTENTEDITABLE_SELECTOR,
+          node: { isContentEditable: false },
+        },
+        // A real DOM returns the OUTER editable host here; trusting that walk
+        // would answer 'ignore' from inside the opted-out island.
+        { selector: EDITABLE_HOST_SELECTOR, node: { isContentEditable: true } },
+      ),
+      expected: 'intent',
+    },
+    {
+      shape: 'plain <div>',
+      target: fakeTarget(),
+      expected: 'intent',
+    },
+  ];
+  for (const entry of cases) {
+    assert.equal(
+      historyScrollIntent({
+        type: 'keydown',
+        key: 'ArrowUp',
+        target: entry.target,
+      }),
+      entry.expected,
+      entry.shape,
+    );
+  }
+});
+
+test('historyScrollIntent: the other keys are no history gesture at all', () => {
+  for (const key of ['ArrowDown', 'PageDown', 'End', 'a', '']) {
+    assert.equal(
+      historyScrollIntent({ type: 'keydown', key, target: { tagName: 'DIV' } }),
+      'ignore',
+      key,
+    );
+  }
+  assert.equal(historyScrollIntent({ type: 'keydown' }), 'ignore', 'no key');
+});
+
+test('historyScrollIntent: a scroll is intent only while a press is held', () => {
+  // A scrollbar drag is one press and many scrolls: the hold carries the
+  // intent, so the whole drag is unbudgeted and momentum after release is not.
+  assert.equal(historyScrollIntent({ type: 'scroll', held: true }), 'intent');
+  assert.equal(historyScrollIntent({ type: 'scroll' }), 'ignore');
+  assert.equal(historyScrollIntent({ type: 'scroll', held: false }), 'ignore');
+});
+
+test('historyScrollIntent: wheel is intent only when it scrolls up', () => {
+  assert.equal(historyScrollIntent({ type: 'wheel', deltaY: -1 }), 'intent');
+  assert.equal(historyScrollIntent({ type: 'wheel', deltaY: -120 }), 'intent');
+  assert.equal(historyScrollIntent({ type: 'wheel', deltaY: 0 }), 'ignore');
+  assert.equal(historyScrollIntent({ type: 'wheel', deltaY: 1 }), 'ignore');
+  assert.equal(historyScrollIntent({ type: 'wheel' }), 'ignore', 'no delta');
+});
+
+test('historyScrollIntent: a press or a touch move is always intent', () => {
+  for (const type of ['pointerdown', 'mousedown', 'touchmove'] as const) {
+    assert.equal(historyScrollIntent({ type }), 'intent', type);
+    // A press on the container is a press even when it lands in a field.
+    assert.equal(
+      historyScrollIntent({ type, target: { tagName: 'INPUT' } }),
+      'intent',
+      `${type} in a field`,
+    );
+    assert.equal(
+      historyScrollIntent({ type, target: { isContentEditable: true } }),
+      'intent',
+      `${type} in a contenteditable`,
+    );
+  }
+});
+
+test('historyScrollIntent: a keydown a widget already consumed is no gesture', () => {
+  // A handled key still bubbles to the window listener, so `defaultPrevented`
+  // is the only thing that can tell it apart from an unhandled one.
+  assert.equal(
+    historyScrollIntent({
+      type: 'keydown',
+      key: 'ArrowUp',
+      defaultPrevented: true,
+    }),
+    'ignore',
+  );
+  for (const key of ['PageUp', 'ArrowUp', 'Home']) {
+    assert.equal(
+      historyScrollIntent({ type: 'keydown', key, defaultPrevented: false }),
+      'intent',
+      `${key} unconsumed`,
+    );
+    assert.equal(
+      historyScrollIntent({ type: 'keydown', key, defaultPrevented: true }),
+      'ignore',
+      `${key} consumed`,
+    );
+  }
+  // Absent means nothing consumed it.
+  assert.equal(
+    historyScrollIntent({ type: 'keydown', key: 'ArrowUp' }),
+    'intent',
+  );
+});
+
+test('historyScrollIntent: an UP key inside an open overlay is no gesture', () => {
+  // The overlay the key belongs to: a button in the task modal or the rename
+  // dialog, a day in the reschedule popover, an option in the category picker.
+  // Its keydowns reach the window listener too, and the widget owns them.
+  const inOverlay = fakeTarget({
+    selector: OPEN_OVERLAY_SELECTOR,
+    node: {},
+  });
+  for (const key of ['PageUp', 'ArrowUp', 'Home']) {
+    assert.equal(
+      historyScrollIntent({ type: 'keydown', key, target: inOverlay }),
+      'ignore',
+      key,
+    );
+  }
+  // The overlay wins over a plain, non-editable target — both exclusions are
+  // keydown-only, so an arrow in a dialog is not "an arrow on a <div>".
+  assert.equal(
+    historyScrollIntent({
+      type: 'keydown',
+      key: 'ArrowUp',
+      target: inOverlay,
+      defaultPrevented: false,
+    }),
+    'ignore',
+  );
+});
+
+test('historyScrollIntent: an UP key outside the stream is still a gesture', () => {
+  // The regression guard for the rejected `root.contains(event.target)`:
+  // keyboard paging runs with focus on `body` (or on nothing at all), which the
+  // stream does not contain, so a containment rule would answer 'ignore' for
+  // the ordinary case and kill keyboard paging. Only an open overlay may
+  // exclude a target.
+  const bare: (HistoryScrollTarget | null | undefined)[] = [
+    { tagName: 'DIV' },
+    { tagName: 'BODY' },
+    { tagName: 'SPAN', isContentEditable: false },
+    null,
+    undefined,
+  ];
+  for (const target of bare) {
+    assert.equal(
+      historyScrollIntent({ type: 'keydown', key: 'ArrowUp', target }),
+      'intent',
+      JSON.stringify(target),
+    );
+  }
+  // A duck-typed target that CAN answer `closest` but hits no overlay: nothing
+  // to exclude either.
+  assert.equal(
+    historyScrollIntent({
+      type: 'keydown',
+      key: 'ArrowUp',
+      target: fakeTarget(),
+    }),
+    'intent',
+    'plain <div>',
+  );
+});
+
+test('historyScrollIntent: an overlay excludes only the keydown answer', () => {
+  // An exclusion on the target is a keydown rule, not a target rule: a wheel,
+  // a held scroll and a press mean the same thing over a dialog as elsewhere.
+  const inDialog = fakeTarget({
+    selector: OPEN_OVERLAY_SELECTOR,
+    node: {},
+  });
+  assert.equal(
+    historyScrollIntent({ type: 'wheel', deltaY: -120, target: inDialog }),
+    'intent',
+    'wheel up',
+  );
+  assert.equal(
+    historyScrollIntent({ type: 'wheel', deltaY: 120, target: inDialog }),
+    'ignore',
+    'wheel down',
+  );
+  assert.equal(
+    historyScrollIntent({ type: 'scroll', held: true, target: inDialog }),
+    'intent',
+    'held scroll',
+  );
+  for (const type of ['pointerdown', 'mousedown', 'touchmove'] as const) {
+    assert.equal(
+      historyScrollIntent({ type, target: inDialog }),
+      'intent',
+      type,
+    );
+  }
+});
+
 // ── groupItemsByDate ────────────────────────────────────────────────────
 
 test('groupItemsByDate: buckets by local_date in input order', () => {
@@ -570,6 +1113,190 @@ test('groupItemsByDate: buckets by local_date in input order', () => {
 
 test('groupItemsByDate: empty input yields an empty map', () => {
   assert.equal(groupItemsByDate([]).size, 0);
+});
+
+// ── visibleAgendaDays (ADR 0016) ────────────────────────────────────────
+
+test('visibleAgendaDays: empty days are dropped, days with items kept in order', () => {
+  const days = ['2026-08-21', '2026-08-22', TODAY, '2026-08-24', '2026-08-25'];
+  const byDate = groupItemsByDate([
+    item('a', 0, '2026-08-22'),
+    item('b', 0, '2026-08-24'),
+    item('c', 1, '2026-08-24'),
+  ]);
+  // Today is kept even though its bucket is empty; a day with a bucket is
+  // kept whole; the spine order survives.
+  assert.deepEqual(visibleAgendaDays(days, byDate, TODAY), [
+    '2026-08-22',
+    TODAY,
+    '2026-08-24',
+  ]);
+});
+
+test('visibleAgendaDays: today is kept even with an empty bucket', () => {
+  assert.deepEqual(visibleAgendaDays([TODAY], new Map(), TODAY), [TODAY]);
+});
+
+test('visibleAgendaDays: a today absent from the spine is not added', () => {
+  // Only a filter: the landing anchor is today only when today itself is in
+  // the spine's window.
+  const byDate = groupItemsByDate([item('a', 0, '2026-08-22')]);
+  assert.deepEqual(
+    visibleAgendaDays(['2026-08-21', '2026-08-22'], byDate, TODAY),
+    ['2026-08-22'],
+  );
+  assert.deepEqual(visibleAgendaDays(['2026-08-21'], new Map(), TODAY), []);
+});
+
+test('visibleAgendaDays: an empty byDate yields only today', () => {
+  assert.deepEqual(
+    visibleAgendaDays(['2026-08-22', TODAY, '2026-08-24'], new Map(), TODAY),
+    [TODAY],
+  );
+});
+
+test('visibleAgendaDays: a bucket that exists but is empty counts as empty', () => {
+  const byDate = new Map<string, AgendaItemRecord[]>([
+    ['2026-08-22', []],
+    ['2026-08-24', [item('a', 0, '2026-08-24')]],
+  ]);
+  // Today sits between them with no bucket at all; the empty-array bucket on
+  // 22 is exactly as absent as that.
+  assert.deepEqual(
+    visibleAgendaDays(['2026-08-22', TODAY, '2026-08-24'], byDate, TODAY),
+    [TODAY, '2026-08-24'],
+  );
+});
+
+test('visibleAgendaDays: an itemless past anchor day is NOT painted (ADR 0016)', () => {
+  // The unpainted-anchor scenario end to end: the spine holds a history week
+  // whose first day is the anchor (2026-08-15) plus today, but the read painted
+  // no row for the anchor. The day is filtered OUT, so `#day-2026-08-15` never
+  // reaches the DOM — the case `anchorLandingPlan` must still arm history for.
+  // (The server cannot produce it: `anchor_date` comes from the same pending
+  // predicate the rows are painted with.)
+  const days = [...eachCivilDate('2026-08-15', '2026-08-21'), TODAY];
+  const missing = groupItemsByDate([item('today-row', 0, TODAY)]);
+  assert.deepEqual(visibleAgendaDays(days, missing, TODAY), [TODAY]);
+  // An existing-but-empty bucket is the same case.
+  const empty = new Map(missing);
+  empty.set('2026-08-15', []);
+  assert.deepEqual(visibleAgendaDays(days, empty, TODAY), [TODAY]);
+  // The spine itself is untouched: scrolling and anchoring still read it.
+  assert.ok(days.includes('2026-08-15'));
+});
+
+test('visibleAgendaDays: a completed-only day is still painted', () => {
+  // The rule is "has any row at all", never "has a LIVING row": the amber
+  // pending count and the drag grips filter on `isAgendaItemPending`, and a
+  // living-row filter copied from them here would drop this day. A COMPLETED
+  // dump is a real reason to show a day.
+  const completed = groupItemsByDate([
+    taskItemAt('done', 'COMPLETED', '2026-08-21'),
+  ]);
+  assert.deepEqual(visibleAgendaDays(['2026-08-21'], completed, TODAY), [
+    '2026-08-21',
+  ]);
+  // Same for a `done` occurrence of a living routine.
+  const done = groupItemsByDate([
+    occurrenceItemAt('run', 'done', '2026-08-22'),
+  ]);
+  assert.deepEqual(visibleAgendaDays(['2026-08-22'], done, TODAY), [
+    '2026-08-22',
+  ]);
+});
+
+test('visibleAgendaDays: finished-only days paint in spine order, the empty day between stays out', () => {
+  // One spine with today absent on purpose, an empty day (26) between a
+  // completed-only day (25) and a done-occurrence-only day (27): both paint and
+  // the empty day does not, so order is pinned too. A living-row filter would
+  // paint neither and hide the empty-day rule behind an empty result.
+  const days = ['2026-08-25', '2026-08-26', '2026-08-27'];
+  const byDate = groupItemsByDate([
+    taskItemAt('done', 'COMPLETED', '2026-08-25'),
+    occurrenceItemAt('run', 'done', '2026-08-27'),
+  ]);
+  assert.deepEqual(visibleAgendaDays(days, byDate, TODAY), [
+    '2026-08-25',
+    '2026-08-27',
+  ]);
+});
+
+// ── anchorLandingPlan ───────────────────────────────────────────────────
+
+test('anchorLandingPlan: a painted anchor lands and arms history', () => {
+  assert.deepEqual(
+    anchorLandingPlan({
+      anchor: '2026-08-15',
+      readPainted: true,
+      anchorPainted: true,
+      landed: false,
+    }),
+    { scroll: true, armHistory: true },
+  );
+});
+
+test('anchorLandingPlan: history arms even when the anchor day is filtered OUT', () => {
+  // The regression: an anchor with no painted section has no DOM target, so the
+  // old effect bailed before arming and `maybeFetchPreviousPage` then refused
+  // every page for the life of the page — silently costing all back-scroll.
+  assert.deepEqual(
+    anchorLandingPlan({
+      anchor: '2026-08-15',
+      readPainted: true,
+      anchorPainted: false,
+      landed: false,
+    }),
+    { scroll: false, armHistory: true },
+  );
+});
+
+test('anchorLandingPlan: arming survives every later commit', () => {
+  // Still unpainted after the landing commit: no scroll, still armed — a
+  // re-render must never leave history disarmed.
+  assert.deepEqual(
+    anchorLandingPlan({
+      anchor: '2026-08-15',
+      readPainted: true,
+      anchorPainted: false,
+      landed: true,
+    }),
+    { scroll: false, armHistory: true },
+  );
+  // Already landed on a painted anchor: no repeat scroll, still armed.
+  assert.deepEqual(
+    anchorLandingPlan({
+      anchor: '2026-08-15',
+      readPainted: true,
+      anchorPainted: true,
+      landed: true,
+    }),
+    { scroll: false, armHistory: true },
+  );
+});
+
+test('anchorLandingPlan: nothing arms before the read commits', () => {
+  // No spine yet: the stream must not shift under the user before the anchor
+  // has been painted at all.
+  assert.equal(
+    anchorLandingPlan({
+      anchor: '2026-08-15',
+      readPainted: false,
+      anchorPainted: false,
+      landed: false,
+    }),
+    null,
+  );
+  // An empty anchor is no landing either.
+  assert.equal(
+    anchorLandingPlan({
+      anchor: '',
+      readPainted: true,
+      anchorPainted: false,
+      landed: false,
+    }),
+    null,
+  );
 });
 
 // ── isAgendaItemPending ─────────────────────────────────────────────────

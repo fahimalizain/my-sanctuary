@@ -17,6 +17,10 @@ Date: 2026-10-17
 > routine** (`routines.lead_days`, capped at `MAX_LEAD_DAYS`), not one fixed
 > seven-day run for every routine. See
 > `docs/adr/0015-routine-lead-days.md`.
+>
+> Also amended by ADR 0016 (2026-12-01): Home **paints** only a day that holds
+> an item or is today; the day spine is unchanged. See
+> `docs/adr/0016-home-hides-empty-days.md`.
 
 ## Context
 
@@ -77,8 +81,12 @@ One vertically scrolling run of civil days, contiguous, with no gaps: scroll up
 for history, down for the future. Opening Home lands on `anchor_date` (below),
 and the browser extends the stream a page at a time. There is **no date picker,
 no Add task and no Remove from day** — tasks are born on the Board, and a
-task's row carries the user's scheduling intent (ADR 0013). An empty day still
-renders, as a header and a drop target whenever it is today or later.
+task's row carries the user's scheduling intent (ADR 0013). A day is **painted**
+iff it holds at least one item or it is today (ADR 0016): an empty day is
+neither a header nor a drop target, and rescheduling onto one goes through the
+row's calendar menu. The **spine** stays contiguous — the client still walks
+every loaded civil day for the anchor landing, the Today button and the
+prepend-height correction; only which days are painted changed.
 
 ### One row per task
 
@@ -167,9 +175,11 @@ when a living routine's rule covers the window. Bound rules:
 
 - `from` / `to` are inclusive, `to >= from`, span at most **31 days**.
 - **Both omitted → the amended default read:** `anchor_date` …
-  `today + MAX_LEAD_DAYS` inclusive (still `today + 6`) plus the `backlog`
-  array (ADR 0007, ADR 0010, ADR 0013). The original anchor week
-  (`anchor_date … anchor_date + 6`) no longer applies.
+  `today + MAX_LEAD_DAYS` inclusive plus the `backlog` array
+  (ADR 0007, ADR 0010, ADR 0013). The original anchor week
+  (`anchor_date … anchor_date + 6`) no longer applies. The span bound above
+  governs explicit windows only: the anchor may sit arbitrarily far back, so
+  the default read is never capped at 31 days.
 - Exactly one supplied → 400.
 
 The response carries `items` (ordered by `local_date`, then `sort_order`, then
@@ -191,8 +201,8 @@ add/remove path. A rowless living task is repaired by the fill (ADR 0013).
 
 The materialization window is **per routine** (ADR 0015): **today …
 today + routines.lead_days**, with the stored lead clamped into
-`0 … MAX_LEAD_DAYS` (`OCCURRENCE_HORIZON_DAYS = MAX_LEAD_DAYS + 1`, so at most
-7 inclusive civil days at the cap). The default — and every migrated routine —
+`0 … MAX_LEAD_DAYS` (`OCCURRENCE_HORIZON_DAYS = MAX_LEAD_DAYS + 1` inclusive
+civil days at the cap). The default — and every migrated routine —
 is `lead_days = 0`, today only. A routine whose window would end before the
 window start is skipped, never inverted. Nothing is ever written before today,
 and a routine whose `DTSTART` lies in the past is not backfilled into the past.

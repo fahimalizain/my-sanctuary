@@ -113,6 +113,7 @@ function mount(
       showHandle,
       pending,
       serverToday: TODAY,
+      streamEnd: '2026-09-22',
       onReschedule: () => {},
       onMoveToBacklog: () => {},
       onUnschedule: () => {},
