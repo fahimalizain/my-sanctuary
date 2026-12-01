@@ -31,9 +31,10 @@ this ADR introduced.
 - The backlog sentinel is civil today + 50 years, computed at write time with
   month arithmetic (29 February clamps to 28 February).
 - The 10-year planning horizon separates dated rows from warehoused rows.
-- `GET /api/agenda` returns a `backlog` array for rows past `today + 6`;
-  history reads carry an empty one. The three stretches (dated, Planned
-  warehouse, Open warehouse) are defined in ADR 0013.
+- `GET /api/agenda` returns a `backlog` array for rows past
+  `today + MAX_LEAD_DAYS`; history reads carry an empty one. The
+  three stretches (dated, Planned warehouse, Open warehouse) are defined in
+  ADR 0013.
 - `POST /api/agenda/items/:id/reschedule` accepts `{ "backlog": true }` to
   drop a task into the backlog and unplan a `PLANNED` task to `OPEN`.
 - The browser still never computes today; the sentinel and the horizon come

@@ -141,14 +141,15 @@ transitions may still date an undated or missing row as described above.
 The still-valid read decisions from ADR 0007/0010/0011 are kept:
 
 - `GET /api/agenda` is a pure read. No parameters means `items` from
-  `anchor_date` through `today + 6` inclusive. The anchor is the oldest past
-  date that still holds a pending item, else today; there is no 31-day cap.
-  A dated `OPEN`/`PLANNED` row in the window is a normal item in this stream.
-- `backlog` holds rows past `today + 6` in three stretches: dated rows below
-  the 10-year line (ordered by `local_date`, `sort_order`, `created_at`),
-  then `PLANNED` tasks at/after the line in Board order, then `OPEN` tasks
-  at/after the line in Board order. `IN_PROGRESS`/`WAITING` tasks and
-  occurrences at/after the line are omitted.
+  `anchor_date` through `today + MAX_LEAD_DAYS` inclusive. The
+  anchor is the oldest past date that still holds a pending item, else today;
+  there is no 31-day cap. A dated `OPEN`/`PLANNED` row in the window is a
+  normal item in this stream.
+- `backlog` holds rows past `today + MAX_LEAD_DAYS` in three
+  stretches: dated rows below the 10-year line (ordered by `local_date`,
+  `sort_order`, `created_at`), then `PLANNED` tasks at/after the line in Board
+  order, then `OPEN` tasks at/after the line in Board order.
+  `IN_PROGRESS`/`WAITING` tasks and occurrences at/after the line are omitted.
 - An explicit `from`/`to` read is history only: both bounds are required, the
   span is at most 31 days, `to` is clamped to `anchor_date - 1`, and `backlog`
   is empty.
