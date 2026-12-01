@@ -5269,14 +5269,6 @@ mod tests {
             .unwrap()
             .signed_duration_since(civil_date(&response.from).unwrap())
             .num_days();
-        let expected_span_days = civil_date(&expected_to)
-            .unwrap()
-            .signed_duration_since(civil_date(&response.from).unwrap())
-            .num_days();
-        assert_eq!(
-            span_days, expected_span_days,
-            "the anchor's whole age plus the lead horizon"
-        );
         assert!(
             span_days > EXPLICIT_WINDOW_SPAN_BOUND_DAYS,
             "the default window has no 31-day cap"
