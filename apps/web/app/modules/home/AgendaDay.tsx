@@ -130,6 +130,10 @@ export function AgendaDay({
     rest.length === 0
       ? emptyMainPileLabel(waiting.length, completed.length)
       : null;
+  // A past day's empty main pile is not a drop target, so a Completed-only
+  // day must not leave a dead 40px band above the dump.
+  const completedOnlyPastDay =
+    isPast && rest.length === 0 && mainPilePlaceholder === null;
   const { setNodeRef, isOver } = useDroppable({
     id: dayElementId(day),
     data: { day },
@@ -313,7 +317,9 @@ export function AgendaDay({
           className={
             isOver
               ? 'min-h-10 rounded-lg bg-primary/5 px-1 py-2 ring-1 ring-primary/20 transition-colors'
-              : 'min-h-10 px-1 py-2 transition-colors'
+              : completedOnlyPastDay
+                ? 'px-1 transition-colors'
+                : 'min-h-10 px-1 py-2 transition-colors'
           }
         >
           {rest.length === 0 ? (

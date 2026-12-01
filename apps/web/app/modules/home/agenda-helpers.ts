@@ -1073,8 +1073,9 @@ export function shouldShowWaitingSection(
 }
 
 /** The collapsed Completed section's whole header copy: the count is the
- *  summary and clicking reveals the parked rows. "Completed" covers finished
- *  tasks and done occurrences alike, so the copy names no kind. */
+ *  summary and clicking reveals the parked rows. The dump covers finished
+ *  tasks (completed or discarded) and done occurrences alike, so the copy
+ *  names no kind. */
 export function completedSectionLabel(count: number): string {
   if (count <= 0) return 'No completed items';
   return `${count} completed`;
