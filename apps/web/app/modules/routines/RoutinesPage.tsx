@@ -117,6 +117,7 @@ export function RoutinesPage() {
   const [form, setForm] = useState<RoutineFormState | null>(null);
   const [title, setTitle] = useState('');
   const [estimatedMinutes, setEstimatedMinutes] = useState('15');
+  const [leadDays, setLeadDays] = useState('0');
   const [dtstartDate, setDtstartDate] = useState(civilToday());
   const [dtstartTime, setDtstartTime] = useState('06:30');
   const [freq, setFreq] = useState<Freq>('DAILY');
@@ -157,6 +158,7 @@ export function RoutinesPage() {
     setForm({ mode: 'create' });
     setTitle('');
     setEstimatedMinutes('15');
+    setLeadDays('0');
     setDtstartDate(civilToday());
     setDtstartTime('06:30');
     setFreq('DAILY');
@@ -247,6 +249,7 @@ export function RoutinesPage() {
     setForm({ mode: 'edit', routine });
     setTitle(routine.title);
     setEstimatedMinutes(String(routine.estimated_minutes));
+    setLeadDays(String(routine.lead_days));
     // The stored recurrence is ONE blob: split its DTSTART (basic form) into
     // the builder's civil date + time fields, and prefill the rule body.
     const parsed = parseRruleBlob(routine.rrule);
@@ -314,6 +317,8 @@ export function RoutinesPage() {
   const rruleBlob = composeRruleBlob(dtstart, rruleBody);
   const ruleValid = isValidRruleBody(rruleBlob);
   const estimateValid = Number(estimatedMinutes) >= 1;
+  // Non-negative integer at most 6; an empty string is invalid.
+  const leadValid = /^\d+$/.test(leadDays.trim()) && Number(leadDays) <= 6;
 
   /** Live preview: the next 8 civil dates in the 30-day window from today —
    *  the same expansion the list rows use. */
@@ -330,6 +335,7 @@ export function RoutinesPage() {
     !saving &&
     title.trim().length > 0 &&
     estimateValid &&
+    leadValid &&
     ruleValid &&
     classifyStatus.state !== 'nomatch' &&
     classifyStatus.state !== 'conflict';
@@ -365,6 +371,7 @@ export function RoutinesPage() {
       title: title.trim(),
       estimated_minutes: Number(estimatedMinutes),
       rrule: rruleBlob,
+      lead_days: Number(leadDays),
     };
 
     try {
@@ -633,6 +640,27 @@ export function RoutinesPage() {
                 <p className="text-xs text-destructive">
                   Must be at least 1 minute
                 </p>
+              )}
+            </div>
+
+            {/* Days ahead */}
+            <div className="space-y-2 mb-5">
+              <label className="text-sm font-medium text-foreground">
+                Days ahead
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={6}
+                value={leadDays}
+                onChange={(e) => setLeadDays(e.target.value)}
+                className="w-full px-4 py-3 rounded-xl border border-input bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
+              />
+              <p className="text-xs text-muted-foreground">
+                0 = today only. Home shows at most 6.
+              </p>
+              {!leadValid && (
+                <p className="text-xs text-destructive">Must be 0 to 6 days</p>
               )}
             </div>
 

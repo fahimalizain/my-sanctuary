@@ -8,8 +8,9 @@
 //!   (15-minute `last_success_at` backstop), renew watch channels that would
 //!   expire within 24 hours, and notify open browsers for each successful
 //!   publish — plus the agenda fill (issue #99, slice 4): materialize every
-//!   affected user's occurrence horizon (today … today+6) and backfill their
-//!   open tasks with no agenda row. The fill needs no OAuth: a missing OAuth
+//!   affected user's occurrence horizon (each routine's own `today … today +
+//!   lead_days`, capped at 6 days) and backfill their open tasks with no
+//!   agenda row. The fill needs no OAuth: a missing OAuth
 //!   config still runs it (and only it) on the 15-minute tick. Never on a pure
 //!   `*/2` tick.
 //!
@@ -334,10 +335,11 @@ pub async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             crate::sync_log::emit_operator_warning(warning);
         }
 
-        // The agenda fill (issue #99, slice 4): materialize today … today+6
-        // for every affected user, then backfill their open tasks. Runs after
-        // the fallback sync and needs no OAuth — the missing-oauth branch
-        // above runs it on its own.
+        // The agenda fill (issue #99, slice 4): materialize each routine's own
+        // horizon (today … today + its lead_days, capped at 6 days) for every
+        // affected user, then backfill their open tasks. Runs after the
+        // fallback sync and needs no OAuth — the missing-oauth branch above
+        // runs it on its own.
         run_agenda_fill(&env, now_unix).await;
     }
 }

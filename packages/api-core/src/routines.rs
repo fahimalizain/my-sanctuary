@@ -23,8 +23,10 @@
 //! - Titles are NOT unique. `estimated_minutes` defaults to 15 and must be
 //!   >= 1. Create appends the standing order: `max(sort_order)+1` (0 when the
 //!   pile is empty); peers never shift.
-//! - Create fills the occurrence horizon for the new routine (today …
-//!   today+6). A validation 400 still writes nothing.
+//! - `lead_days` is validated `0..=MAX_LEAD_DAYS` on create and update: an
+//!   out-of-range value is a 400, never a silent clamp.
+//! - Create fills the new routine's own window: today … `today + lead_days`
+//!   (`lead_days` defaults to 0). A validation 400 still writes nothing.
 //! - Delete is SOFT; it then hard-deletes this routine's **untouched** rows
 //!   from **tomorrow through today+6** (and their agenda items). Untouched
 //!   means still `pending`, no title override, no Google chip, and not
@@ -40,7 +42,16 @@
 //!   the edit never gives today a new occurrence, and the next `*/15` cron
 //!   tick fills today if the new rule covers it. Today and every earlier date
 //!   are never deleted or edited; existing rows are never rewritten. A
-//!   title/estimate/sort-only update does no occurrence/agenda work at all.
+//!   title/estimate/sort-only update does no occurrence/agenda work **when
+//!   `lead_days` is absent from the body** — the web form always sends the
+//!   full payload, so a form save still drains and refills.
+//! - A present `lead_days` — changed or not, because migrated routines start
+//!   at 0 and a decrease-only gate could never clear a legacy row — drains
+//!   what the new window no longer covers: untouched rows from
+//!   **`today + lead_days + 1` through `today + MAX_LEAD_DAYS`** are
+//!   hard-deleted with their agenda items, again **before** the save. The
+//!   refill that follows starts tomorrow, so a grown lead materializes
+//!   `tomorrow … today + lead_days` at once while today stays the cron's.
 //! - Reorder rewrites each living routine's standing `sort_order` only —
 //!   occurrences and agenda rows are never touched (ADR 0004).
 
@@ -52,7 +63,7 @@ use thiserror::Error;
 use crate::agenda::{
     add_civil_days, user_today, AgendaError, AGENDA_KIND_OCCURRENCE, OCCURRENCE_STATUS_PENDING,
 };
-use crate::agenda_fill::{fill_occurrence_horizon, OCCURRENCE_HORIZON_DAYS};
+use crate::agenda_fill::{fill_occurrence_horizon, MAX_LEAD_DAYS};
 use crate::categories::{
     classify, ensure_taxonomy, CalendarScope, CategoryWithPatterns, ClassifyOutcome,
 };
@@ -71,6 +82,18 @@ use crate::tasks::TaskCategorySummary;
 pub const DEFAULT_ESTIMATED_MINUTES: i64 = 15;
 /// Lower bound enforced at the API; 400 "estimated_minutes must be at least 1".
 pub const MIN_ESTIMATED_MINUTES: i64 = 1;
+
+/// `routines.lead_days` accepts `0..=`[`MAX_LEAD_DAYS`] and nothing else: 400
+/// "lead_days must be between 0 and 6", never a silent clamp. (The column has
+/// no CHECK constraint, so the fill still clamps a stored row.)
+fn validate_lead_days(lead_days: i64) -> Result<(), RoutinesError> {
+    if (0..=MAX_LEAD_DAYS).contains(&lead_days) {
+        return Ok(());
+    }
+    Err(RoutinesError::Invalid(format!(
+        "lead_days must be between 0 and {MAX_LEAD_DAYS}"
+    )))
+}
 
 /// Errors produced by the routines service.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
@@ -135,6 +158,8 @@ pub struct RoutineView {
     /// The two-line recurrence blob (`DTSTART:` line + `RRULE:` line).
     pub rrule: String,
     pub sort_order: i64,
+    /// Civil days after today for which the fill materializes occurrences.
+    pub lead_days: i64,
     /// RFC 3339 instant.
     pub created_at: String,
     /// RFC 3339 instant.
@@ -343,16 +368,18 @@ pub async fn list_routines(
 ///   non-untracked category — the exact `create_task` rules and messages.
 /// - `estimated_minutes` defaults to [`DEFAULT_ESTIMATED_MINUTES`] and must be
 ///   >= [`MIN_ESTIMATED_MINUTES`].
+/// - `lead_days` defaults to 0 and must be `0..=`[`MAX_LEAD_DAYS`]; anything
+///   else is a 400 before anything is persisted.
 /// - `rrule` (the two-line blob) is validated (invalid rule → 400
 ///   "invalid rrule").
 /// - The new routine appends the standing order: `max(sort_order)+1`, or 0
 ///   when the pile is empty. Titles are not unique.
-/// - Once the row is stored, the occurrence horizon (today … today+6) is
-///   filled for it — so a brand-new routine shows on today's agenda without
-///   any read having to write. A validation failure still writes nothing, and
-///   a fill failure is swallowed: the routine is committed, so a 500 would
-///   make the client retry and insert a second routine (the `*/15` cron
-///   backfills the missing rows).
+/// - Once the row is stored, that routine's own window (today …
+///   `today + lead_days`) is filled for it — so a brand-new routine shows on
+///   today's agenda without any read having to write. A validation failure
+///   still writes nothing, and a fill failure is swallowed: the routine is
+///   committed, so a 500 would make the client retry and insert a second
+///   routine (the `*/15` cron backfills the missing rows).
 pub async fn create_routine(
     list_repo: &dyn TaskListRepo,
     category_repo: &dyn TaskCategoryRepo,
@@ -374,6 +401,9 @@ pub async fn create_routine(
             "estimated_minutes must be at least 1".to_string(),
         ));
     }
+    if let Some(lead_days) = input.lead_days {
+        validate_lead_days(lead_days)?;
+    }
     validate_recurrence(&input.rrule)?;
 
     // Seed the taxonomy like `create_task`, then enforce its unique-match
@@ -393,10 +423,11 @@ pub async fn create_routine(
             estimated_minutes,
             rrule: input.rrule.trim().to_string(),
             sort_order: append_rank(max),
+            lead_days: input.lead_days.unwrap_or(0),
         })
         .await?;
-    // The horizon is materialized here, not on a read: fill the new routine's
-    // today … today+6 occurrences (and their agenda rows) right away.
+    // The window is materialized here, not on a read: fill the new routine's
+    // today … today + lead_days occurrences (and their agenda rows) right away.
     if let Err(_) = fill_occurrence_horizon(
         routine_repo,
         occurrence_repo,
@@ -420,28 +451,42 @@ pub async fn create_routine(
     })
 }
 
-/// Updates a routine's `title`/`estimated_minutes`/`rrule`/`sort_order`
+/// Updates a routine's
+/// `title`/`estimated_minutes`/`rrule`/`sort_order`/`lead_days`
 /// (`None` = unchanged).
 ///
 /// - A body with nothing to update is 400 ("nothing to update").
 /// - When `title` is present it must be non-blank AND uniquely match a
 ///   non-untracked category (same rules and messages as create).
-/// - `estimated_minutes` must be >= 1 when present. A changed `rrule` blob is
-///   validated on its own (it carries its own DTSTART).
+/// - `estimated_minutes` must be >= 1 when present. `lead_days` must be
+///   `0..=`[`MAX_LEAD_DAYS`] when present — a 400 there returns before any
+///   prune or write, so a bad value never deletes a row. A changed `rrule`
+///   blob is validated on its own (it carries its own DTSTART).
 /// - A missing, soft-deleted, or another user's routine is 404.
 /// - A **changed** `rrule` (trimmed text differs from the stored blob)
 ///   reconciles the horizon **before the new blob is saved**: untouched rows
 ///   from **tomorrow through today+6** that the new rule no longer covers are
 ///   hard-deleted with their agenda rows. A reconcile failure therefore
 ///   returns with the old blob still stored — a retry still sees
-///   `changed_rule` and prunes again. After the save the horizon is refilled
-///   for **tomorrow through today+6** (`include_today: false`): the edit never
-///   adds an occurrence or agenda row on today; the next `*/15` cron tick
-///   fills today if the new rule covers it. That refill is best-effort — a
-///   failure must not 500 an edit whose prune already happened. Today and the
-///   past are never deleted or edited, and neither is any row the user
-///   touched. A `None`/unchanged blob does no occurrence or agenda work at
-///   all.
+///   `changed_rule` and prunes again.
+/// - A **present** `lead_days` prunes the rows the new window no longer
+///   covers, again **before the save**: untouched rows from
+///   **`today + lead_days + 1` through `today + MAX_LEAD_DAYS`** are
+///   hard-deleted with their agenda rows. It is presence-based, not
+///   decrease-based — migrated routines start at 0, so a decrease-only gate
+///   would leave a legacy wider window in the database forever. The window is
+///   empty at `lead_days == MAX_LEAD_DAYS`. A failure here leaves the old
+///   `lead_days` stored, so the retried save prunes the same window again.
+/// - After the save the horizon is refilled **when the rule changed or
+///   `lead_days` is present** (changed or not), for **tomorrow …
+///   today + lead_days** (`include_today: false`): the edit never adds an
+///   occurrence or agenda row on today; the next `*/15` cron tick fills today
+///   if the rule covers it. A grown lead therefore materializes
+///   `tomorrow … today + lead_days` at once.
+///   That refill is best-effort — a failure must not 500 an edit whose prunes
+///   already happened. Today and the past are never deleted or edited, and
+///   neither is any row the user touched. A body with neither a changed rule
+///   nor `lead_days` does no occurrence or agenda work at all.
 pub async fn update_routine(
     category_repo: &dyn TaskCategoryRepo,
     routine_repo: &dyn RoutineRepo,
@@ -457,6 +502,7 @@ pub async fn update_routine(
         && updates.estimated_minutes.is_none()
         && updates.rrule.is_none()
         && updates.sort_order.is_none()
+        && updates.lead_days.is_none()
     {
         return Err(RoutinesError::Invalid("nothing to update".to_string()));
     }
@@ -466,6 +512,10 @@ pub async fn update_routine(
                 "estimated_minutes must be at least 1".to_string(),
             ));
         }
+    }
+    // Before any prune or write: a rejected `lead_days` must never delete a row.
+    if let Some(lead_days) = updates.lead_days {
+        validate_lead_days(lead_days)?;
     }
     if let Some(title) = updates.title.as_deref() {
         if title.trim().is_empty() {
@@ -505,6 +555,7 @@ pub async fn update_routine(
         .as_deref()
         .map(|rrule| rrule.trim() != existing.rrule.trim())
         .unwrap_or(false);
+    let lead_present = updates.lead_days.is_some();
     if changed_rule {
         // PRUNE BEFORE SAVING: the new rule text is what decides which
         // untouched rows survive — and if this fails, the stored blob is
@@ -522,12 +573,34 @@ pub async fn update_routine(
         .await?;
     }
 
+    // Presence-based, not decrease-based: migrated routines start at 0, so a
+    // decrease-only gate would leave the legacy 7-day wall stored forever.
+    // PRUNE BEFORE SAVING for the same reason as the rule reconcile — a
+    // failure leaves the old `lead_days` stored, so the retried save prunes
+    // the same window again.
+    if let Some(lead_days) = updates.lead_days {
+        let (from, to) = lead_prune_window(calendars, user_id, now_unix, lead_days)
+            .await
+            .map_err(map_agenda_error)?;
+        prune_untouched_occurrences(
+            occurrence_repo,
+            agenda_repo,
+            user_id,
+            &existing.id,
+            &from,
+            &to,
+            None,
+        )
+        .await
+        .map_err(map_agenda_error)?;
+    }
+
     let Some(updated) = routine_repo.update(id, updates).await? else {
         // Deleted between the read and the write.
         return Err(RoutinesError::NotFound);
     };
 
-    if changed_rule {
+    if changed_rule || lead_present {
         if let Err(_) = fill_occurrence_horizon(
             routine_repo,
             occurrence_repo,
@@ -536,12 +609,13 @@ pub async fn update_routine(
             user_id,
             now_unix,
             Some(&updated.id),
-            // The edit skips today; the cron fills it on its next tick.
+            // The edit skips today; the cron fills it on its next tick. A
+            // grown lead only needs tomorrow … today + lead_days.
             false,
         )
         .await
         {
-            // Best-effort refill from tomorrow: the prune already happened,
+            // Best-effort refill from tomorrow: the prunes already happened,
             // so a fill failure must not 500 an edit that landed. The next
             // `*/15` cron tick fills any missing date — including today, which
             // the edit deliberately leaves alone.
@@ -553,7 +627,8 @@ pub async fn update_routine(
 }
 
 /// SOFT deletes a routine, then HARD-deletes its **untouched** occurrences
-/// dated **tomorrow through today+6** (and their agenda items).
+/// dated **tomorrow through today+6** (and their agenda items) — the fixed
+/// future set, whatever the routine's `lead_days` was.
 ///
 /// Untouched means the fill's own row: still `pending`, no title override
 /// (NULL, not `""`), no `google_event_id`, and not rescheduled (no agenda
@@ -645,14 +720,20 @@ pub async fn reorder_routines(
 // Horizon reconcile (rule changes + deletes)
 // ──────────────────────────────────────────
 
-/// Starts the horizon: `today + 6`. Also used by the reconcile window.
+/// Starts the horizon: `today + MAX_LEAD_DAYS` (the widest routine window).
+/// Also used by the reconcile and lead-prune windows.
 fn horizon_end(today: &str) -> Result<String, AgendaError> {
-    add_civil_days(today, OCCURRENCE_HORIZON_DAYS - 1)
+    add_civil_days(today, MAX_LEAD_DAYS)
 }
 
-/// The reconcile window: **tomorrow … today+6** inclusive. Today and every
-/// earlier date are deliberately outside it — a rule change or a delete never
-/// deletes or edits them.
+/// The reconcile window: **tomorrow … today+MAX_LEAD_DAYS** inclusive. Today
+/// and every earlier date are deliberately outside it — a rule change or a
+/// delete never deletes or edits them.
+///
+/// The window stays fixed rather than per routine: the cap is `MAX_LEAD_DAYS`,
+/// so a fill on day D writes at most `D + MAX_LEAD_DAYS` and
+/// `today + max(lead, MAX_LEAD_DAYS)` is always `today + MAX_LEAD_DAYS`. A rule
+/// change or a delete therefore still owns exactly this future set.
 async fn reconcile_window(
     calendars: &dyn CalendarRepo,
     user_id: &str,
@@ -660,6 +741,23 @@ async fn reconcile_window(
 ) -> Result<(String, String), AgendaError> {
     let (today, _time_zone) = user_today(calendars, user_id, now_unix).await?;
     Ok((add_civil_days(&today, 1)?, horizon_end(&today)?))
+}
+
+/// The window a `lead_days` save drains: **today + lead_days + 1 …
+/// today+MAX_LEAD_DAYS** inclusive. Today and the past are never in it.
+///
+/// At `lead_days == MAX_LEAD_DAYS` the pair is inverted (`today+7 … today+6`)
+/// and therefore matches nothing — the helper only performs a range read, and
+/// `local_date >= ? AND local_date <= ?` (like the fakes) returns no row for
+/// an inverted bound.
+async fn lead_prune_window(
+    calendars: &dyn CalendarRepo,
+    user_id: &str,
+    now_unix: i64,
+    lead_days: i64,
+) -> Result<(String, String), AgendaError> {
+    let (today, _time_zone) = user_today(calendars, user_id, now_unix).await?;
+    Ok((add_civil_days(&today, lead_days + 1)?, horizon_end(&today)?))
 }
 
 /// Rewrites one routine's row for a **changed rule**: every untouched
@@ -903,6 +1001,7 @@ fn to_view(routine: &Routine, taxonomy: &Taxonomy) -> RoutineView {
         estimated_minutes: routine.estimated_minutes,
         rrule: routine.rrule.clone(),
         sort_order: routine.sort_order,
+        lead_days: routine.lead_days,
         created_at: routine.created_at.clone(),
         updated_at: routine.updated_at.clone(),
         category,
@@ -967,6 +1066,7 @@ mod tests {
                 estimated_minutes: 15,
                 rrule: rrule.to_string(),
                 sort_order,
+                lead_days: 6,
                 created_at: "2026-08-18T00:00:00Z".to_string(),
                 updated_at: "2026-08-18T00:00:00Z".to_string(),
                 deleted_at: None,
@@ -1009,6 +1109,7 @@ mod tests {
                 estimated_minutes: routine.estimated_minutes,
                 rrule: routine.rrule,
                 sort_order: routine.sort_order,
+                lead_days: routine.lead_days,
                 created_at: "2026-08-18T00:00:00Z".to_string(),
                 updated_at: "2026-08-18T00:00:00Z".to_string(),
                 deleted_at: None,
@@ -1020,6 +1121,7 @@ mod tests {
                 estimated_minutes: row.estimated_minutes,
                 rrule: row.rrule.clone(),
                 sort_order: row.sort_order,
+                lead_days: row.lead_days,
             });
             self.stored.lock().unwrap().push(row.clone());
             Ok(row)
@@ -1048,6 +1150,9 @@ mod tests {
             }
             if let Some(sort_order) = updates.sort_order {
                 row.sort_order = sort_order;
+            }
+            if let Some(lead_days) = updates.lead_days {
+                row.lead_days = lead_days;
             }
             row.updated_at = "2026-08-18T01:00:00Z".to_string();
             Ok(Some(row.clone()))
@@ -2156,6 +2261,7 @@ mod tests {
             title: title.to_string(),
             estimated_minutes: None,
             rrule: rrule.to_string(),
+            lead_days: None,
         }
     }
 
@@ -2264,6 +2370,7 @@ mod tests {
                 title: "Salat".to_string(),
                 estimated_minutes: Some(10),
                 rrule: blob("2026-01-01T05:30:00", "FREQ=DAILY"),
+                lead_days: None,
             },
             &repos.occurrences,
             &repos.agenda,
@@ -2367,6 +2474,61 @@ mod tests {
         assert!(
             repos.routines.inserted.lock().unwrap().is_empty(),
             "nothing persisted on validation failure"
+        );
+    }
+
+    #[test]
+    fn create_400s_on_out_of_range_lead_days() {
+        let repos = repos();
+        let good = blob("2026-01-01T05:30:00", "FREQ=DAILY");
+        for lead_days in [-1, MAX_LEAD_DAYS + 1] {
+            let body = NewRoutineInput {
+                lead_days: Some(lead_days),
+                ..input("Work", &good)
+            };
+            let err = pollster::block_on(create_routine(
+                &repos.lists,
+                &repos.categories,
+                &repos.routines,
+                "u-1",
+                &body,
+                &repos.occurrences,
+                &repos.agenda,
+                &repos.calendars,
+                NOW_UNIX,
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(err, RoutinesError::Invalid(ref m) if m == "lead_days must be between 0 and 6"),
+                "{err:?} for lead_days {lead_days}"
+            );
+        }
+        assert!(
+            repos.routines.inserted.lock().unwrap().is_empty(),
+            "a 400 writes nothing"
+        );
+
+        // The bounds themselves are accepted.
+        let at_max = NewRoutineInput {
+            lead_days: Some(MAX_LEAD_DAYS),
+            ..input("Work", &good)
+        };
+        assert_eq!(
+            pollster::block_on(create_routine(
+                &repos.lists,
+                &repos.categories,
+                &repos.routines,
+                "u-1",
+                &at_max,
+                &repos.occurrences,
+                &repos.agenda,
+                &repos.calendars,
+                NOW_UNIX,
+            ))
+            .unwrap()
+            .routine
+            .lead_days,
+            MAX_LEAD_DAYS
         );
     }
 
@@ -2657,6 +2819,57 @@ mod tests {
             matches!(err, RoutinesError::Invalid(ref m) if m == "title does not match a category"),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn update_400s_on_out_of_range_lead_days() {
+        let repos = repos();
+        let created = pollster::block_on(create_routine(
+            &repos.lists,
+            &repos.categories,
+            &repos.routines,
+            "u-1",
+            &input("Work", "DTSTART:20260101T063000\nRRULE:FREQ=DAILY"),
+            &repos.occurrences,
+            &repos.agenda,
+            &repos.calendars,
+            NOW_UNIX,
+        ))
+        .unwrap();
+        let id = created.routine.id.clone();
+        let before = pollster::block_on(repos.routines.get_by_id(&id))
+            .unwrap()
+            .unwrap();
+
+        for lead_days in [-1, MAX_LEAD_DAYS + 1] {
+            let updates = UpdateRoutine {
+                lead_days: Some(lead_days),
+                ..UpdateRoutine::default()
+            };
+            let err = pollster::block_on(update_routine(
+                &repos.categories,
+                &repos.routines,
+                "u-1",
+                &id,
+                &updates,
+                &repos.occurrences,
+                &repos.agenda,
+                &repos.calendars,
+                NOW_UNIX,
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(err, RoutinesError::Invalid(ref m) if m == "lead_days must be between 0 and 6"),
+                "{err:?} for lead_days {lead_days}"
+            );
+        }
+
+        let after = pollster::block_on(repos.routines.get_by_id(&id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.lead_days, 0, "create defaulted the lead");
+        assert_eq!(after.lead_days, before.lead_days, "the stored lead is untouched");
+        assert_eq!(after.updated_at, before.updated_at, "nothing was saved");
     }
 
     #[test]

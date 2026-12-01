@@ -12,6 +12,7 @@ function routine(id: string, sort_order: number): RoutineRecord {
     estimated_minutes: 15,
     rrule: 'DTSTART:20260101T063000\nRRULE:FREQ=DAILY',
     sort_order,
+    lead_days: 0,
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
     category: {

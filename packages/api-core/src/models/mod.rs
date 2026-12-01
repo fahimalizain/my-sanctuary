@@ -615,6 +615,12 @@ pub struct Routine {
     /// Per-user standing rank (agenda seeding order). Not unique per title —
     /// titles are not unique either.
     pub sort_order: i64,
+    /// Number of civil days after today for which the fill materializes this
+    /// routine's occurrences; `0` = today only. A *creation* rule — rows
+    /// already materialized outside the window survive the fill, and drain
+    /// only when a save carries `lead_days` (every web-form save does).
+    #[serde(default)]
+    pub lead_days: i64,
     /// RFC 3339 instant.
     pub created_at: String,
     /// RFC 3339 instant.
@@ -637,10 +643,13 @@ pub struct NewRoutine {
     /// Standing rank; `create_routine` passes the append rank
     /// (`max(sort_order)+1`, or 0 when the pile is empty).
     pub sort_order: i64,
+    /// How many civil days ahead of today the fill materializes occurrences.
+    pub lead_days: i64,
 }
 
 /// Request body for `POST /api/routines`. `estimated_minutes` defaults to 15
-/// server-side.
+/// server-side; `lead_days` defaults to 0 and must be `0..=MAX_LEAD_DAYS`
+/// (400 otherwise).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct NewRoutineInput {
     pub title: String,
@@ -649,12 +658,17 @@ pub struct NewRoutineInput {
     /// The two-line recurrence blob (`DTSTART:` line + `RRULE:` line),
     /// validated on create.
     pub rrule: String,
+    /// `0..=MAX_LEAD_DAYS`; defaults to `0` (today only) server-side.
+    #[serde(default)]
+    pub lead_days: Option<i64>,
 }
 
 /// Update input for [`crate::repo::RoutineRepo::update`] (`PATCH
 /// /api/routines/:id`). `None` fields are left unchanged; the service rejects
-/// a body where every field is `None` (400 "nothing to update"). Rule changes
-/// never touch materialized occurrences — they only affect future ensure.
+/// a body where every field is `None` (400 "nothing to update"). `lead_days`
+/// must be `0..=MAX_LEAD_DAYS` (400 otherwise). A changed `rrule` reconciles
+/// the untouched future rows; a present `lead_days` prunes the untouched rows
+/// beyond the new window — both before the row is saved.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 pub struct UpdateRoutine {
     pub title: Option<String>,
@@ -662,6 +676,7 @@ pub struct UpdateRoutine {
     /// The two-line recurrence blob (`DTSTART:` line + `RRULE:` line).
     pub rrule: Option<String>,
     pub sort_order: Option<i64>,
+    pub lead_days: Option<i64>,
 }
 
 /// One local-date instance of a routine (ADR 0004), as stored in

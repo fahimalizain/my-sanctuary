@@ -209,7 +209,7 @@ The Rust crate pulls `chrono` (+ `chrono-tz`). Documented as a Worker-size resid
 
 #### Editing a rule
 
-- Changing `rrule` does **not** delete already-materialized occurrences. It only affects future ensure. An occurrence that no longer matches the rule stays — it was planned.
+- ~~Changing `rrule` does **not** delete already-materialized occurrences. It only affects future ensure. An occurrence that no longer matches the rule stays — it was planned.~~ Reversed by ADR 0006 § The fill: a changed rule reconciles **tomorrow … today + MAX_LEAD_DAYS** for that routine — untouched rows the new rule no longer covers are hard-deleted with their agenda rows, then the routine's window is refilled. What still holds from the original rule is the part that mattered: rows the user has acted on (completed, skipped, renamed, chipped, rescheduled) always survive. ADR 0015 adds the second prune: a present `lead_days` drains the untouched rows beyond the new window before the save, and `routines.lead_days` (`0..=6`, default 0) is the per-routine materialization window the fill uses.
 - The blob is parsed/validated on routine create/update. Invalid rule → 400.
 
 ### `estimated_minutes`
