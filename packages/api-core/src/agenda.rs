@@ -10232,6 +10232,77 @@ mod tests {
     }
 
     #[test]
+    fn fill_appends_no_membership_for_a_short_routine_inside_a_wider_read() {
+        let repos = repos();
+        // The wide read reaches today+6 because of the lead-6 routine, and
+        // returns the short routine's legacy rows along with it.
+        repos.routines.stored.lock().unwrap().extend([
+            FakeRoutineRepo::row_with_lead(
+                "rt-long",
+                "u-1",
+                "Fajr",
+                0,
+                "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+                crate::agenda_fill::MAX_LEAD_DAYS,
+            ),
+            FakeRoutineRepo::row_with_lead(
+                "rt-short",
+                "u-1",
+                "Salat",
+                1,
+                "DTSTART:20260101T120000\nRRULE:FREQ=DAILY",
+                0,
+            ),
+        ]);
+        for date in ["2026-08-24", "2026-08-25", "2026-08-26"] {
+            pollster::block_on(repos.occurrences.insert(NewRoutineOccurrence {
+                routine_id: "rt-short".to_string(),
+                user_id: "u-1".to_string(),
+                local_date: date.to_string(),
+            }))
+            .unwrap();
+        }
+
+        fill_horizon(&repos, "u-1", None).unwrap();
+
+        let stored = repos.occurrences.stored.lock().unwrap().clone();
+        let dates_of = |routine_id: &str| -> Vec<String> {
+            let mut dates: Vec<String> = stored
+                .iter()
+                .filter(|occ| occ.routine_id == routine_id)
+                .map(|occ| occ.local_date.clone())
+                .collect();
+            dates.sort();
+            dates
+        };
+        assert_eq!(dates_of("rt-long"), horizon_dates());
+        assert_eq!(
+            dates_of("rt-short"),
+            ["2026-08-23", "2026-08-24", "2026-08-25", "2026-08-26"],
+            "the short routine's legacy rows survive the wider read"
+        );
+        for date in ["2026-08-24", "2026-08-25", "2026-08-26"] {
+            assert!(
+                items_of(&repos, &occurrence_on(&repos, "rt-short", date).id).is_empty(),
+                "{date} is outside the short routine's own window: no agenda row"
+            );
+        }
+        assert_eq!(
+            items_of(&repos, &occurrence_on(&repos, "rt-short", "2026-08-23").id).len(),
+            1,
+            "the short routine still gets today's membership"
+        );
+        for date in horizon_dates() {
+            assert_eq!(
+                items_of(&repos, &occurrence_on(&repos, "rt-long", &date).id).len(),
+                1,
+                "the long routine gets one agenda row per date"
+            );
+        }
+        assert_eq!(membership_triples(&repos, "u-1").len(), 8, "7 + 1");
+    }
+
+    #[test]
     fn fill_clamps_an_out_of_range_stored_lead() {
         let repos = repos();
         // A bad row bypasses the API: the column has no CHECK constraint, so
@@ -10974,6 +11045,220 @@ mod tests {
         // The cron's next tick owns today: with the new DAILY rule it fills.
         fill_horizon(&repos, "u-1", Some(&routine_id)).unwrap();
         assert_eq!(occurrence_dates_in_store(&repos, "u-1"), horizon_dates());
+    }
+
+    #[test]
+    fn update_lead_days_alone_is_not_an_empty_update() {
+        let repos = repos();
+        // The production default (no `lead_days` in the body) is 0.
+        let created = create(
+            &repos,
+            "u-1",
+            "Work",
+            "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+        )
+        .unwrap();
+        let routine_id = created.routine.id.clone();
+        assert_eq!(created.routine.lead_days, 0);
+        assert_eq!(occurrence_dates_in_store(&repos, "u-1"), ["2026-08-23"]);
+
+        let updated = update(
+            &repos,
+            "u-1",
+            &routine_id,
+            &UpdateRoutine {
+                lead_days: Some(2),
+                ..UpdateRoutine::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.routine.lead_days, 2);
+
+        assert_eq!(
+            occurrence_dates_in_store(&repos, "u-1"),
+            ["2026-08-23", "2026-08-24", "2026-08-25"],
+            "the grow materializes tomorrow and the day after"
+        );
+        assert_eq!(
+            membership_triples(&repos, "u-1")
+                .iter()
+                .map(|(_, _, date)| date.clone())
+                .collect::<Vec<_>>(),
+            ["2026-08-23", "2026-08-24", "2026-08-25"],
+            "today keeps exactly the one row create wrote"
+        );
+    }
+
+    #[test]
+    fn update_lead_days_shrinks_materialized_rows_immediately() {
+        let repos = repos();
+        let created = create_with_lead(
+            &repos,
+            "u-1",
+            "Work",
+            "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+            crate::agenda_fill::MAX_LEAD_DAYS,
+        )
+        .unwrap();
+        let routine_id = created.routine.id.clone();
+        assert_eq!(occurrence_dates_in_store(&repos, "u-1"), horizon_dates());
+        let tomorrow_id = occurrence_on(&repos, &routine_id, "2026-08-24").id;
+
+        let updated = update(
+            &repos,
+            "u-1",
+            &routine_id,
+            &UpdateRoutine {
+                lead_days: Some(0),
+                ..UpdateRoutine::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.routine.lead_days, 0);
+
+        assert_eq!(
+            occurrence_dates_in_store(&repos, "u-1"),
+            ["2026-08-23"],
+            "the shrink drains every future row on the spot, not over 6 days"
+        );
+        assert!(
+            items_of(&repos, &tomorrow_id).is_empty(),
+            "the pruned rows' agenda memberships went with them"
+        );
+        assert_eq!(
+            membership_triples(&repos, "u-1")
+                .iter()
+                .map(|(_, _, date)| date.clone())
+                .collect::<Vec<_>>(),
+            ["2026-08-23"],
+            "only today keeps a membership"
+        );
+    }
+
+    #[test]
+    fn update_lead_days_zero_on_already_zero_prunes_legacy_rows() {
+        let repos = repos();
+        let created = create(
+            &repos,
+            "u-1",
+            "Work",
+            "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+        )
+        .unwrap();
+        let routine_id = created.routine.id.clone();
+        assert_eq!(created.routine.lead_days, 0);
+        assert_eq!(occurrence_dates_in_store(&repos, "u-1"), ["2026-08-23"]);
+
+        // The migration-drain shape: a fill from before the lead existed wrote
+        // the whole 7-day wall for this now lead-0 routine. One row per
+        // "the user touched it" shape, each with its own membership.
+        let seed = |date: &str| -> String {
+            pollster::block_on(repos.occurrences.insert(NewRoutineOccurrence {
+                routine_id: routine_id.clone(),
+                user_id: "u-1".to_string(),
+                local_date: date.to_string(),
+            }))
+            .unwrap()
+            .id
+        };
+        let seed_with_row = |date: &str| -> String {
+            let id = seed(date);
+            agenda_row(
+                &repos,
+                &format!("ag-{date}"),
+                "u-1",
+                date,
+                AGENDA_KIND_OCCURRENCE,
+                &id,
+                0,
+            );
+            id
+        };
+
+        let past_id = seed_with_row("2026-08-22");
+        let doomed_a = seed_with_row("2026-08-24");
+        let doomed_b = seed_with_row("2026-08-25");
+        let done_id = seed_with_row("2026-08-26");
+        pollster::block_on(repos.occurrences.set_status(&done_id, OCCURRENCE_STATUS_DONE))
+            .unwrap();
+        let overridden_id = seed_with_row("2026-08-27");
+        pollster::block_on(repos.occurrences.update_title(&overridden_id, Some("Overridden")))
+            .unwrap();
+        let chipped_id = seed_with_row("2026-08-28");
+        pollster::block_on(repos.occurrences.set_event_ids(&chipped_id, "cal-1", "evt-1"))
+            .unwrap();
+        // The rescheduled shape: the item sits on a date other than its rule date.
+        let rescheduled_id = seed_with_row("2026-08-29");
+        let rescheduled_item = items_of(&repos, &rescheduled_id).pop().unwrap();
+        reschedule(&repos, "u-1", &rescheduled_item.id, "2026-08-23").unwrap();
+
+        // The value the row already holds: presence alone is the gate, so a
+        // no-op save still drains the legacy wall.
+        let updated = update(
+            &repos,
+            "u-1",
+            &routine_id,
+            &UpdateRoutine {
+                lead_days: Some(0),
+                ..UpdateRoutine::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.routine.lead_days, 0);
+
+        assert_eq!(
+            occurrence_dates_in_store(&repos, "u-1"),
+            [
+                "2026-08-22", // the past is never pruned
+                "2026-08-23", // today is never pruned
+                "2026-08-26", // done
+                "2026-08-27", // title override
+                "2026-08-28", // Google chip
+                "2026-08-29", // rescheduled
+            ],
+            "only the untouched rows beyond the zero-lead window went"
+        );
+        assert!(
+            items_of(&repos, &doomed_a).is_empty(),
+            "08-24's agenda row went with it"
+        );
+        assert!(
+            items_of(&repos, &doomed_b).is_empty(),
+            "08-25's agenda row went with it"
+        );
+
+        // Every surviving row kept its remaining membership.
+        for (id, date) in [
+            (&past_id, "2026-08-22"),
+            (&done_id, "2026-08-26"),
+            (&overridden_id, "2026-08-27"),
+            (&chipped_id, "2026-08-28"),
+        ] {
+            assert_eq!(
+                items_of(&repos, id)
+                    .iter()
+                    .map(|item| item.local_date.clone())
+                    .collect::<Vec<_>>(),
+                [date],
+                "{date} keeps its own membership"
+            );
+        }
+        assert_eq!(
+            items_of(&repos, &rescheduled_id)
+                .iter()
+                .map(|item| item.local_date.clone())
+                .collect::<Vec<_>>(),
+            ["2026-08-23"],
+            "the rescheduled membership stays where the user moved it"
+        );
+        assert_eq!(
+            items_of(&repos, &occurrence_on(&repos, &routine_id, "2026-08-23").id)
+                .iter()
+                .map(|item| item.local_date.clone())
+                .collect::<Vec<_>>(),
+            ["2026-08-23"],
+            "today's row keeps its create-time membership"
+        );
     }
 
     #[test]

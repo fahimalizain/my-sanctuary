@@ -648,7 +648,8 @@ pub struct NewRoutine {
 }
 
 /// Request body for `POST /api/routines`. `estimated_minutes` defaults to 15
-/// server-side.
+/// server-side; `lead_days` defaults to 0 and must be `0..=MAX_LEAD_DAYS`
+/// (400 otherwise).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct NewRoutineInput {
     pub title: String,
@@ -657,15 +658,17 @@ pub struct NewRoutineInput {
     /// The two-line recurrence blob (`DTSTART:` line + `RRULE:` line),
     /// validated on create.
     pub rrule: String,
-    /// Defaults to `0` (today only) server-side.
+    /// `0..=MAX_LEAD_DAYS`; defaults to `0` (today only) server-side.
     #[serde(default)]
     pub lead_days: Option<i64>,
 }
 
 /// Update input for [`crate::repo::RoutineRepo::update`] (`PATCH
 /// /api/routines/:id`). `None` fields are left unchanged; the service rejects
-/// a body where every field is `None` (400 "nothing to update"). Rule changes
-/// never touch materialized occurrences — they only affect future ensure.
+/// a body where every field is `None` (400 "nothing to update"). `lead_days`
+/// must be `0..=MAX_LEAD_DAYS` (400 otherwise). A changed `rrule` reconciles
+/// the untouched future rows; a present `lead_days` prunes the untouched rows
+/// beyond the new window — both before the row is saved.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 pub struct UpdateRoutine {
     pub title: Option<String>,
