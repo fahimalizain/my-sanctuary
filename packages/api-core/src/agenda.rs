@@ -10125,6 +10125,11 @@ mod tests {
         assert!(membership_triples(&repos, "u-1").is_empty());
         assert_eq!(repos.occurrences.call_counts().insert_many, 0);
         assert_eq!(repos.agenda.call_counts().insert_many, 0);
+        assert_eq!(
+            repos.occurrences.call_counts().list_by_user_and_date_range,
+            0,
+            "the routine is skipped before the window read, never inverted"
+        );
     }
 
     #[test]
@@ -10183,6 +10188,9 @@ mod tests {
 
     #[test]
     fn fill_appends_no_membership_outside_a_shorter_routine_window() {
+        // Single-routine case only: `max_end` is today, so the legacy rows stay
+        // outside the read. `...inside_a_wider_read` is the test that proves
+        // the per-routine membership filter.
         let repos = repos();
         repos
             .routines
@@ -11132,6 +11140,151 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["2026-08-23"],
             "only today keeps a membership"
+        );
+    }
+
+    /// The prune must honour the stored lead, not just "tomorrow": a shrink to
+    /// a *middle* window has to keep `today + 1 … today + lead` and take only
+    /// what lies past it. A prune that always used `tomorrow` would pass the
+    /// zero-lead tests and fail this one.
+    #[test]
+    fn update_lead_days_shrinks_to_a_middle_window() {
+        let repos = repos();
+        let created = create_with_lead(
+            &repos,
+            "u-1",
+            "Work",
+            "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+            crate::agenda_fill::MAX_LEAD_DAYS,
+        )
+        .unwrap();
+        let routine_id = created.routine.id.clone();
+        assert_eq!(occurrence_dates_in_store(&repos, "u-1"), horizon_dates());
+        let doomed: Vec<(String, String)> = [
+            "2026-08-26",
+            "2026-08-27",
+            "2026-08-28",
+            "2026-08-29",
+        ]
+        .iter()
+        .map(|date| {
+            (
+                (*date).to_string(),
+                occurrence_on(&repos, &routine_id, date).id,
+            )
+        })
+        .collect();
+
+        let updated = update(
+            &repos,
+            "u-1",
+            &routine_id,
+            &UpdateRoutine {
+                lead_days: Some(2),
+                ..UpdateRoutine::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.routine.lead_days, 2);
+
+        assert_eq!(
+            occurrence_dates_in_store(&repos, "u-1"),
+            ["2026-08-23", "2026-08-24", "2026-08-25"],
+            "the prune stops at today + lead_days, not at tomorrow"
+        );
+        for (date, id) in &doomed {
+            assert!(
+                items_of(&repos, id).is_empty(),
+                "{date}'s agenda row went with its pruned occurrence"
+            );
+        }
+        assert_eq!(
+            membership_triples(&repos, "u-1")
+                .iter()
+                .map(|(_, _, date)| date.clone())
+                .collect::<Vec<_>>(),
+            ["2026-08-23", "2026-08-24", "2026-08-25"],
+            "the survivors keep their memberships"
+        );
+    }
+
+    /// `lead_days == MAX_LEAD_DAYS` inverts the prune window (`today+7 …
+    /// today+6`): the save must delete nothing and the refill must fill the
+    /// grown lead.
+    #[test]
+    fn update_lead_days_to_the_cap_deletes_nothing() {
+        let repos = repos();
+        let created = create(
+            &repos,
+            "u-1",
+            "Work",
+            "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+        )
+        .unwrap();
+        let routine_id = created.routine.id.clone();
+        assert_eq!(occurrence_dates_in_store(&repos, "u-1"), ["2026-08-23"]);
+        let today_id = occurrence_on(&repos, &routine_id, "2026-08-23").id;
+
+        update(
+            &repos,
+            "u-1",
+            &routine_id,
+            &UpdateRoutine {
+                lead_days: Some(crate::agenda_fill::MAX_LEAD_DAYS),
+                ..UpdateRoutine::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(occurrence_dates_in_store(&repos, "u-1"), horizon_dates());
+        assert_eq!(
+            items_of(&repos, &today_id).len(),
+            1,
+            "an inverted prune window deletes nothing"
+        );
+        assert_eq!(membership_triples(&repos, "u-1").len(), 7);
+    }
+
+    /// Both prunes fire in one PATCH: the rule reconcile keeps the dates the
+    /// new rule still covers, then the lead prune takes everything past the
+    /// new window — including a date the rule covers.
+    #[test]
+    fn update_rule_and_lead_together_prunes_both_windows() {
+        let repos = repos();
+        let created = create_with_lead(
+            &repos,
+            "u-1",
+            "Work",
+            "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+            crate::agenda_fill::MAX_LEAD_DAYS,
+        )
+        .unwrap();
+        let routine_id = created.routine.id.clone();
+        assert_eq!(occurrence_dates_in_store(&repos, "u-1"), horizon_dates());
+        let monday_id = occurrence_on(&repos, &routine_id, "2026-08-24").id;
+
+        update(
+            &repos,
+            "u-1",
+            &routine_id,
+            &UpdateRoutine {
+                rrule: Some(
+                    "DTSTART:20260105T053000\nRRULE:FREQ=WEEKLY;BYDAY=MO".to_string(),
+                ),
+                lead_days: Some(0),
+                ..UpdateRoutine::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            occurrence_dates_in_store(&repos, "u-1"),
+            ["2026-08-23"],
+            "the rule keeps the Monday, the zero lead then takes it: today only"
+        );
+        assert!(
+            items_of(&repos, &monday_id).is_empty(),
+            "the Monday's agenda row went with it"
         );
     }
 
