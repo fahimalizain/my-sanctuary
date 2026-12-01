@@ -1994,8 +1994,9 @@ export function HomePage() {
   //    also starts with a press, and dnd-kit's autoScroll writes `scrollTop`
   //    outside our two compensation effects, so `onDragStart` closes the hold
   //    too — the press state must never hand a row drag an unbudgeted chain.
-  //    Wheel-up, touchmove, and an UP key outside a field are the other
-  //    gestures, all decided by `historyScrollIntent`.
+  //    Wheel-up, touchmove, and an UP key outside a field — outside an open
+  //    overlay, and not already consumed by a widget — are the other gestures,
+  //    all decided by `historyScrollIntent`.
   // 3. Every other scroll is budgeted to one page per sentinel intersection
   //    change: momentum after release, an animated `scrollIntoView`, and any
   //    scroll the page never saw a press for.
@@ -2122,12 +2123,17 @@ export function HomePage() {
       anchorDate && root
         ? root.querySelector<HTMLElement>(`#${dayElementId(anchorDate)}`)
         : null;
-    // The landing scroll is placed: the anchor day now starts at the stream's
-    // top edge, which is exactly where history begins. Only from here on does
-    // "at the top" mean "load the previous week" — the previous code waited
-    // for a >4px upward scroll that this edge never leaves room for. The next
-    // frame re-checks once the scroll has settled, because a wheel gesture at
-    // `scrollTop ≈ 0` cannot move the container and would fire no event.
+    // The landing scroll is placed only when the anchor day is painted, and it
+    // then starts at the stream's top edge, which is exactly where history
+    // begins. Only from there does "at the top" mean "load the previous week" —
+    // the previous code waited for a >4px upward scroll that this edge never
+    // leaves room for. A hidden anchor has no edge to reach: a day with nothing
+    // on it is filtered out of the paint (ADR 0016), so no landing scroll is
+    // placed and the container keeps whatever position it had; arming still
+    // happens (see below), so history is loadable without that edge. Either way
+    // the next frame re-checks once the scroll has settled, because a wheel
+    // gesture at `scrollTop ≈ 0` cannot move the container and would fire no
+    // event.
     const plan = anchorLandingPlan({
       anchor: anchorDate,
       readPainted: days.length > 0,
@@ -2139,10 +2145,10 @@ export function HomePage() {
       landedOnAnchorRef.current = true;
       target.scrollIntoView({ block: 'start' });
     }
-    // Arming is unconditional, target or not: a day with nothing on it is
-    // filtered out of the paint (ADR 0016), and a hidden anchor must not cost
-    // back-scroll.
-    historyArmedRef.current = true;
+    // The arming verdict comes from the plan (`anchorLandingPlan`), which arms
+    // unconditionally — target or not: a day with nothing on it is filtered out
+    // of the paint (ADR 0016), and a hidden anchor must not cost back-scroll.
+    if (plan.armHistory) historyArmedRef.current = true;
     const frame = requestAnimationFrame(() => maybeFetchMore());
     return () => cancelAnimationFrame(frame);
   }, [anchorDate, days, maybeFetchMore]);
