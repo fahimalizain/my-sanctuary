@@ -97,7 +97,10 @@ not an event: `pointerHeldRef` opens on `pointerdown`/`mousedown` and
 `clearPointerHold` closes it on `pointerup`, `pointercancel`, `mouseup`, a
 window `blur`, `document.hidden`, and `onDragStart` — so an in-progress press or
 scrollbar drag spends no budget while it is held, and one press walks as many
-pages as it scrolls. An upward `wheel`, a `touchmove`, and an UP key
+pages as it scrolls. That holds only where the engine delivers the press to the
+element: some engines hand native scrollbar presses to the compositor, so no
+`pointerdown`/`mousedown` reaches the element and that drag's scrolls are
+budgeted like any other scroll. An upward `wheel`, a `touchmove`, and an UP key
 (`ArrowUp`, `PageUp`, `Home`) outside a field are intent; everything else —
 momentum after release, an animated `scrollIntoView` — is budgeted to one page
 per intersection change. The walk still stops at `earliest_date` via
