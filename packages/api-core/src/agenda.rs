@@ -131,6 +131,7 @@ use std::collections::{HashMap, HashSet};
 
 use thiserror::Error;
 
+use crate::agenda_fill::MAX_LEAD_DAYS;
 use crate::calendar::{
     create_event, patch_event, patch_event_summary, CalendarError, CreateEventOutput,
 };
@@ -614,16 +615,19 @@ pub async fn get_agenda(
 /// `to >= from`, and at most 31 inclusive days.
 ///
 /// Both omitted → the **default read** (ADR 0007): `from = anchor_date`, `to
-/// = today + 6` civil days, with **no 31-day cap** (the anchor is always
-/// `<= today`, so `from <= to`). Both present → a **history** window: the
-/// reversed-pair and span checks run on the **requested** dates, before the
-/// clamp, so an overlong window that also sticks out past the anchor still
-/// reports the span error; `to` is then clamped to `min(to, anchor_date - 1)`
-/// because the anchor day itself is on the default stream — there is no
-/// forward page, the stream ends at `today+6`. A window that starts at or
-/// after the anchor has nothing left to read: it comes back as `from > to`,
-/// an empty 200 rather than an error, so a stored history param refetched
-/// after the anchor moved earlier never fails.
+/// = today + MAX_LEAD_DAYS` civil days, with **no 31-day cap** (the anchor is
+/// always `<= today`, so `from <= to`). That read end is why a routine's
+/// `lead_days` is capped at [`MAX_LEAD_DAYS`]: Home never reads past
+/// `today + MAX_LEAD_DAYS`, so materializing further ahead would be invisible.
+/// Both present → a **history** window: the reversed-pair and span checks run
+/// on the **requested** dates, before the clamp, so an overlong window that
+/// also sticks out past the anchor still reports the span error; `to` is then
+/// clamped to `min(to, anchor_date - 1)` because the anchor day itself is on
+/// the default stream — there is no forward page, the stream ends at
+/// `today + MAX_LEAD_DAYS`. A window that starts at or after the anchor has
+/// nothing left to read: it comes back as `from > to`, an empty 200 rather
+/// than an error, so a stored history param refetched after the anchor moved
+/// earlier never fails.
 ///
 /// The returned flag is `history`: `false` for the default read (which also
 /// loads the `backlog` array), `true` for an explicit window (whose `backlog`
@@ -639,7 +643,7 @@ fn resolve_window(
     match (from, to) {
         (None, None) => {
             let from = parse_date(anchor_date)?;
-            let to = add_civil_days(today, 6)?;
+            let to = add_civil_days(today, MAX_LEAD_DAYS)?;
             Ok((from, to, false))
         }
         (Some(from), Some(to)) => {
@@ -2864,6 +2868,20 @@ mod tests {
             sort_order: i64,
             rrule: &str,
         ) -> Routine {
+            // Legacy fixture value: the real column defaults to 0, but the
+            // horizon assertions predate per-routine leads and cover the full
+            // 7-day ceiling.
+            Self::row_with_lead(id, user_id, title, sort_order, rrule, 6)
+        }
+
+        fn row_with_lead(
+            id: &str,
+            user_id: &str,
+            title: &str,
+            sort_order: i64,
+            rrule: &str,
+            lead_days: i64,
+        ) -> Routine {
             Routine {
                 id: id.to_string(),
                 user_id: user_id.to_string(),
@@ -2871,9 +2889,7 @@ mod tests {
                 estimated_minutes: 15,
                 rrule: rrule.to_string(),
                 sort_order,
-                // Legacy fixture value: the real column defaults to 0, but the
-                // fill assertions below cover the original 7-day horizon.
-                lead_days: 6,
+                lead_days,
                 created_at: "2026-08-18T00:00:00Z".to_string(),
                 updated_at: "2026-08-18T00:00:00Z".to_string(),
                 deleted_at: None,
@@ -9629,7 +9645,8 @@ mod tests {
     // The agenda fill (slice 4)
     // ──────────────────────────────────────────
 
-    /// The horizon under `NOW_UNIX`: today … today+6, inclusive.
+    /// The full capped horizon under `NOW_UNIX`: today … today+MAX_LEAD_DAYS,
+    /// inclusive.
     fn horizon_dates() -> Vec<String> {
         (0..crate::agenda_fill::OCCURRENCE_HORIZON_DAYS)
             .map(|offset| add_civil_days("2026-08-23", offset).unwrap())
@@ -9695,6 +9712,32 @@ mod tests {
                 estimated_minutes: None,
                 rrule: rrule.to_string(),
                 lead_days: None,
+            },
+            &repos.occurrences,
+            &repos.agenda,
+            &repos.calendars,
+            NOW_UNIX,
+        ))
+    }
+
+    /// `create_routine` over the shared repos with an explicit `lead_days`.
+    fn create_with_lead(
+        repos: &Repos,
+        user_id: &str,
+        title: &str,
+        rrule: &str,
+        lead_days: i64,
+    ) -> Result<RoutineResponse, RoutinesError> {
+        pollster::block_on(create_routine(
+            &repos.lists,
+            &repos.categories,
+            &repos.routines,
+            user_id,
+            &NewRoutineInput {
+                title: title.to_string(),
+                estimated_minutes: None,
+                rrule: rrule.to_string(),
+                lead_days: Some(lead_days),
             },
             &repos.occurrences,
             &repos.agenda,
@@ -9950,6 +9993,322 @@ mod tests {
             ],
             "today's new rows land after the pile's max rank, in routine order"
         );
+    }
+
+    #[test]
+    fn create_routine_defaults_to_today_only() {
+        let repos = repos();
+        // The POST shape: no `lead_days`, so the production default 0 applies.
+        let created = create(
+            &repos,
+            "u-1",
+            "Work",
+            "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+        )
+        .unwrap();
+        assert_eq!(created.routine.lead_days, 0);
+
+        assert_eq!(
+            occurrence_dates_in_store(&repos, "u-1"),
+            ["2026-08-23"],
+            "a default routine materializes today and nothing after it"
+        );
+        assert_eq!(
+            membership_triples(&repos, "u-1"),
+            vec![(
+                occurrence_on(&repos, &created.routine.id, "2026-08-23").id,
+                0,
+                "2026-08-23".to_string()
+            )],
+            "one agenda row, on today"
+        );
+    }
+
+    #[test]
+    fn fill_lead_two_materializes_today_through_plus_two() {
+        let repos = repos();
+        repos
+            .routines
+            .stored
+            .lock()
+            .unwrap()
+            .push(FakeRoutineRepo::row_with_lead(
+                "rt-1",
+                "u-1",
+                "Fajr",
+                0,
+                "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+                2,
+            ));
+
+        fill_horizon(&repos, "u-1", None).unwrap();
+
+        let expected = vec![
+            "2026-08-23".to_string(),
+            "2026-08-24".to_string(),
+            "2026-08-25".to_string(),
+        ];
+        assert_eq!(
+            occurrence_dates_in_store(&repos, "u-1"),
+            expected,
+            "lead 2 covers today … today+2"
+        );
+        assert_eq!(
+            membership_triples(&repos, "u-1")
+                .iter()
+                .map(|(_, _, date)| date.clone())
+                .collect::<Vec<_>>(),
+            expected,
+            "one agenda row per occurrence, on its rule date"
+        );
+    }
+
+    #[test]
+    fn fill_weekly_rule_outside_a_zero_lead_writes_nothing() {
+        let repos = repos();
+        // 2026-08-23 is a Sunday, so a Monday-only rule has nothing to create
+        // in a window that ends today.
+        repos
+            .routines
+            .stored
+            .lock()
+            .unwrap()
+            .push(FakeRoutineRepo::row_with_lead(
+                "rt-1",
+                "u-1",
+                "Fajr",
+                0,
+                "DTSTART:20260105T053000\nRRULE:FREQ=WEEKLY;BYDAY=MO",
+                0,
+            ));
+
+        fill_horizon(&repos, "u-1", None).unwrap();
+
+        assert!(occurrence_dates_in_store(&repos, "u-1").is_empty());
+        assert!(membership_triples(&repos, "u-1").is_empty());
+    }
+
+    #[test]
+    fn fill_from_tomorrow_with_lead_zero_writes_nothing() {
+        let repos = repos();
+        repos
+            .routines
+            .stored
+            .lock()
+            .unwrap()
+            .push(FakeRoutineRepo::row_with_lead(
+                "rt-1",
+                "u-1",
+                "Fajr",
+                0,
+                "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+                0,
+            ));
+        repos.occurrences.reset_calls();
+        repos.agenda.reset_calls();
+
+        // The routine-edit window: tomorrow … today+0 is empty, so the routine
+        // is skipped rather than inverting `from > to`.
+        pollster::block_on(fill_occurrence_horizon(
+            &repos.routines,
+            &repos.occurrences,
+            &repos.agenda,
+            &repos.calendars,
+            "u-1",
+            NOW_UNIX,
+            Some("rt-1"),
+            false,
+        ))
+        .unwrap();
+
+        assert!(occurrence_dates_in_store(&repos, "u-1").is_empty());
+        assert!(membership_triples(&repos, "u-1").is_empty());
+        assert_eq!(repos.occurrences.call_counts().insert_many, 0);
+        assert_eq!(repos.agenda.call_counts().insert_many, 0);
+    }
+
+    #[test]
+    fn fill_never_writes_outside_its_own_routine_window() {
+        let repos = repos();
+        repos.routines.stored.lock().unwrap().extend([
+            FakeRoutineRepo::row_with_lead(
+                "rt-long",
+                "u-1",
+                "Fajr",
+                0,
+                "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+                6,
+            ),
+            FakeRoutineRepo::row_with_lead(
+                "rt-short",
+                "u-1",
+                "Salat",
+                1,
+                "DTSTART:20260101T120000\nRRULE:FREQ=DAILY",
+                0,
+            ),
+        ]);
+
+        fill_horizon(&repos, "u-1", None).unwrap();
+
+        let stored = repos.occurrences.stored.lock().unwrap().clone();
+        let dates_of = |routine_id: &str| -> Vec<String> {
+            let mut dates: Vec<String> = stored
+                .iter()
+                .filter(|occ| occ.routine_id == routine_id)
+                .map(|occ| occ.local_date.clone())
+                .collect();
+            dates.sort();
+            dates
+        };
+        assert_eq!(
+            dates_of("rt-long"),
+            horizon_dates(),
+            "the lead-6 routine keeps the full horizon"
+        );
+        assert_eq!(
+            dates_of("rt-short"),
+            ["2026-08-23"],
+            "the lead-0 routine stops at today"
+        );
+        for occ in &stored {
+            assert_eq!(
+                items_of(&repos, &occ.id).len(),
+                1,
+                "exactly one agenda row per scored occurrence"
+            );
+        }
+        assert_eq!(membership_triples(&repos, "u-1").len(), 8, "7 + 1");
+    }
+
+    #[test]
+    fn fill_appends_no_membership_outside_a_shorter_routine_window() {
+        let repos = repos();
+        repos
+            .routines
+            .stored
+            .lock()
+            .unwrap()
+            .push(FakeRoutineRepo::row_with_lead(
+                "rt-1",
+                "u-1",
+                "Fajr",
+                0,
+                "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+                0,
+            ));
+        // Legacy leftovers from a longer window: still pending, no agenda row.
+        for date in ["2026-08-24", "2026-08-25", "2026-08-26"] {
+            pollster::block_on(repos.occurrences.insert(NewRoutineOccurrence {
+                routine_id: "rt-1".to_string(),
+                user_id: "u-1".to_string(),
+                local_date: date.to_string(),
+            }))
+            .unwrap();
+        }
+
+        fill_horizon(&repos, "u-1", None).unwrap();
+
+        assert_eq!(
+            membership_triples(&repos, "u-1"),
+            vec![(
+                occurrence_on(&repos, "rt-1", "2026-08-23").id,
+                0,
+                "2026-08-23".to_string()
+            )],
+            "only today's occurrence is inside the routine's window"
+        );
+        for date in ["2026-08-24", "2026-08-25", "2026-08-26"] {
+            assert!(
+                items_of(&repos, &occurrence_on(&repos, "rt-1", date).id).is_empty(),
+                "{date} is outside the routine's window: no agenda row"
+            );
+        }
+        assert_eq!(
+            occurrence_dates_in_store(&repos, "u-1"),
+            ["2026-08-23", "2026-08-24", "2026-08-25", "2026-08-26"],
+            "a fill never deletes a row: the leftovers survive"
+        );
+    }
+
+    #[test]
+    fn fill_clamps_an_out_of_range_stored_lead() {
+        let repos = repos();
+        // A bad row bypasses the API: the column has no CHECK constraint, so
+        // the fill clamps instead of failing the user.
+        repos.routines.stored.lock().unwrap().extend([
+            FakeRoutineRepo::row_with_lead(
+                "rt-high",
+                "u-1",
+                "Fajr",
+                0,
+                "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+                99,
+            ),
+            FakeRoutineRepo::row_with_lead(
+                "rt-low",
+                "u-1",
+                "Salat",
+                1,
+                "DTSTART:20260101T120000\nRRULE:FREQ=DAILY",
+                -5,
+            ),
+        ]);
+
+        fill_horizon(&repos, "u-1", None).unwrap();
+
+        let stored = repos.occurrences.stored.lock().unwrap().clone();
+        let dates_of = |routine_id: &str| -> Vec<String> {
+            let mut dates: Vec<String> = stored
+                .iter()
+                .filter(|occ| occ.routine_id == routine_id)
+                .map(|occ| occ.local_date.clone())
+                .collect();
+            dates.sort();
+            dates
+        };
+        assert_eq!(dates_of("rt-high"), horizon_dates(), "99 clamps to 6");
+        assert_eq!(
+            dates_of("rt-low"),
+            ["2026-08-23"],
+            "-5 clamps to 0 (never before today)"
+        );
+    }
+
+    #[test]
+    fn fill_with_today_only_lead_is_idempotent() {
+        let repos = repos();
+        repos
+            .routines
+            .stored
+            .lock()
+            .unwrap()
+            .push(FakeRoutineRepo::row_with_lead(
+                "rt-1",
+                "u-1",
+                "Fajr",
+                0,
+                "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+                0,
+            ));
+
+        fill_horizon(&repos, "u-1", None).unwrap();
+        let occurrences_before = repos.occurrences.stored.lock().unwrap().len();
+        let agenda_before = repos.agenda.stored.lock().unwrap().len();
+        assert_eq!(occurrences_before, 1);
+        assert_eq!(agenda_before, 1);
+
+        repos.occurrences.reset_calls();
+        repos.agenda.reset_calls();
+        fill_horizon(&repos, "u-1", None).unwrap();
+
+        assert_eq!(
+            repos.occurrences.stored.lock().unwrap().len(),
+            occurrences_before
+        );
+        assert_eq!(repos.agenda.stored.lock().unwrap().len(), agenda_before);
+        assert_eq!(repos.occurrences.call_counts().insert_many, 0, "no occurrence write");
+        assert_eq!(repos.agenda.call_counts().insert_many, 0, "no agenda write");
     }
 
     #[test]
@@ -10475,11 +10834,12 @@ mod tests {
     #[test]
     fn update_routine_reconciles_only_untouched_future_rows() {
         let repos = repos();
-        let created = create(
+        let created = create_with_lead(
             &repos,
             "u-1",
             "Work",
             "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+            crate::agenda_fill::MAX_LEAD_DAYS,
         )
         .unwrap();
         let routine_id = created.routine.id.clone();
@@ -10561,11 +10921,12 @@ mod tests {
         // A Monday-only rule whose DTSTART is in the past: create fills the
         // horizon with the one Monday it covers (2026-08-24; today, the 23rd,
         // is a Sunday).
-        let created = create(
+        let created = create_with_lead(
             &repos,
             "u-1",
             "Work",
             "DTSTART:20260105T053000\nRRULE:FREQ=WEEKLY;BYDAY=MO",
+            crate::agenda_fill::MAX_LEAD_DAYS,
         )
         .unwrap();
         let routine_id = created.routine.id.clone();
@@ -10618,11 +10979,12 @@ mod tests {
     #[test]
     fn delete_routine_hard_deletes_only_untouched_future_rows() {
         let repos = repos();
-        let created = create(
+        let created = create_with_lead(
             &repos,
             "u-1",
             "Work",
             "DTSTART:20260101T053000\nRRULE:FREQ=DAILY",
+            crate::agenda_fill::MAX_LEAD_DAYS,
         )
         .unwrap();
         let routine_id = created.routine.id.clone();

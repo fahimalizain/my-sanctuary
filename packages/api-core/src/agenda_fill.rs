@@ -8,14 +8,24 @@
 //! and `GET /api/agenda` stays a pure range read.
 //!
 //! Domain rules:
-//! - The horizon is **today … today+6** (7 inclusive civil days,
-//!   [`OCCURRENCE_HORIZON_DAYS`]). Nothing is ever written before today: a
-//!   routine whose DTSTART lies in the past is not backfilled into the past —
-//!   only the horizon dates its rule actually covers.
-//! - A routine **edit** fills **tomorrow … today+6** instead
+//! - The horizon is **per routine**: an occurrence on rule date D is
+//!   **created** for `today <= D <= today + routines.lead_days`, with the
+//!   stored `lead_days` clamped into `0..=`[`MAX_LEAD_DAYS`] (the column has
+//!   no CHECK constraint, and one bad row must never fail a whole user). It is
+//!   a **creation** rule, never "exists iff": rows already materialized
+//!   outside a routine's window outlive it by design — the fill never deletes
+//!   them; they drain on the routine's next save or a later prune.
+//! - [`MAX_LEAD_DAYS`] is 6 because Home's default read ends at
+//!   `today + MAX_LEAD_DAYS`; [`OCCURRENCE_HORIZON_DAYS`] is the inclusive
+//!   civil-day count derived from it (`MAX_LEAD_DAYS + 1`).
+//! - Nothing is ever written before today: a routine whose DTSTART lies in the
+//!   past is not backfilled into the past — only the horizon dates its rule
+//!   actually covers.
+//! - A routine **edit** fills **tomorrow … its own window end** instead
 //!   (`include_today: false`): the edit never adds an occurrence (or an agenda
 //!   row) on today — the next `*/15` cron tick fills today if the new rule
-//!   covers it.
+//!   covers it. A routine whose window would end before tomorrow is **skipped**
+//!   outright, never inverted.
 //! - Today is always the user's `user_today` (primary calendar `time_zone`,
 //!   UTC when there is none). The fill never computes a UTC today of its own.
 //! - Everything here is idempotent: a second pass with unchanged data writes
@@ -26,8 +36,8 @@
 //!   rotten blob must not 400 (or fail) the whole user.
 //!
 //! The companion reconcile lives in [`crate::routines`]: a rule change rewrites
-//! only **untouched** rows from tomorrow through today+6, and a routine delete
-//! hard-deletes those same rows.
+//! only **untouched** rows from tomorrow through `today + MAX_LEAD_DAYS`, and a
+//! routine delete hard-deletes those same rows.
 //!
 //! The task half ([`ensure_task_items`]) only **supplies a default**: a
 //! rowless `OPEN`/`PLANNED` task gets the backlog sentinel, a rowless
@@ -51,42 +61,52 @@ use crate::tasks::{
     TASK_STATUS_IN_PROGRESS, TASK_STATUS_OPEN, TASK_STATUS_PLANNED, TASK_STATUS_WAITING,
 };
 
-/// How many inclusive civil days the fill materializes: today … today+6.
-pub const OCCURRENCE_HORIZON_DAYS: i64 = 7;
+/// Home's default read ends at `today + MAX_LEAD_DAYS`, so this is the largest
+/// per-routine materialization window the UI can show.
+pub const MAX_LEAD_DAYS: i64 = 6;
+/// Inclusive civil days the fill can materialize: today … today+MAX_LEAD_DAYS.
+pub const OCCURRENCE_HORIZON_DAYS: i64 = MAX_LEAD_DAYS + 1;
 
 // ──────────────────────────────────────────
 // Occurrence horizon
 // ──────────────────────────────────────────
 
-/// Materializes every living routine's occurrences for **today … today+6** and
-/// appends the missing membership rows — one batched pass per user.
+/// Materializes every living routine's occurrences for **its own window**
+/// (`window_start … today + lead_days`) and appends the missing membership
+/// rows — one batched pass per user.
 ///
 /// `include_today` picks the window start: `true` (the cron and routine
-/// **create**) fills `today … today+6`; `false` (a routine **edit**) starts at
-/// **tomorrow**, so a rule change never gives today a new occurrence or agenda
-/// row — the next `*/15` cron tick fills today if the new rule covers it. A
-/// window that starts after the horizon end (impossible while
-/// [`OCCURRENCE_HORIZON_DAYS`] ≥ 2, stated anyway) writes nothing.
+/// **create**) fills `today … today + lead_days`; `false` (a routine **edit**)
+/// starts at **tomorrow**, so a rule change never gives today a new occurrence
+/// or agenda row — the next `*/15` cron tick fills today if the new rule
+/// covers it. Each routine's end is `today + routines.lead_days`, clamped into
+/// `0..=`[`MAX_LEAD_DAYS`]; a routine whose end lands before `window_start`
+/// (only possible with `include_today: false` and a zero lead) is **skipped**
+/// rather than inverted — [`occurrence_dates`] errors on `from > to`.
 ///
 /// Steps:
-/// 1. Resolve civil today (primary calendar zone, else UTC) and the horizon
-///    end (`today + 6`).
+/// 1. Resolve civil today (primary calendar zone, else UTC) and `window_start`.
 /// 2. Routines: `only_routine` loads that single living routine (missing or
 ///    soft-deleted → `Ok(())`: create/update only ever call this with a living
 ///    id); `None` loads all of the user's living routines in standing order.
-/// 3. Expand each rule over the window ([`occurrence_dates`], inclusive).
-///    A blob that no longer parses skips **that routine** — a fill never fails
-///    the user on one bad row. Dates before the window start are dropped
-///    outright.
-/// 4. ONE `list_by_user_and_date_range` read of the window; only the missing
-///    `(routine_id, local_date)` pairs are inserted (`insert_many` is
-///    `INSERT OR IGNORE`), then the window is re-listed so a UUID lost to the
-///    unique index is replaced by the surviving id.
-/// 5. Agenda rows: `list_by_refs(user, "occurrence", ids)` on **any** date —
+/// 3. Compute each routine's own window end. **No surviving routine → `Ok(())`
+///    before any range read.**
+/// 4. Expand each rule over `window_start … its end` ([`occurrence_dates`],
+///    inclusive). A blob that no longer parses skips **that routine** — a fill
+///    never fails the user on one bad row. Dates before the window start are
+///    dropped outright.
+/// 5. ONE `list_by_user_and_date_range` read of `[window_start, max_end]` on
+///    the widest surviving end; only the missing `(routine_id, local_date)`
+///    pairs are inserted (`insert_many` is `INSERT OR IGNORE`), then the same
+///    window is re-listed so a UUID lost to the unique index is replaced by
+///    the surviving id.
+/// 6. Agenda rows: `list_by_refs(user, "occurrence", ids)` on **any** date —
 ///    a row is appended only when that occurrence has no membership anywhere,
-///    so a rescheduled occurrence is never re-attached to its rule date. New
-///    rows land after that date's current `max_sort_order` (else 0), in
-///    `routines.sort_order` order, and existing ranks are never reshuffled.
+///    so a rescheduled occurrence is never re-attached to its rule date, and
+///    only when its `local_date` is inside **its own** routine's window (the
+///    wider read also returns longer-lead routines' rows). New rows land after
+///    that date's current `max_sort_order` (else 0), in `routines.sort_order`
+///    order, and existing ranks are never reshuffled.
 pub async fn fill_occurrence_horizon(
     routine_repo: &dyn RoutineRepo,
     occurrence_repo: &dyn OccurrenceRepo,
@@ -98,15 +118,11 @@ pub async fn fill_occurrence_horizon(
     include_today: bool,
 ) -> Result<(), AgendaError> {
     let (today, _time_zone) = user_today(calendars, user_id, now_unix).await?;
-    let horizon_end = add_civil_days(&today, OCCURRENCE_HORIZON_DAYS - 1)?;
     let window_start = if include_today {
-        today
+        today.clone()
     } else {
         add_civil_days(&today, 1)?
     };
-    if window_start.as_str() > horizon_end.as_str() {
-        return Ok(());
-    }
 
     let routines: Vec<Routine> = match only_routine {
         Some(id) => match routine_repo.get_by_id(id).await? {
@@ -118,11 +134,37 @@ pub async fn fill_occurrence_horizon(
         None => routine_repo.list_by_user_id(user_id).await?,
     };
 
-    // (routine_id, local_date) pairs the rules cover in the window, in
-    // standing routine order.
+    // Each surviving routine's own inclusive window end, and the widest of
+    // them (the single range read's bound).
+    let mut routine_ends: HashMap<&str, String> = HashMap::new();
+    let mut max_end: Option<String> = None;
+    for routine in &routines {
+        let lead = routine.lead_days.clamp(0, MAX_LEAD_DAYS);
+        let end = add_civil_days(&today, lead)?;
+        // A window that ends before `window_start` (a zero-lead routine read
+        // from tomorrow) is empty: skip it rather than invert `from > to`.
+        if end.as_str() < window_start.as_str() {
+            continue;
+        }
+        if max_end.as_deref().is_none_or(|max| end.as_str() > max) {
+            max_end = Some(end.clone());
+        }
+        routine_ends.insert(routine.id.as_str(), end);
+    }
+    // Nothing can be materialized: no read, no write.
+    let Some(max_end) = max_end else {
+        return Ok(());
+    };
+
+    // (routine_id, local_date) pairs the rules cover in each routine's own
+    // window, in standing routine order.
     let mut wanted: Vec<(String, String)> = Vec::new();
     for routine in &routines {
-        let Ok(dates) = occurrence_dates(&routine.rrule, &window_start, &horizon_end) else {
+        let Some(routine_end) = routine_ends.get(routine.id.as_str()) else {
+            // Skipped above: its window is empty.
+            continue;
+        };
+        let Ok(dates) = occurrence_dates(&routine.rrule, &window_start, routine_end) else {
             // A rotten blob never fails the whole user: skip this routine.
             continue;
         };
@@ -137,7 +179,7 @@ pub async fn fill_occurrence_horizon(
     }
 
     let mut occurrences = occurrence_repo
-        .list_by_user_and_date_range(user_id, &window_start, &horizon_end)
+        .list_by_user_and_date_range(user_id, &window_start, &max_end)
         .await?;
     let stored: HashSet<(String, String)> = occurrences
         .iter()
@@ -159,13 +201,14 @@ pub async fn fill_occurrence_horizon(
         // Re-list: a row that lost the race kept the winner's UUID, which the
         // in-memory batch never saw.
         occurrences = occurrence_repo
-            .list_by_user_and_date_range(user_id, &window_start, &horizon_end)
+            .list_by_user_and_date_range(user_id, &window_start, &max_end)
             .await?;
     }
 
-    // Filled routines only: a soft-deleted routine's leftover rows are not
-    // this pass's business. The index carries `routines.sort_order` order into
-    // the append loop below.
+    // Filled routines only, and only each one's own window: a soft-deleted
+    // routine's leftover rows are not this pass's business, and the wider read
+    // may carry a longer-lead routine's dates. The index carries
+    // `routines.sort_order` order into the append loop below.
     let routine_order: HashMap<&str, usize> = routines
         .iter()
         .enumerate()
@@ -174,7 +217,10 @@ pub async fn fill_occurrence_horizon(
     let mut candidates: Vec<&RoutineOccurrence> = occurrences
         .iter()
         .filter(|occ| {
-            occ.user_id == user_id && routine_order.contains_key(occ.routine_id.as_str())
+            occ.user_id == user_id
+                && routine_ends
+                    .get(occ.routine_id.as_str())
+                    .is_some_and(|end| occ.local_date.as_str() <= end.as_str())
         })
         .collect();
     if candidates.is_empty() {

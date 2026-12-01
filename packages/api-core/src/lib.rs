@@ -48,7 +48,7 @@ pub use agenda::{
 };
 pub use agenda_fill::{
     ensure_task_items, fill_occurrence_horizon, run_agenda_fill_cron, AgendaFillReport,
-    OCCURRENCE_HORIZON_DAYS,
+    MAX_LEAD_DAYS, OCCURRENCE_HORIZON_DAYS,
 };
 pub use board::{get_planned_board, PlannedBoardResponse, PlannedBoardRow};
 pub use api_key::{

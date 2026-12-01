@@ -23,8 +23,9 @@
 //! - Titles are NOT unique. `estimated_minutes` defaults to 15 and must be
 //!   >= 1. Create appends the standing order: `max(sort_order)+1` (0 when the
 //!   pile is empty); peers never shift.
-//! - Create fills the occurrence horizon for the new routine (today …
-//!   today+6). A validation 400 still writes nothing.
+//! - Create fills the new routine's own horizon (today …
+//!   `today + lead_days`, clamped to the 6-day ceiling). A validation 400
+//!   still writes nothing.
 //! - Delete is SOFT; it then hard-deletes this routine's **untouched** rows
 //!   from **tomorrow through today+6** (and their agenda items). Untouched
 //!   means still `pending`, no title override, no Google chip, and not
@@ -52,7 +53,7 @@ use thiserror::Error;
 use crate::agenda::{
     add_civil_days, user_today, AgendaError, AGENDA_KIND_OCCURRENCE, OCCURRENCE_STATUS_PENDING,
 };
-use crate::agenda_fill::{fill_occurrence_horizon, OCCURRENCE_HORIZON_DAYS};
+use crate::agenda_fill::{fill_occurrence_horizon, MAX_LEAD_DAYS};
 use crate::categories::{
     classify, ensure_taxonomy, CalendarScope, CategoryWithPatterns, ClassifyOutcome,
 };
@@ -648,14 +649,20 @@ pub async fn reorder_routines(
 // Horizon reconcile (rule changes + deletes)
 // ──────────────────────────────────────────
 
-/// Starts the horizon: `today + 6`. Also used by the reconcile window.
+/// Starts the horizon: `today + MAX_LEAD_DAYS` (the widest routine window).
+/// Also used by the reconcile window.
 fn horizon_end(today: &str) -> Result<String, AgendaError> {
-    add_civil_days(today, OCCURRENCE_HORIZON_DAYS - 1)
+    add_civil_days(today, MAX_LEAD_DAYS)
 }
 
-/// The reconcile window: **tomorrow … today+6** inclusive. Today and every
-/// earlier date are deliberately outside it — a rule change or a delete never
-/// deletes or edits them.
+/// The reconcile window: **tomorrow … today+MAX_LEAD_DAYS** inclusive. Today
+/// and every earlier date are deliberately outside it — a rule change or a
+/// delete never deletes or edits them.
+///
+/// The window stays fixed rather than per routine: the cap is `MAX_LEAD_DAYS`,
+/// so a fill on day D writes at most `D + MAX_LEAD_DAYS` and
+/// `today + max(lead, MAX_LEAD_DAYS)` is always `today + MAX_LEAD_DAYS`. A rule
+/// change or a delete therefore still owns exactly this future set.
 async fn reconcile_window(
     calendars: &dyn CalendarRepo,
     user_id: &str,
