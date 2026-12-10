@@ -1621,12 +1621,19 @@ fn chunk_sizes_keep_a_bind_of_headroom() {
 #[test]
 fn the_work_order_is_oldest_dirty_first() {
     // The same user must not be picked every tick while others wait: the SQL
-    // orders by the oldest dirty stamp, then by user id.
+    // orders by the oldest stamp a tick can retire, then by user id. Digest
+    // stamps past the latest possible today are skipped, the one UTC day that
+    // may still be today is eligible but unstamped, and distribution keeps its
+    // stamp at any date.
+    let sql = super::repo::DIGEST_USERS_WITH_WORK_SQL;
+    assert!(sql.contains("ORDER BY"), "{sql}");
     assert!(
-        super::repo::DIGEST_USERS_WITH_WORK_SQL.contains("ORDER BY"),
-        "{}",
-        super::repo::DIGEST_USERS_WITH_WORK_SQL
+        sql.contains("ORDER BY oldest_dirty IS NULL"),
+        "no stamp still sorts last: {sql}"
     );
-    assert!(super::repo::DIGEST_USERS_WITH_WORK_SQL.contains("MIN(enqueued_at)"));
-    assert!(super::repo::DIGEST_USERS_WITH_WORK_SQL.contains("user_id"));
+    assert!(sql.contains("MIN(enqueued_at)"));
+    assert!(sql.contains("user_id"));
+    assert!(sql.contains("WHERE consumer != 'digest' OR local_date <= date('now')"));
+    assert!(sql.contains("local_date = date('now', '+1 day')"));
+    assert!(sql.contains("consumer = 'digest'"));
 }

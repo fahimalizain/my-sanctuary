@@ -225,17 +225,30 @@ pub const DIRTY_DAYS_CLEAR_UNSTAMPED_SQL: &str =
 /// Users with work: a dirty day for either consumer, or a job still `running`
 /// (so a stuck job is always picked up again).
 ///
-/// One `dirty_days` branch covers both queues: the `consumer` column only
-/// partitions rows, it does not change the work order. Ordered by the **oldest**
-/// dirty `enqueued_at`, then `user_id`: without an `ORDER BY` the same user can
-/// be picked tick after tick while everyone else starves. A user whose only work
-/// is a `running` job has no dirty stamp and sorts after every dirty user (a
-/// running job is drained within a tick or two, so it cannot starve the queue;
-/// it is still never dropped).
+/// Ordered by the **oldest** stamp a tick can retire, then `user_id`: without an
+/// `ORDER BY` the same user can be picked tick after tick while everyone else
+/// starves. The digest rebuild never clears a date past the user's today, so a
+/// future digest stamp would outrank live work forever; digest rows after
+/// `date('now', '+1 day')` are dropped instead. Exactly one UTC day ahead may
+/// still be the user's today (UTC+14), so it stays eligible but contributes
+/// `NULL`: its ancient stamp cannot win, and within 24h it becomes `<= now` and
+/// the real stamp applies. Distribution is never date-filtered — it clears
+/// future dates on sight, so those are real work at their real stamp. Work with
+/// no stamp (a boundary row, or a `running` job) sorts after every real stamp,
+/// and `MIN` ignores `NULL`, so a user with any stamped row keeps that stamp. A
+/// running job is drained within a tick or two, so its last place cannot starve
+/// the queue; it is still never dropped.
 pub const DIGEST_USERS_WITH_WORK_SQL: &str = "
     SELECT user_id, MIN(oldest_dirty) AS oldest_dirty FROM (
       SELECT user_id, MIN(enqueued_at) AS oldest_dirty
       FROM dirty_days
+      WHERE consumer != 'digest' OR local_date <= date('now')
+      GROUP BY user_id
+      UNION ALL
+      SELECT user_id, NULL AS oldest_dirty
+      FROM dirty_days
+      WHERE consumer = 'digest'
+        AND local_date = date('now', '+1 day')
       GROUP BY user_id
       UNION ALL
       SELECT user_id, NULL AS oldest_dirty

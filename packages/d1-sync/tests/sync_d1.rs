@@ -1184,6 +1184,58 @@ fn d1_users_with_work_orders_by_the_oldest_dirty_stamp() {
     );
 }
 
+/// A digest dirty row past the latest possible today is never cleared, so its
+/// original stamp must not keep that user at the head of the work order; the
+/// same row on UTC today, or one UTC day ahead (which can still be today at
+/// UTC+14), is real work. Distribution clears future dates on sight, so it is
+/// real work at any date.
+#[test]
+fn d1_users_with_work_ignores_unactionable_future_digest_rows() {
+    let h = open_harness().expect("harness");
+    {
+        let conn = h.db.lock().unwrap();
+        seed_user_token_calendar(&conn, SeedOpts::default()).expect("seed");
+        conn.execute(
+            "INSERT INTO dirty_days (user_id, consumer, local_date, enqueued_at) VALUES
+             ('dist-user', 'distribution', date('now', '+30 day'), '2026-04-01T00:00:00Z'),
+             ('today-user', 'digest', date('now'), '2026-05-01T00:00:00Z'),
+             ('past-user', 'digest', date('now', '-30 day'), '2026-06-01T00:00:00Z'),
+             ('mixed-user', 'digest', date('now', '+40 day'), '2018-01-01T00:00:00Z'),
+             ('mixed-user', 'digest', date('now', '-10 day'), '2026-07-01T00:00:00Z'),
+             ('z-boundary', 'digest', date('now', '+1 day'), '2000-01-01T00:00:00Z'),
+             ('far-user', 'digest', date('now', '+2 day'), '2019-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("dirty rows");
+        conn.execute(
+            "INSERT INTO report_job_status (user_id, kind, status, cursor, updated_at)
+             VALUES ('a-job', 'backfill', 'running', '', '2026-09-01T00:00:00Z')",
+            [],
+        )
+        .expect("job row");
+    }
+    let digest = h.digest();
+
+    assert_eq!(
+        pollster::block_on(digest.users_with_work(10)).expect("work"),
+        vec![
+            "dist-user".to_string(),
+            "today-user".to_string(),
+            "past-user".to_string(),
+            "mixed-user".to_string(),
+            "a-job".to_string(),
+            "z-boundary".to_string(),
+        ],
+        "future digest stamps are skipped, distribution keeps its stamp at any \
+         date, and the unstamped boundary row sorts last"
+    );
+    assert_eq!(
+        pollster::block_on(digest.users_with_work(1)).expect("work"),
+        vec!["dist-user".to_string()],
+        "a year-2000 stamp on a future digest row must not take the only slot"
+    );
+}
+
 /// The estimation default is the user's own `sleep_duration` rule target, read
 /// from the rules tables through the digest repo (F15).
 #[test]
