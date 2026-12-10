@@ -73,8 +73,12 @@ The plain-text mapping keeps every client readable.
 - TipTap 3 (`@tiptap/react`, `@tiptap/starter-kit`, `@tiptap/markdown`) is the
   shared editor. One component exposes `format="markdown"` for tasks/routines
   and `format="html"` for events. It is lazy-loaded behind a plain-textarea
-  fallback, so the editor chunk (~153 KB gzip) is only fetched when a dialog
+  fallback, so the editor chunk (~162 KB gzip) is only fetched when a dialog
   opens and the initial app bundle is unchanged.
+- Formatting chrome is deliberately minimal: inline actions (bold, italic,
+  strike, code, link, clear) appear in a bubble menu on text selection. Block
+  formatting (headings, lists, quotes, code blocks) stays on Markdown
+  shortcuts, listed in the editor's native tooltip.
 - When a read-only Markdown rendering is added (Phase 3), it uses
   `react-markdown` + `remark-gfm` + `remark-breaks` and never `rehype-raw`;
   raw HTML is not executed.

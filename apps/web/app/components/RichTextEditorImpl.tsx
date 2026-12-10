@@ -1,23 +1,16 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { EditorContent, useEditor } from '@tiptap/react';
+import { BubbleMenu } from '@tiptap/react/menus';
 import StarterKit from '@tiptap/starter-kit';
 import { Markdown } from '@tiptap/markdown';
 import { Placeholder } from '@tiptap/extensions';
 import {
   Bold,
   Code,
-  Heading1,
-  Heading2,
-  Heading3,
   Italic,
   Link as LinkIcon,
-  List,
-  ListOrdered,
-  Quote,
-  Redo2,
   RemoveFormatting,
   Strikethrough,
-  Undo2,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { normalizeEditorHtml } from '@/lib/rich-text-html';
@@ -33,7 +26,7 @@ export interface RichTextEditorProps {
   /** `"markdown"` for tasks/routines; `"html"` for Google-owned events. */
   format?: RichTextFormat;
   placeholder?: string;
-  /** Disables the toolbar and editing chrome. */
+  /** Disables editing and hides the selection bubble menu. */
   disabled?: boolean;
   /** Extra classes for the outer border container. */
   className?: string;
@@ -99,6 +92,8 @@ export function RichTextEditorImpl({
         attributes: {
           class: 'sanctuary-editor-content rich-text-content',
           'aria-label': 'Description',
+          title:
+            'Markdown shortcuts: **bold**, *italic*, # heading, - list, 1. numbered, > quote',
         },
         handleKeyDown: (_view, event) => {
           // Match the old textarea contract: Cmd/Ctrl+Enter blurs to commit.
@@ -153,8 +148,6 @@ export function RichTextEditorImpl({
     );
   }
 
-  const run = (action: () => void) => action();
-
   const setLink = () => {
     const previous =
       (editor.getAttributes('link').href as string | undefined) ?? '';
@@ -174,144 +167,89 @@ export function RichTextEditorImpl({
   };
 
   return (
-    <div
-      className={cn(
-        'overflow-hidden rounded-xl border border-input bg-background transition-all',
-        'focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20',
-        disabled && 'opacity-60',
-        className,
-      )}
-    >
-      <div
-        className="sanctuary-editor-toolbar flex flex-nowrap items-center gap-0.5 overflow-x-auto border-b border-border/70 bg-muted/30 px-2 py-1.5"
+    <>
+      <BubbleMenu
+        editor={editor}
+        // Stay inside the dialog/inspector that owns the editor: clicking a
+        // body-level floating menu would read as an outside interaction and
+        // close the surrounding dialog. The fallback is only for standalone
+        // editor surfaces.
+        appendTo={() => {
+          const dom = editor.view.dom;
+          return (
+            (dom.closest('[data-event-inspector]') as HTMLElement | null) ??
+            (dom.closest('[role="dialog"]') as HTMLElement | null) ??
+            document.body
+          );
+        }}
+        options={{ placement: 'top', offset: 8, flip: true, shift: true }}
+        className="pointer-events-auto z-[80] flex items-center gap-0.5 rounded-lg border border-border bg-popover p-1 shadow-lg"
         role="toolbar"
         aria-label="Formatting"
       >
-        <ToolbarButton
+        <BubbleButton
           label="Bold"
           active={editor.isActive('bold')}
-          onClick={() => run(() => editor.chain().focus().toggleBold().run())}
+          onClick={() => editor.chain().focus().toggleBold().run()}
         >
           <Bold className="h-3.5 w-3.5" />
-        </ToolbarButton>
-        <ToolbarButton
+        </BubbleButton>
+        <BubbleButton
           label="Italic"
           active={editor.isActive('italic')}
-          onClick={() => run(() => editor.chain().focus().toggleItalic().run())}
+          onClick={() => editor.chain().focus().toggleItalic().run()}
         >
           <Italic className="h-3.5 w-3.5" />
-        </ToolbarButton>
-        <ToolbarButton
+        </BubbleButton>
+        <BubbleButton
           label="Strikethrough"
           active={editor.isActive('strike')}
-          onClick={() => run(() => editor.chain().focus().toggleStrike().run())}
+          onClick={() => editor.chain().focus().toggleStrike().run()}
         >
           <Strikethrough className="h-3.5 w-3.5" />
-        </ToolbarButton>
-        <ToolbarButton
+        </BubbleButton>
+        <BubbleButton
           label="Inline code"
           active={editor.isActive('code')}
-          onClick={() => run(() => editor.chain().focus().toggleCode().run())}
+          onClick={() => editor.chain().focus().toggleCode().run()}
         >
           <Code className="h-3.5 w-3.5" />
-        </ToolbarButton>
+        </BubbleButton>
 
-        <Divider />
+        <BubbleDivider />
 
-        <ToolbarButton
-          label="Heading 1"
-          active={editor.isActive('heading', { level: 1 })}
-          onClick={() =>
-            run(() => editor.chain().focus().toggleHeading({ level: 1 }).run())
-          }
-        >
-          <Heading1 className="h-3.5 w-3.5" />
-        </ToolbarButton>
-        <ToolbarButton
-          label="Heading 2"
-          active={editor.isActive('heading', { level: 2 })}
-          onClick={() =>
-            run(() => editor.chain().focus().toggleHeading({ level: 2 }).run())
-          }
-        >
-          <Heading2 className="h-3.5 w-3.5" />
-        </ToolbarButton>
-        <ToolbarButton
-          label="Heading 3"
-          active={editor.isActive('heading', { level: 3 })}
-          onClick={() =>
-            run(() => editor.chain().focus().toggleHeading({ level: 3 }).run())
-          }
-        >
-          <Heading3 className="h-3.5 w-3.5" />
-        </ToolbarButton>
-
-        <Divider />
-
-        <ToolbarButton
-          label="Bullet list"
-          active={editor.isActive('bulletList')}
-          onClick={() =>
-            run(() => editor.chain().focus().toggleBulletList().run())
-          }
-        >
-          <List className="h-3.5 w-3.5" />
-        </ToolbarButton>
-        <ToolbarButton
-          label="Numbered list"
-          active={editor.isActive('orderedList')}
-          onClick={() =>
-            run(() => editor.chain().focus().toggleOrderedList().run())
-          }
-        >
-          <ListOrdered className="h-3.5 w-3.5" />
-        </ToolbarButton>
-        <ToolbarButton
-          label="Quote"
-          active={editor.isActive('blockquote')}
-          onClick={() =>
-            run(() => editor.chain().focus().toggleBlockquote().run())
-          }
-        >
-          <Quote className="h-3.5 w-3.5" />
-        </ToolbarButton>
-        <ToolbarButton
+        <BubbleButton
           label="Link"
           active={editor.isActive('link')}
           onClick={setLink}
         >
           <LinkIcon className="h-3.5 w-3.5" />
-        </ToolbarButton>
-
-        <Divider />
-
-        <ToolbarButton
+        </BubbleButton>
+        <BubbleButton
           label="Clear formatting"
           onClick={() =>
-            run(() => editor.chain().focus().unsetAllMarks().clearNodes().run())
+            editor.chain().focus().unsetAllMarks().clearNodes().run()
           }
         >
           <RemoveFormatting className="h-3.5 w-3.5" />
-        </ToolbarButton>
-        <ToolbarButton
-          label="Undo"
-          onClick={() => run(() => editor.chain().focus().undo().run())}
-        >
-          <Undo2 className="h-3.5 w-3.5" />
-        </ToolbarButton>
-        <ToolbarButton
-          label="Redo"
-          onClick={() => run(() => editor.chain().focus().redo().run())}
-        >
-          <Redo2 className="h-3.5 w-3.5" />
-        </ToolbarButton>
+        </BubbleButton>
+      </BubbleMenu>
+
+      <div
+        className={cn(
+          'overflow-hidden rounded-xl border border-input bg-background transition-all',
+          'focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20',
+          disabled && 'opacity-60',
+          className,
+        )}
+      >
+        <EditorContent editor={editor} />
       </div>
-      <EditorContent editor={editor} />
-    </div>
+    </>
   );
 }
 
-function ToolbarButton({
+function BubbleButton({
   label,
   active = false,
   onClick,
@@ -328,12 +266,12 @@ function ToolbarButton({
       aria-label={label}
       aria-pressed={active}
       title={label}
-      // Keep the editor selection while pressing a toolbar button.
+      // Keep the editor selection while pressing a bubble action.
       onMouseDown={(e) => e.preventDefault()}
       onClick={onClick}
       className={cn(
-        'shrink-0 rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-background hover:text-foreground',
-        active && 'bg-background text-primary shadow-sm',
+        'rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground',
+        active && 'bg-muted text-primary',
       )}
     >
       {children}
@@ -341,8 +279,8 @@ function ToolbarButton({
   );
 }
 
-function Divider() {
-  return <span className="mx-1 h-4 w-px shrink-0 bg-border/70" aria-hidden />;
+function BubbleDivider() {
+  return <span className="mx-0.5 h-4 w-px shrink-0 bg-border/70" aria-hidden />;
 }
 
 /** Only http(s) and mailto links leave the editor. */

@@ -412,6 +412,12 @@ test('description: writable editor with placeholder when empty', async () => {
   assert.equal(placeholder?.getAttribute('data-placeholder'), 'Description');
 });
 
+test('description: no persistent formatting toolbar', async () => {
+  mount({ event: makeEvent({ id: 'e-no-toolbar' }) });
+  await screen.findByLabelText('Description');
+  assert.equal(document.querySelector('[role="toolbar"]'), null);
+});
+
 test('description: writable editor shows non-empty value', async () => {
   mount({
     event: makeEvent({ id: 'e2', description: 'Bring snacks' }),
