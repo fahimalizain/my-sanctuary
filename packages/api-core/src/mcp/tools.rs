@@ -68,7 +68,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         read_only(
             "list_events",
-            "List calendar events. `time_min` and `time_max` are both required RFC 3339 timestamps and must span at most 31 days. The result is capped at 100 events and omits the sync envelope. Each event includes `distributed_duration_seconds`: the event's seconds after fair overlap sharing, or null until the digest has computed it.",
+            "List calendar events. `time_min` and `time_max` are both required RFC 3339 timestamps and must span at most 31 days. The result is capped at 100 events and omits the sync envelope. Each event includes `distributed_duration_seconds`: the event's seconds after fair overlap sharing, or null until the digest has computed it. When totalling time, sum this field rather than the span; while it is null, fall back to `end_time - start_time`.",
             json!({
                 "type": "object",
                 "properties": {
