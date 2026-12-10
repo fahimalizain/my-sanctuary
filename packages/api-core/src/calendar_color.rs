@@ -404,6 +404,7 @@ mod tests {
             category_id: None,
             is_self_organized: true,
             event_type: String::new(),
+            distributed_duration_seconds: None,
             created_at: "2026-08-17T12:00:00Z".to_string(),
             updated_at: "2026-08-17T12:00:00Z".to_string(),
             deleted_at: None,

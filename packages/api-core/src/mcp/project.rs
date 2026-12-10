@@ -443,6 +443,7 @@ pub(crate) fn slim_event(value: &Value) -> Option<Value> {
         "status": text(event, "status"),
         "is_all_day": boolean(event, "is_all_day"),
         "category_id": optional_text(event, "category_id"),
+        "distributed_duration_seconds": optional_integer(event, "distributed_duration_seconds"),
         "color": text(event, "color"),
     }))
 }
@@ -498,4 +499,15 @@ fn optional_text(object: &Map<String, Value>, key: &str) -> Value {
         Some(value) if !value.is_empty() => Value::from(value),
         _ => Value::Null,
     }
+}
+
+/// A nullable integer field: absent, `null`, or non-integral is JSON `null`.
+///
+/// Unlike [`integer`], `0` stays `0` — it is a real value, not "unset".
+fn optional_integer(object: &Map<String, Value>, key: &str) -> Value {
+    object
+        .get(key)
+        .and_then(Value::as_i64)
+        .map(Value::from)
+        .unwrap_or(Value::Null)
 }

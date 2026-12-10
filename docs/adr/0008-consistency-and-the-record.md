@@ -116,7 +116,7 @@ Migration `0020` adds:
 | `daily_category_minutes` | Per user/day/category **seconds** after overlap sharing. `''` = unclassified real time; `*sleep` = synthetic sleep when the user has no sleep category. The table name is historical; values are integer seconds. |
 | `daily_hour_seconds`     | Per user/day/hour-of-day/category seconds, for the hour × weekday heatmap.                                                                                                                                        |
 | `sleep_nights`           | One row per paired or estimated night; multiple rows may share a `wake_date` (a nap and a night).                                                                                                                 |
-| `dirty_local_days`       | Days whose aggregates need rebuilding.                                                                                                                                                                            |
+| `dirty_days`             | Days whose rebuild consumer is owed work (`consumer` is `digest` for the aggregates above, or `distribution` for per-event share refinement).                                                                     |
 | `report_job_status`      | `reclassify` and `backfill` cursors/status.                                                                                                                                                                       |
 
 Only per-category seconds are stored. Productive totals, travel share, and

@@ -3,8 +3,9 @@
 //! Each test pins one rule from the slice-1 brief: the fixed slug grammar and
 //! its platform stems, the named-video collapse, the WhatsApp bucket, the
 //! digest filter as reached through the assembler, the event's own zone for
-//! dating, the full-duration credit across midnight, and the deterministic
-//! ordering.
+//! dating, the full-duration credit across midnight, the overlap-shared
+//! `distributed_duration_seconds` (with a raw-span fallback while it is `NULL`),
+//! and the deterministic ordering.
 
 use crate::digest::DigestEvent;
 use crate::record::{RecordCategoryRow, RecordError};
@@ -71,6 +72,7 @@ fn event(
         recurrence: String::new(),
         status: "confirmed".to_string(),
         deleted: false,
+        distributed_duration_seconds: None,
     }
 }
 
@@ -88,6 +90,12 @@ fn span(title: &str, start: &str, seconds: i64, category_id: Option<&str>) -> Di
 
 fn report(events: &[DigestEvent]) -> ConsumptionReport {
     assemble_consumption(events, &categories(), FROM, TO, AS_OF, ZONE)
+}
+
+/// Convenience: stamps a computed overlap share onto an otherwise valid event.
+fn shared(mut event: DigestEvent, seconds: i64) -> DigestEvent {
+    event.distributed_duration_seconds = Some(seconds);
+    event
 }
 
 // ── the slug grammar ────────────────────────────────────────────────────────
@@ -420,7 +428,79 @@ fn zero_and_negative_durations_are_skipped() {
     assert_eq!(report.total_seconds, 0);
 }
 
-// ── ordering ────────────────────────────────────────────────────────────────
+#[test]
+fn overlapping_events_use_their_distributed_shares() {
+    // Two blocks with the same 1h span are not two hours: the digest shares the
+    // overlap, so each stores 1800s. The fold credits the shares, not the spans.
+    let first = shared(
+        event(
+            "Late Movie | TVSeries",
+            "2026-11-12T21:00:00+05:30",
+            "2026-11-12T22:00:00+05:30",
+            Some(CAT_MOVIES),
+        ),
+        1800,
+    );
+    let second = shared(
+        event(
+            "Late Movie | TVSeries",
+            "2026-11-12T21:00:00+05:30",
+            "2026-11-12T22:00:00+05:30",
+            Some(CAT_MOVIES),
+        ),
+        1800,
+    );
+
+    let report = report(&[first, second]);
+
+    assert_eq!(report.rows.len(), 1);
+    let row = &report.rows[0];
+    assert_eq!(row.platform, "Late Movie");
+    assert_eq!(row.seconds, 3600);
+    assert_eq!(row.sessions, 2);
+    assert_eq!(row.longest_seconds, 1800);
+    assert_eq!(report.total_seconds, 3600);
+}
+
+#[test]
+fn a_null_distributed_duration_falls_back_to_the_raw_span() {
+    // `None` = never computed (the backfill window): the raw span still counts.
+    let uncomputed = span(
+        "Dar-e-Nijaat | TVSeries",
+        "2026-11-10T09:00:00+05:30",
+        3600,
+        Some(CAT_MOVIES),
+    );
+    assert_eq!(uncomputed.distributed_duration_seconds, None);
+
+    let report = report(&[uncomputed]);
+
+    assert_eq!(report.rows.len(), 1);
+    let row = &report.rows[0];
+    assert_eq!(row.seconds, 3600);
+    assert_eq!(row.sessions, 1);
+    assert_eq!(row.longest_seconds, 3600);
+    assert_eq!(report.total_seconds, 3600);
+}
+
+#[test]
+fn a_zero_distributed_duration_is_not_counted() {
+    // A computed zero share means the whole span was owned by someone else: no
+    // session, no row, no total.
+    let report = report(&[shared(
+        event(
+            "Shared All Day | TVSeries",
+            "2026-11-10T09:00:00+05:30",
+            "2026-11-10T10:00:00+05:30",
+            Some(CAT_MOVIES),
+        ),
+        0,
+    )]);
+
+    assert!(report.rows.is_empty());
+    assert!(report.groups.is_empty());
+    assert_eq!(report.total_seconds, 0);
+}
 
 #[test]
 fn rows_and_groups_sort_by_seconds_then_name() {

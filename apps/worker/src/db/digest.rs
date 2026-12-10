@@ -15,30 +15,32 @@
 
 use api_core::digest::repo::{
     build_digest_category_insert_sql, build_digest_hour_insert_sql, build_digest_night_insert_sql,
-    build_event_spans_by_google_ids_sql, build_mark_dirty_sql, DigestEventRow, DigestRepo,
-    EventSpan, EventSpanKeyRow, EventSpanRow, JobStatus, NightInsert, ReclassifyRow,
-    DIGEST_CALENDAR_EVENT_SPANS_SQL, DIGEST_CALENDAR_OWNER_SQL, DIGEST_CATEGORY_INSERT_CHUNK_SIZE,
-    DIGEST_CLEAR_DIRTY_SQL, DIGEST_COUNT_DIRTY_SQL, DIGEST_DELETE_CATEGORY_SQL,
-    DIGEST_DELETE_HOURS_SQL, DIGEST_DELETE_NIGHTS_SQL, DIGEST_EARLIEST_EVENT_DATE_SQL,
-    DIGEST_EVENT_SPAN_SQL, DIGEST_HAS_META_SQL, DIGEST_HAS_STALE_META_SQL,
-    DIGEST_HAS_UNSTAMPED_SQL, DIGEST_HOUR_INSERT_CHUNK_SIZE, DIGEST_JOB_STATUS_SQL,
-    DIGEST_LATEST_TIME_ZONE_SQL, DIGEST_LATEST_ZONE_BEFORE_SQL, DIGEST_LIST_DIRTY_SQL,
-    DIGEST_LOAD_EVENTS_SQL, DIGEST_MARK_DIRTY_CHUNK_SIZE, DIGEST_NIGHT_INSERT_CHUNK_SIZE,
-    DIGEST_PRIMARY_TIME_ZONE_SQL, DIGEST_RECLASSIFY_BATCH_SQL, DIGEST_SET_CATEGORY_SQL,
-    DIGEST_SLEEP_TARGET_PARAMS_SQL, DIGEST_UNSTAMPED_BATCH_SQL, DIGEST_UPSERT_JOB_STATUS_SQL,
-    DIGEST_UPSERT_META_SQL, DIGEST_USERS_WITH_WORK_SQL,
+    build_event_spans_by_google_ids_sql, build_mark_dirty_days_sql, DigestEventRow, DigestRepo,
+    DirtyConsumer, DirtyDay, EventSpan, EventSpanKeyRow, EventSpanRow, JobStatus, NightInsert,
+    ReclassifyRow, DIGEST_CALENDAR_EVENT_SPANS_SQL, DIGEST_CALENDAR_OWNER_SQL,
+    DIGEST_CATEGORY_INSERT_CHUNK_SIZE, DIGEST_DELETE_CATEGORY_SQL, DIGEST_DELETE_HOURS_SQL,
+    DIGEST_DELETE_NIGHTS_SQL, DIGEST_EARLIEST_EVENT_DATE_SQL, DIGEST_EVENT_SPAN_SQL,
+    DIGEST_HAS_META_SQL, DIGEST_HAS_STALE_META_SQL, DIGEST_HAS_UNSTAMPED_SQL,
+    DIGEST_HOUR_INSERT_CHUNK_SIZE, DIGEST_JOB_STATUS_SQL, DIGEST_LATEST_EVENT_END_DATE_SQL,
+    DIGEST_LATEST_TIME_ZONE_SQL, DIGEST_LATEST_ZONE_BEFORE_SQL, DIGEST_LOAD_EVENTS_SQL,
+    DIGEST_NIGHT_INSERT_CHUNK_SIZE, DIGEST_PRIMARY_TIME_ZONE_SQL, DIGEST_RECLASSIFY_BATCH_SQL,
+    DIGEST_SET_CATEGORY_SQL, DIGEST_SLEEP_TARGET_PARAMS_SQL, DIGEST_UNSTAMPED_BATCH_SQL,
+    DIGEST_UPSERT_JOB_STATUS_SQL, DIGEST_UPSERT_META_SQL, DIGEST_USERS_WITH_WORK_SQL,
+    DIRTY_DAYS_CLEAR_SQL, DIRTY_DAYS_CLEAR_UNSTAMPED_SQL, DIRTY_DAYS_COUNT_SQL, DIRTY_DAYS_LIST_SQL,
+    DIRTY_DAYS_MARK_CHUNK_SIZE, DISTRIBUTION_EVENT_UPDATE_CHUNK_SIZE, DISTRIBUTION_EVENT_UPDATE_SQL,
 };
 use api_core::digest::{
     dirty_dates_for_spans, sleep_target_secs_from_params, DayDigest, DigestEvent,
 };
 use api_core::repo::RepoError;
 use serde::Deserialize;
-use worker::{D1Database, D1Type};
+use worker::{D1Database, D1PreparedStatement, D1Type};
 
 use super::{backend, bind_text, query_vec, run_stmt};
 
 /// `daily_meta` / `daily_category_minutes` / `daily_hour_seconds` /
-/// `sleep_nights` / `dirty_local_days` / `report_job_status` persistence.
+/// `sleep_nights` / `dirty_days` (both consumers) / `report_job_status`
+/// persistence.
 pub struct D1DigestRepo {
     db: D1Database,
 }
@@ -75,22 +77,29 @@ pub(crate) async fn calendar_owner(
     Ok(row.map(|row| row.user_id))
 }
 
-/// Marks `dates` dirty for one user, chunked under D1's 100-bind limit — one
-/// statement per chunk, so a whole batch's union costs the fewest round trips
-/// the limit allows.
-pub(crate) async fn mark_dirty_dates(
+/// Prepares the `dirty_days` upsert statements for `dates` (one per chunk),
+/// unexecuted so a caller can batch both consumers in one round trip.
+fn dirty_day_statements(
     db: &D1Database,
     user_id: &str,
+    consumer: DirtyConsumer,
     dates: &[String],
     now_rfc3339: &str,
-) -> Result<(), RepoError> {
+) -> Result<Vec<D1PreparedStatement>, RepoError> {
     let mut stmts = Vec::new();
-    for chunk in dates.chunks(DIGEST_MARK_DIRTY_CHUNK_SIZE) {
-        let (sql, args) = build_mark_dirty_sql(user_id, chunk, now_rfc3339);
+    for chunk in dates.chunks(DIRTY_DAYS_MARK_CHUNK_SIZE) {
+        let (sql, args) = build_mark_dirty_days_sql(user_id, consumer, chunk, now_rfc3339);
         stmts.push(super::prepare_text(db, &sql, &args)?);
     }
-    // One round trip for the whole union. Each statement stays under the
-    // bind limit; the batch is what removes the per-chunk RTT.
+    Ok(stmts)
+}
+
+/// One D1 round trip for `stmts`, checking every result. Empty input is a
+/// no-op (`run_batch` skips the call).
+async fn run_dirty_batch(
+    db: &D1Database,
+    stmts: Vec<D1PreparedStatement>,
+) -> Result<(), RepoError> {
     let results = super::run_batch(db, stmts).await?;
     for result in &results {
         super::result_changes(result)?;
@@ -128,6 +137,11 @@ pub(crate) async fn mark_dirty_for_calendar_event(
 
 /// Marks the union of `spans` dirty for one user (chunked), the shared tail of
 /// every event-write path.
+///
+/// Both consumers are marked in **one** batch: `'digest'` (the `daily_*` day
+/// rollups) and `'distribution'` (per-event refined durations), so an event
+/// write still costs one round trip. The fan-out lives here — not in
+/// [`DigestRepo::mark_dirty`] — so that path stays digest-only.
 pub(crate) async fn mark_dirty_span_union(
     db: &D1Database,
     user_id: &str,
@@ -138,7 +152,15 @@ pub(crate) async fn mark_dirty_span_union(
     if dates.is_empty() {
         return Ok(());
     }
-    mark_dirty_dates(db, user_id, &dates, now_rfc3339).await
+    let mut stmts = dirty_day_statements(db, user_id, DirtyConsumer::Digest, &dates, now_rfc3339)?;
+    stmts.extend(dirty_day_statements(
+        db,
+        user_id,
+        DirtyConsumer::Distribution,
+        &dates,
+        now_rfc3339,
+    )?);
+    run_dirty_batch(db, stmts).await
 }
 
 /// Dirty-marks every local date a **soft-deleted** calendar's living events
@@ -205,55 +227,100 @@ pub(crate) async fn stored_event_span(
 
 #[async_trait::async_trait(?Send)]
 impl DigestRepo for D1DigestRepo {
-    async fn mark_dirty(
+    async fn mark_dirty_days(
         &self,
         user_id: &str,
+        consumer: DirtyConsumer,
         dates: &[String],
         now_rfc3339: &str,
     ) -> Result<(), RepoError> {
         if dates.is_empty() {
             return Ok(());
         }
-        mark_dirty_dates(&self.db, user_id, dates, now_rfc3339).await
+        let stmts = dirty_day_statements(&self.db, user_id, consumer, dates, now_rfc3339)?;
+        run_dirty_batch(&self.db, stmts).await
     }
 
-    async fn list_dirty(&self, user_id: &str, limit: usize) -> Result<Vec<String>, RepoError> {
+    async fn list_dirty_days(
+        &self,
+        user_id: &str,
+        consumer: DirtyConsumer,
+        limit: usize,
+    ) -> Result<Vec<DirtyDay>, RepoError> {
         #[derive(Deserialize)]
-        struct DateRow {
+        struct DirtyRow {
             local_date: String,
+            enqueued_at: String,
         }
         let stmt = self
             .db
-            .prepare(DIGEST_LIST_DIRTY_SQL)
+            .prepare(DIRTY_DAYS_LIST_SQL)
             .bind_refs(&[
                 D1Type::Text(user_id),
+                D1Type::Text(consumer.as_str()),
                 D1Type::Integer(limit.min(i32::MAX as usize) as i32),
             ])
             .map_err(backend)?;
-        let rows: Vec<DateRow> = query_vec(stmt).await?;
-        Ok(rows.into_iter().map(|row| row.local_date).collect())
+        let rows: Vec<DirtyRow> = query_vec(stmt).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| DirtyDay {
+                local_date: row.local_date,
+                enqueued_at: row.enqueued_at,
+            })
+            .collect())
     }
 
-    async fn count_dirty(&self, user_id: &str) -> Result<i64, RepoError> {
+    async fn count_dirty_days(
+        &self,
+        user_id: &str,
+        consumer: DirtyConsumer,
+    ) -> Result<i64, RepoError> {
         #[derive(Deserialize)]
         struct CountRow {
             dirty_days: i64,
         }
         let stmt = self
             .db
-            .prepare(DIGEST_COUNT_DIRTY_SQL)
-            .bind_refs(&[D1Type::Text(user_id)])
+            .prepare(DIRTY_DAYS_COUNT_SQL)
+            .bind_refs(&[D1Type::Text(user_id), D1Type::Text(consumer.as_str())])
             .map_err(backend)?;
         let row: Option<CountRow> = stmt.first::<CountRow>(None).await.map_err(backend)?;
         Ok(row.map(|row| row.dirty_days).unwrap_or(0))
+    }
+
+    async fn clear_dirty_days(
+        &self,
+        user_id: &str,
+        consumer: DirtyConsumer,
+        days: &[DirtyDay],
+    ) -> Result<(), RepoError> {
+        for day in days {
+            let stmt = self
+                .db
+                .prepare(DIRTY_DAYS_CLEAR_SQL)
+                .bind_refs(&[
+                    D1Type::Text(user_id),
+                    D1Type::Text(consumer.as_str()),
+                    D1Type::Text(&day.local_date),
+                    D1Type::Text(&day.enqueued_at),
+                ])
+                .map_err(backend)?;
+            run_stmt(stmt).await?;
+        }
+        Ok(())
     }
 
     async fn clear_dirty(&self, user_id: &str, dates: &[String]) -> Result<(), RepoError> {
         for date in dates {
             let stmt = self
                 .db
-                .prepare(DIGEST_CLEAR_DIRTY_SQL)
-                .bind_refs(&[D1Type::Text(user_id), D1Type::Text(date)])
+                .prepare(DIRTY_DAYS_CLEAR_UNSTAMPED_SQL)
+                .bind_refs(&[
+                    D1Type::Text(user_id),
+                    D1Type::Text(DirtyConsumer::Digest.as_str()),
+                    D1Type::Text(date),
+                ])
                 .map_err(backend)?;
             run_stmt(stmt).await?;
         }
@@ -565,5 +632,46 @@ impl DigestRepo for D1DigestRepo {
             .map_err(backend)?;
         let row: Option<EarliestRow> = stmt.first::<EarliestRow>(None).await.map_err(backend)?;
         Ok(row.and_then(|row| row.earliest_date))
+    }
+
+    async fn latest_event_end_date(&self, user_id: &str) -> Result<Option<String>, RepoError> {
+        #[derive(Deserialize)]
+        struct LatestRow {
+            latest_date: Option<String>,
+        }
+        let stmt = self
+            .db
+            .prepare(DIGEST_LATEST_EVENT_END_DATE_SQL)
+            .bind_refs(&[D1Type::Text(user_id)])
+            .map_err(backend)?;
+        let row: Option<LatestRow> = stmt.first::<LatestRow>(None).await.map_err(backend)?;
+        Ok(row.and_then(|row| row.latest_date))
+    }
+
+    async fn set_event_distributed_durations(
+        &self,
+        updates: &[(String, i64)],
+    ) -> Result<(), RepoError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        // One batch per chunk (<= 50 two-bind UPDATEs), so a whole day's
+        // refined values cost the fewest round trips the bind limit allows.
+        for chunk in updates.chunks(DISTRIBUTION_EVENT_UPDATE_CHUNK_SIZE) {
+            let mut stmts = Vec::with_capacity(chunk.len());
+            for (id, seconds) in chunk {
+                let args = [seconds.to_string(), id.clone()];
+                stmts.push(super::prepare_text(
+                    &self.db,
+                    DISTRIBUTION_EVENT_UPDATE_SQL,
+                    &args,
+                )?);
+            }
+            let results = super::run_batch(&self.db, stmts).await?;
+            for result in &results {
+                super::result_changes(result)?;
+            }
+        }
+        Ok(())
     }
 }

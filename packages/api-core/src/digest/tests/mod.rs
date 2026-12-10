@@ -1614,7 +1614,7 @@ fn a_sleep_duration_revision_names_the_default_in_seconds() {
 fn chunk_sizes_keep_a_bind_of_headroom() {
     // The arithmetic itself is a compile-time guard in `digest::repo`; these
     // pin the numbers the statements were built for.
-    assert_eq!(DIGEST_MARK_DIRTY_CHUNK_SIZE, 33);
+    assert_eq!(DIRTY_DAYS_MARK_CHUNK_SIZE, 24);
     assert_eq!(DIGEST_EVENT_SPANS_MAX_IDS, 99);
 }
 

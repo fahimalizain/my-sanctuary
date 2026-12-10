@@ -18,7 +18,7 @@ use crate::time::{civil_date_in_zone, unix_secs_to_rfc3339};
 
 use super::repo::{dirty_dates_for_span, DigestRepo, JobStatus};
 use super::sleep::{resolve_sleep_category_id, ALGO_VERSION, DEFAULT_SLEEP_SECS};
-use super::{digest_days, shift_date};
+use super::{digest_days, distribute_event_durations, include_event, shift_date, DigestEvent};
 
 /// Days rebuilt per user per tick.
 pub const DIGEST_TICK_BUDGET_DAYS: usize = 7;
@@ -45,6 +45,37 @@ pub const DIGEST_BACKFILL_START_PAD_DAYS: i64 = 1;
 pub const JOB_BACKFILL: &str = "backfill";
 /// `report_job_status.kind` values.
 pub const JOB_RECLASSIFY: &str = "reclassify";
+/// `report_job_status.kind` for the one-time distribution history walk.
+///
+/// Unlike the backfill, this job is a **whole-history** walk: the cursor is the
+/// next civil date whose events still need their
+/// `distributed_duration_seconds` written, and it advances by
+/// [`DISTRIBUTION_TICK_BUDGET_DAYS`] per tick until it passes the user's last
+/// event. It exists so a deploy that adds the feature refines the history a
+/// user already has. Once it finishes, the `dirty_days` rows for the
+/// `'distribution'` consumer keep the values fresh — a dirty day never restarts
+/// the walk.
+pub const JOB_DISTRIBUTE: &str = "distribute";
+/// Distribution days refined per tick.
+///
+/// Also the width of one history-walk chunk: a tick never loads (or writes)
+/// more than this many requested civil dates at once.
+pub const DISTRIBUTION_TICK_BUDGET_DAYS: usize = 7;
+/// Extra days loaded on each side of a distribution window.
+///
+/// Overlap sharing needs every **participating** neighbour that is active on a
+/// target's slices: an event can start before the requested range and end
+/// inside it. The pad is widened again by [`refresh_distribution_window`] when
+/// a participant visibly extends past it, and covers the RFC 3339 text-compare
+/// slack the SQL has.
+pub const DISTRIBUTION_EVENT_WINDOW_PAD_DAYS: i64 = 2;
+/// Cap on one widened distribution window, in civil days.
+///
+/// A single ancient participating event (or a malformed span) must not make one
+/// tick load years of events; when the widened window would pass this, the tick
+/// reports an error and only writes targets that already fit the narrower
+/// window.
+pub const DISTRIBUTION_SPAN_MAX_DAYS: i64 = 400;
 /// `report_job_status.status` values.
 pub const JOB_IDLE: &str = "idle";
 /// `report_job_status.status` values.
@@ -241,6 +272,11 @@ pub async fn run_digest_tick(
 ///    row), so a quiet user's tail is recomputed instead of freezing at the
 ///    last write — today is never cleared, so it is always the newest pending
 ///    day;
+/// 0b. the **distribution pass** refines `distributed_duration_seconds` for
+///    dirty dates and advances the one-time `distribute` history walk. It is
+///    independent of the jobs below — the tick clips its rollups at `now`, but
+///    sharing a span needs no clip — so it runs even while a reclassify or
+///    backfill is mid-flight;
 /// 1. a `running` reclassify spends one batch **first**, and while it is
 ///    unfinished it owns the whole tick: the stamps it writes are what a rollup
 ///    reads, so no day may be rebuilt before the scan is done;
@@ -266,6 +302,18 @@ pub async fn run_digest_tick_user(
             .errors
             .push(format!("digest: mark today dirty failed: {err}"));
     }
+
+    // Distribution is a separate pass: its spans are shared whole (no `now`
+    // clip), future dates are legitimate, and it does not read or write
+    // categories, so it never waits for the jobs below.
+    let distribution_remaining = run_distribution(
+        repo,
+        user_id,
+        DISTRIBUTION_TICK_BUDGET_DAYS,
+        &now_rfc3339,
+        &mut report,
+    )
+    .await;
 
     let backfill = match ensure_backfill_job(repo, user_id, &now_rfc3339).await {
         Ok(job) => job,
@@ -367,7 +415,10 @@ pub async fn run_digest_tick_user(
         .ok()
         .flatten()
         .is_some_and(|row| row.is_running());
-    report.remaining = dirty_left || backfill_still_running || reclassify_still_running;
+    report.remaining = dirty_left
+        || backfill_still_running
+        || reclassify_still_running
+        || distribution_remaining;
     report
 }
 
@@ -404,6 +455,345 @@ async fn mark_today_dirty(
     }
     repo.mark_dirty(user_id, &[today.to_string()], now_rfc3339)
         .await
+}
+
+/// Refines `distributed_duration_seconds`: dirty dates first, then the
+/// one-time `distribute` history walk. Returns `true` when distribution work
+/// remains.
+///
+/// The pass is deliberately a no-op for a user with no distribution work: an
+/// existing tick test (or a quiet user whose events predate the feature) must
+/// not suddenly start the job. It only runs when there is dirty work or a
+/// `running` job — the same "is there anything to do" test the rebuild uses.
+///
+/// The dirty dates are cleared **individually** right after their window was
+/// written, never as the whole job range: an event edit that re-dirties one of
+/// those dates mid-pass must survive to the next tick instead of being wiped by
+/// a range clear. The clear is **stamped** with the `enqueued_at` the listing
+/// returned; the guarded delete drops a day only while its stored stamp is at
+/// or before that one, so a newer re-mark from a concurrent event write is kept.
+async fn run_distribution(
+    repo: &dyn DigestRepo,
+    user_id: &str,
+    budget_days: usize,
+    now_rfc3339: &str,
+    report: &mut DigestTickReport,
+) -> bool {
+    let job = match repo.job_status(user_id, JOB_DISTRIBUTE).await {
+        Ok(job) => job,
+        Err(err) => {
+            report
+                .errors
+                .push(format!("distribution: job status failed: {err}"));
+            return true;
+        }
+    };
+    let dirty = match repo.list_distribution_dirty(user_id, budget_days).await {
+        Ok(days) => days,
+        Err(err) => {
+            report
+                .errors
+                .push(format!("distribution: list dirty failed: {err}"));
+            return true;
+        }
+    };
+    let mut job_running = job.as_ref().is_some_and(JobStatus::is_running);
+    if !job_running && dirty.is_empty() {
+        // No distribution work at all: leave existing users (and their ticks)
+        // exactly as they were before the feature.
+        return false;
+    }
+
+    // A user with history but no `distribute` row gets the walk queued by the
+    // first dirty day. `earliest_event_date` is the same floor the backfill
+    // uses; no event at all means there is nothing to walk.
+    if job.is_none() && !dirty.is_empty() {
+        match repo.earliest_event_date(user_id).await {
+            Ok(Some(_)) => {
+                if let Err(err) = repo
+                    .upsert_job_status(user_id, JOB_DISTRIBUTE, JOB_RUNNING, "", now_rfc3339)
+                    .await
+                {
+                    report
+                        .errors
+                        .push(format!("distribution: job start failed: {err}"));
+                    return true;
+                }
+                // The row now exists with an empty cursor: the walk below starts
+                // from the earliest event.
+                job_running = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                report
+                    .errors
+                    .push(format!("distribution: job floor failed: {err}"));
+                return true;
+            }
+        }
+    }
+
+    for day in &dirty {
+        let date = day.local_date.as_str();
+        match refresh_distribution_window(repo, user_id, date, date, report).await {
+            Ok(()) => {
+                // Stamped clear (the concurrency guard): the repo only deletes
+                // the day while its stored `enqueued_at` is at or before the
+                // stamp this listing returned, so a re-mark that landed while
+                // the window was being refined survives to the next tick.
+                if let Err(err) = repo
+                    .clear_distribution_dirty(user_id, std::slice::from_ref(day))
+                    .await
+                {
+                    report
+                        .errors
+                        .push(format!("distribution: clear dirty failed: {err}"));
+                    return true;
+                }
+            }
+            Err(err) => {
+                report.errors.push(format!("distribution: {err}"));
+                return true;
+            }
+        }
+    }
+
+    if job_running {
+        advance_distribution_job(repo, user_id, job.as_ref(), budget_days, now_rfc3339, report)
+            .await;
+    }
+
+    // Recompute from the DB: a branch above may have finished the job or left
+    // a dirty day behind. On an error, assume more work (the caller re-enqueues).
+    let dirty_left = match repo.count_distribution_dirty(user_id).await {
+        Ok(count) => count > 0,
+        Err(_) => true,
+    };
+    let job_left = match repo.job_status(user_id, JOB_DISTRIBUTE).await {
+        Ok(row) => row.is_some_and(|row| row.is_running()),
+        Err(_) => true,
+    };
+    dirty_left || job_left
+}
+
+/// One tick's slice of the `distribute` history walk.
+///
+/// The cursor is the next civil date to refine. A chunk is at most
+/// `budget_days` dates, clipped at the last event's end date; reaching that
+/// horizon finishes the job. Advancing past the chunk (instead of clearing the
+/// whole range) keeps a concurrent edit's dirty row safe.
+async fn advance_distribution_job(
+    repo: &dyn DigestRepo,
+    user_id: &str,
+    job: Option<&JobStatus>,
+    budget_days: usize,
+    now_rfc3339: &str,
+    report: &mut DigestTickReport,
+) {
+    let cursor = job.map(|row| row.cursor.as_str()).unwrap_or("");
+    let start = if cursor.is_empty() {
+        match repo.earliest_event_date(user_id).await {
+            Ok(Some(date)) => date,
+            Ok(None) => {
+                finish_job(repo, user_id, JOB_DISTRIBUTE, now_rfc3339, report).await;
+                return;
+            }
+            Err(err) => {
+                report
+                    .errors
+                    .push(format!("distribution: job floor failed: {err}"));
+                return;
+            }
+        }
+    } else {
+        cursor.to_string()
+    };
+    let ceiling = match repo.latest_event_end_date(user_id).await {
+        Ok(Some(ceiling)) if start.as_str() <= ceiling.as_str() => ceiling,
+        Ok(_) => {
+            // No living event, or the cursor already passed the last one.
+            finish_job(repo, user_id, JOB_DISTRIBUTE, now_rfc3339, report).await;
+            return;
+        }
+        Err(err) => {
+            report
+                .errors
+                .push(format!("distribution: job horizon failed: {err}"));
+            return;
+        }
+    };
+    let end = match shift_date(&start, budget_days.max(1) as i64 - 1) {
+        Some(candidate) if candidate.as_str() < ceiling.as_str() => candidate,
+        Some(_) => ceiling.clone(),
+        None => {
+            finish_job(repo, user_id, JOB_DISTRIBUTE, now_rfc3339, report).await;
+            return;
+        }
+    };
+    if let Err(err) = refresh_distribution_window(repo, user_id, &start, &end, report).await {
+        report.errors.push(format!("distribution: {err}"));
+        return;
+    }
+    if end.as_str() >= ceiling.as_str() {
+        finish_job(repo, user_id, JOB_DISTRIBUTE, now_rfc3339, report).await;
+        return;
+    }
+    let Some(next) = shift_date(&end, 1) else {
+        finish_job(repo, user_id, JOB_DISTRIBUTE, now_rfc3339, report).await;
+        return;
+    };
+    if let Err(err) = repo
+        .upsert_job_status(user_id, JOB_DISTRIBUTE, JOB_RUNNING, &next, now_rfc3339)
+        .await
+    {
+        report
+            .errors
+            .push(format!("distribution: job advance failed: {err}"));
+    }
+}
+
+/// Refines the distributed durations of the living events touching
+/// `[from_date, to_date]`.
+///
+/// Overlap sharing needs a fully loaded neighbourhood **only for participants**
+/// (events [`include_event`] accepts). The load window starts padded by
+/// [`DISTRIBUTION_EVENT_WINDOW_PAD_DAYS`] on each side of the requested range
+/// and is widened until every participating **target** (plus that same pad)
+/// fits inside it. The pad matters because the SQL compares RFC 3339 **date
+/// text**: a neighbour with a different UTC offset can sit one calendar date
+/// away from the instant that overlaps the target. A long participant's whole
+/// span joins the pool, while the padding itself is never written.
+///
+/// A non-participating target (all-day, cancelled, recurring master, other
+/// event type, …) is credited `0` by the digest and needs no neighbour, so it
+/// drives neither the widening nor the [`DISTRIBUTION_SPAN_MAX_DAYS`] cap: an
+/// excluded target that overlaps the requested range is written as `0` from the
+/// initially loaded window without a coverage check.
+///
+/// A window that would pass [`DISTRIBUTION_SPAN_MAX_DAYS`] is reported and left
+/// as is: targets that fit the narrower window are still correct (every event
+/// active on their slices intersects it). An over-long target is skipped and
+/// keeps whatever value it already had (usually `NULL`, since it was never
+/// written); the next event write on its dates retries it. The pass does not
+/// clear a day it could not fully refine as a loop guard.
+async fn refresh_distribution_window(
+    repo: &dyn DigestRepo,
+    user_id: &str,
+    from_date: &str,
+    to_date: &str,
+    report: &mut DigestTickReport,
+) -> Result<(), RepoError> {
+    let mut window_from = shift_date(from_date, -DISTRIBUTION_EVENT_WINDOW_PAD_DAYS)
+        .unwrap_or_else(|| from_date.to_string());
+    let mut window_to = shift_date(to_date, DISTRIBUTION_EVENT_WINDOW_PAD_DAYS)
+        .unwrap_or_else(|| to_date.to_string());
+
+    let events = loop {
+        let events = repo
+            .load_events_touching(user_id, &window_from, &window_to)
+            .await?;
+        let mut new_from = window_from.clone();
+        let mut new_to = window_to.clone();
+        for event in &events {
+            if event.deleted {
+                continue;
+            }
+            let Some((start, end)) = event_date_range(event) else {
+                continue;
+            };
+            if !dates_overlap(start, end, from_date, to_date) {
+                continue;
+            }
+            // Only a participant can take time from a target's slices, so only
+            // a participant's span needs to be loaded whole. An excluded target
+            // is credited 0 regardless of its neighbours.
+            if !include_event(event) {
+                continue;
+            }
+            // A target is fully loaded only when its whole span **plus the
+            // pad** is inside the window: the SQL's date-text compare means a
+            // neighbour can be one calendar date away from the instant that
+            // overlaps it when the two rows use different UTC offsets.
+            if let Some(padded) = shift_date(start, -DISTRIBUTION_EVENT_WINDOW_PAD_DAYS) {
+                if padded < new_from {
+                    new_from = padded;
+                }
+            }
+            if let Some(padded) = shift_date(end, DISTRIBUTION_EVENT_WINDOW_PAD_DAYS) {
+                if padded > new_to {
+                    new_to = padded;
+                }
+            }
+        }
+        if new_from == window_from && new_to == window_to {
+            break events;
+        }
+        let exceeds = match shift_date(&new_from, DISTRIBUTION_SPAN_MAX_DAYS) {
+            Some(limit) => new_to.as_str() > limit.as_str(),
+            None => true,
+        };
+        if exceeds {
+            report.errors.push(format!(
+                "distribution: window for {from_date}..{to_date} exceeds {DISTRIBUTION_SPAN_MAX_DAYS} days"
+            ));
+            break events;
+        }
+        window_from = new_from;
+        window_to = new_to;
+    };
+
+    let values = distribute_event_durations(&events);
+    let mut updates: Vec<(String, i64)> = Vec::new();
+    for event in &events {
+        if event.deleted {
+            continue;
+        }
+        let Some((start, end)) = event_date_range(event) else {
+            continue;
+        };
+        if !dates_overlap(start, end, from_date, to_date) {
+            continue;
+        }
+        if include_event(event) {
+            // Only a participant whose span **and pad** the final window covers
+            // may be written: a partially loaded one may be missing a
+            // neighbour's share (the SQL's date-text compare can hide a
+            // mixed-offset neighbour one calendar date further out).
+            let Some(padded_start) = shift_date(start, -DISTRIBUTION_EVENT_WINDOW_PAD_DAYS) else {
+                continue;
+            };
+            let Some(padded_end) = shift_date(end, DISTRIBUTION_EVENT_WINDOW_PAD_DAYS) else {
+                continue;
+            };
+            if padded_start < window_from || padded_end > window_to {
+                continue;
+            }
+        }
+        let Some(value) = values.get(&event.id) else {
+            continue;
+        };
+        if event.distributed_duration_seconds != Some(*value) {
+            updates.push((event.id.clone(), *value));
+        }
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    repo.set_event_distributed_durations(&updates).await
+}
+
+/// The civil dates an event starts and ends on, read from the RFC 3339 text the
+/// SQL compares the same way. `None` when either stamp is too short/malformed.
+fn event_date_range(event: &DigestEvent) -> Option<(&str, &str)> {
+    let start = event.start_rfc3339.get(0..10)?;
+    let end = event.end_rfc3339.get(0..10)?;
+    Some((start, end))
+}
+
+/// Date-string overlap, mirroring the SQL's `start_date <= to && end_date >=
+/// from`.
+fn dates_overlap(start: &str, end: &str, from: &str, to: &str) -> bool {
+    start <= to && end >= from
 }
 
 #[allow(clippy::too_many_arguments)]

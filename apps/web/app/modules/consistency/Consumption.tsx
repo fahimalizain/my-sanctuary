@@ -1,6 +1,9 @@
 // "Consumption" (reports slice 3): the fixed 14-day table of platforms by
-// gross logged time, above The Record. Descriptive only — no targets, no
-// red/green on the numbers, and the group column reads as words.
+// overlap-shared time, above The Record. Each event is credited with the
+// digest's distributed duration, so overlapping blocks share instead of
+// double-counting (a `None` value falls back to the raw span server-side).
+// Descriptive only — no targets, no red/green on the numbers, and the group
+// column reads as words.
 //
 // Unlike The Record the section starts open, so it owns its `open` state
 // (The Record only listens to `onToggle`). It fetches once opened and never
@@ -42,7 +45,7 @@ export function Consumption() {
           Consumption
         </span>
         <span className="ml-2 text-sm text-muted-foreground">
-          Last 14 days, as logged.
+          Last 14 days, overlap-shared.
         </span>
       </summary>
 

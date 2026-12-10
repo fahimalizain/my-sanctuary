@@ -1145,9 +1145,9 @@ fn d1_users_with_work_orders_by_the_oldest_dirty_stamp() {
         let conn = h.db.lock().unwrap();
         seed_user_token_calendar(&conn, SeedOpts::default()).expect("seed");
         conn.execute(
-            "INSERT INTO dirty_local_days (user_id, local_date, enqueued_at) VALUES
-             ('u-1', '2026-09-01', '2026-09-01T00:00:00Z'),
-             ('u-2', '2026-09-02', '2026-09-02T00:00:00Z')",
+            "INSERT INTO dirty_days (user_id, consumer, local_date, enqueued_at) VALUES
+             ('u-1', 'digest', '2026-09-01', '2026-09-01T00:00:00Z'),
+             ('u-2', 'digest', '2026-09-02', '2026-09-02T00:00:00Z')",
             [],
         )
         .expect("dirty rows");
@@ -1172,8 +1172,8 @@ fn d1_users_with_work_orders_by_the_oldest_dirty_stamp() {
     {
         let conn = h.db.lock().unwrap();
         conn.execute(
-            "UPDATE dirty_local_days SET enqueued_at = '2026-09-03T00:00:00Z'
-             WHERE user_id = 'u-1'",
+            "UPDATE dirty_days SET enqueued_at = '2026-09-03T00:00:00Z'
+             WHERE user_id = 'u-1' AND consumer = 'digest'",
             [],
         )
         .expect("restamp");
@@ -1359,8 +1359,9 @@ fn d1_digest_replace_day_and_dirty_mark_round_trip() {
     }
     let digest = h.digest();
 
-    // An event upsert dirties its local dates and their ±1 sleep neighbours,
-    // without the caller ever touching `dirty_local_days`.
+    // An event upsert dirties its local dates and their ±1 sleep neighbours in
+    // `dirty_days` (the `'digest'` consumer), without the caller ever touching
+    // the table.
     let mut event = sample_new_event("g-digest", "Deep Work");
     event.start_time = "2026-08-18T09:00:00Z".to_string();
     event.end_time = "2026-08-18T10:00:00Z".to_string();
@@ -1538,6 +1539,132 @@ fn d1_digest_replace_day_and_dirty_mark_round_trip() {
         pollster::block_on(digest.has_stale_meta("u-1", api_core::ALGO_VERSION + 1))
             .expect("stale")
     );
+}
+
+/// The distribution column and queue against the real schema: an event upsert
+/// fans out to both dirty consumers, the refined value writes/loads, and a
+/// cache re-upsert keeps it (the upsert never writes the digest-owned column).
+#[test]
+fn d1_event_distribution_round_trip_and_preserve_on_upsert() {
+    let h = open_harness().expect("harness");
+    {
+        let conn = h.db.lock().unwrap();
+        seed_user_token_calendar(&conn, SeedOpts::default()).expect("seed");
+    }
+    let digest = h.digest();
+
+    let mut event = sample_new_event("g-duration", "Deep Work");
+    event.start_time = "2026-08-18T09:00:00Z".to_string();
+    event.end_time = "2026-08-18T10:00:00Z".to_string();
+    event.is_self_organized = true;
+    event.event_type = "default".to_string();
+    let id = pollster::block_on(h.events.upsert(event, NOW_RFC)).expect("upsert");
+
+    // The event-write fan-out marks the same span dates for both consumers.
+    let digest_dirty = pollster::block_on(digest.list_dirty("u-1", 10)).expect("digest dirty");
+    let distribution_dirty = pollster::block_on(digest.list_distribution_dirty("u-1", 10))
+        .expect("distribution dirty");
+    assert!(digest_dirty.contains(&"2026-08-18".to_string()));
+    let distribution_dates: Vec<String> = distribution_dirty
+        .iter()
+        .map(|day| day.local_date.clone())
+        .collect();
+    assert_eq!(
+        distribution_dates, digest_dirty,
+        "the same span dates feed both consumers"
+    );
+    assert_eq!(
+        pollster::block_on(digest.latest_event_end_date("u-1")).expect("latest end"),
+        Some("2026-08-18".to_string())
+    );
+
+    // The refined value writes and loads back from the real projection.
+    pollster::block_on(digest.set_event_distributed_durations(&[(id.clone(), 1800)]))
+        .expect("set distributed duration");
+    let loaded = pollster::block_on(digest.load_events_touching("u-1", "2026-08-18", "2026-08-18"))
+        .expect("load");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].distributed_duration_seconds, Some(1800));
+
+    // A cache re-upsert updates Google-owned fields but must not reset the
+    // digest-owned value.
+    let mut again = sample_new_event("g-duration", "Deep Work retitled");
+    again.start_time = "2026-08-18T09:00:00Z".to_string();
+    again.end_time = "2026-08-18T10:00:00Z".to_string();
+    again.is_self_organized = true;
+    again.event_type = "default".to_string();
+    pollster::block_on(h.events.upsert(again, NOW_RFC)).expect("re-upsert");
+    let reloaded =
+        pollster::block_on(digest.load_events_touching("u-1", "2026-08-18", "2026-08-18"))
+            .expect("reload");
+    assert_eq!(
+        reloaded[0].distributed_duration_seconds,
+        Some(1800),
+        "the cache upsert must never write the digest-owned column"
+    );
+
+    // List/count/clear round-trip, then prove a distribution-only user is
+    // picked up by the shared work-order query.
+    pollster::block_on(digest.clear_distribution_dirty("u-1", &distribution_dirty))
+        .expect("clear distribution");
+    pollster::block_on(digest.clear_dirty("u-1", &digest_dirty)).expect("clear digest");
+    pollster::block_on(digest.mark_distribution_dirty(
+        "u-1",
+        &["2026-08-20".to_string(), "2026-08-21".to_string()],
+        NOW_RFC,
+    ))
+    .expect("mark distribution");
+    let listed = pollster::block_on(digest.list_distribution_dirty("u-1", 10)).expect("list");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|day| day.local_date.as_str())
+            .collect::<Vec<_>>(),
+        vec!["2026-08-20", "2026-08-21"]
+    );
+    assert!(listed.iter().all(|day| day.enqueued_at == NOW_RFC));
+    assert_eq!(
+        pollster::block_on(digest.count_distribution_dirty("u-1")).expect("count"),
+        2
+    );
+    assert!(
+        pollster::block_on(digest.list_dirty("u-1", 10))
+            .expect("digest dirty")
+            .is_empty(),
+        "distribution marks stay out of the digest consumer"
+    );
+
+    // Concurrency guard: a re-mark that lands while this batch is in flight
+    // (a later `enqueued_at`) must survive the stale clear.
+    let later = "2023-11-14T23:00:00Z";
+    pollster::block_on(digest.mark_distribution_dirty(
+        "u-1",
+        &["2026-08-20".to_string()],
+        later,
+    ))
+    .expect("re-mark");
+    pollster::block_on(digest.clear_distribution_dirty("u-1", &listed)).expect("stale clear");
+    let relisted = pollster::block_on(digest.list_distribution_dirty("u-1", 10)).expect("list");
+    assert_eq!(
+        relisted
+            .iter()
+            .map(|day| day.local_date.as_str())
+            .collect::<Vec<_>>(),
+        vec!["2026-08-20"],
+        "the re-marked day survives a clear fenced on the older stamp"
+    );
+    assert_eq!(relisted[0].enqueued_at, later);
+    assert_eq!(
+        pollster::block_on(digest.users_with_work(5)).expect("work"),
+        vec!["u-1".to_string()],
+        "a distribution-only dirty day is real work"
+    );
+
+    // Clearing with the stamp that was actually listed removes it.
+    pollster::block_on(digest.clear_distribution_dirty("u-1", &relisted)).expect("fresh clear");
+    assert!(pollster::block_on(digest.list_distribution_dirty("u-1", 10))
+        .expect("list")
+        .is_empty());
 }
 
 #[test]
