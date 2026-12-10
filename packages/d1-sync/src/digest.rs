@@ -8,17 +8,18 @@
 
 use api_core::digest::repo::{
     build_digest_category_insert_sql, build_digest_hour_insert_sql,
-    build_digest_night_insert_sql, build_mark_dirty_sql, DigestRepo, EventSpan, EventSpanRow,
-    JobStatus, ReclassifyRow, NightInsert, DIGEST_CATEGORY_INSERT_CHUNK_SIZE,
-    DIGEST_CLEAR_DIRTY_SQL, DIGEST_COUNT_DIRTY_SQL, DIGEST_DELETE_CATEGORY_SQL,
-    DIGEST_DELETE_HOURS_SQL, DIGEST_DELETE_NIGHTS_SQL, DIGEST_EARLIEST_EVENT_DATE_SQL,
-    DIGEST_EVENT_SPAN_SQL, DIGEST_HAS_META_SQL, DIGEST_HAS_STALE_META_SQL,
-    DIGEST_HAS_UNSTAMPED_SQL, DIGEST_JOB_STATUS_SQL, DIGEST_LATEST_TIME_ZONE_SQL,
-    DIGEST_LATEST_ZONE_BEFORE_SQL,
-    DIGEST_LIST_DIRTY_SQL, DIGEST_LOAD_EVENTS_SQL, DIGEST_MARK_DIRTY_CHUNK_SIZE,
-    DIGEST_NIGHT_INSERT_CHUNK_SIZE, DIGEST_PRIMARY_TIME_ZONE_SQL, DIGEST_RECLASSIFY_BATCH_SQL,
-    DIGEST_SET_CATEGORY_SQL, DIGEST_SLEEP_TARGET_PARAMS_SQL, DIGEST_UNSTAMPED_BATCH_SQL,
-    DIGEST_UPSERT_JOB_STATUS_SQL, DIGEST_UPSERT_META_SQL, DIGEST_USERS_WITH_WORK_SQL,
+    build_digest_night_insert_sql, build_mark_dirty_days_sql, DigestRepo, DirtyConsumer, DirtyDay,
+    EventSpan, EventSpanRow, JobStatus, NightInsert, ReclassifyRow,
+    DIGEST_CATEGORY_INSERT_CHUNK_SIZE, DIGEST_DELETE_CATEGORY_SQL, DIGEST_DELETE_HOURS_SQL,
+    DIGEST_DELETE_NIGHTS_SQL, DIGEST_EARLIEST_EVENT_DATE_SQL, DIGEST_EVENT_SPAN_SQL,
+    DIGEST_HAS_META_SQL, DIGEST_HAS_STALE_META_SQL, DIGEST_HAS_UNSTAMPED_SQL, DIGEST_JOB_STATUS_SQL,
+    DIGEST_LATEST_EVENT_END_DATE_SQL, DIGEST_LATEST_TIME_ZONE_SQL, DIGEST_LATEST_ZONE_BEFORE_SQL,
+    DIGEST_LOAD_EVENTS_SQL, DIGEST_NIGHT_INSERT_CHUNK_SIZE, DIGEST_PRIMARY_TIME_ZONE_SQL,
+    DIGEST_RECLASSIFY_BATCH_SQL, DIGEST_SET_CATEGORY_SQL, DIGEST_SLEEP_TARGET_PARAMS_SQL,
+    DIGEST_UNSTAMPED_BATCH_SQL, DIGEST_UPSERT_JOB_STATUS_SQL, DIGEST_UPSERT_META_SQL,
+    DIGEST_USERS_WITH_WORK_SQL, DIRTY_DAYS_CLEAR_SQL, DIRTY_DAYS_CLEAR_UNSTAMPED_SQL,
+    DIRTY_DAYS_COUNT_SQL, DIRTY_DAYS_LIST_SQL, DIRTY_DAYS_MARK_CHUNK_SIZE,
+    DISTRIBUTION_EVENT_UPDATE_SQL,
 };
 use api_core::digest::{sleep_target_secs_from_params, DayDigest};
 use api_core::repo::RepoError;
@@ -29,7 +30,8 @@ use crate::repos::lock;
 use crate::{exec, query_one, query_vec, Db};
 
 /// `daily_meta` / `daily_category_minutes` / `daily_hour_seconds` /
-/// `sleep_nights` / `dirty_local_days` / `report_job_status` persistence.
+/// `sleep_nights` / `dirty_days` (both consumers) / `report_job_status`
+/// persistence.
 pub struct SqliteDigestRepo {
     db: Db,
 }
@@ -76,9 +78,29 @@ pub fn event_span(
     query_one(conn, DIGEST_EVENT_SPAN_SQL, &[&calendar_id, &google_event_id])
 }
 
+/// Marks `dates` dirty for one consumer, chunked under D1's 100-bind limit —
+/// one statement per chunk.
+fn mark_consumer_dates(
+    conn: &Connection,
+    user_id: &str,
+    consumer: DirtyConsumer,
+    dates: &[String],
+    now_rfc3339: &str,
+) -> Result<(), RepoError> {
+    for chunk in dates.chunks(DIRTY_DAYS_MARK_CHUNK_SIZE) {
+        let (sql, args) = build_mark_dirty_days_sql(user_id, consumer, chunk, now_rfc3339);
+        run_args(conn, &sql, &args)?;
+    }
+    Ok(())
+}
+
 /// Best-effort dirty marking shared by the SQLite calendar-event writes: the
 /// union of the stored and incoming spans, plus their ±1 calendar-day sleep
 /// neighbours.
+///
+/// Both consumers are marked: `'digest'` (the `daily_*` day rollups) and
+/// `'distribution'` (per-event refined durations). The fan-out lives here — not
+/// in [`mark_dirty_dates`] — so [`DigestRepo::mark_dirty`] stays digest-only.
 ///
 /// The error is deliberately swallowed by the callers — the Google cache is
 /// the source of truth and a calendar-event write must never fail over a
@@ -93,23 +115,25 @@ pub fn mark_dirty_spans(
     if dates.is_empty() {
         return Ok(());
     }
-    mark_dirty_dates(conn, user_id, &dates, now_rfc3339)
+    mark_consumer_dates(conn, user_id, DirtyConsumer::Digest, &dates, now_rfc3339)?;
+    mark_consumer_dates(
+        conn,
+        user_id,
+        DirtyConsumer::Distribution,
+        &dates,
+        now_rfc3339,
+    )
 }
 
-/// Marks `dates` dirty in chunks under D1's 100-bind limit — one statement per
-/// chunk, so a whole batch's union costs the fewest round trips the limit
-/// allows.
+/// Marks `dates` digest-dirty (the day-rollup queue), chunked under D1's
+/// 100-bind limit.
 pub fn mark_dirty_dates(
     conn: &Connection,
     user_id: &str,
     dates: &[String],
     now_rfc3339: &str,
 ) -> Result<(), RepoError> {
-    for chunk in dates.chunks(DIGEST_MARK_DIRTY_CHUNK_SIZE) {
-        let (sql, args) = build_mark_dirty_sql(user_id, chunk, now_rfc3339);
-        run_args(conn, &sql, &args)?;
-    }
-    Ok(())
+    mark_consumer_dates(conn, user_id, DirtyConsumer::Digest, dates, now_rfc3339)
 }
 
 /// Dirty-marks every local date a **soft-deleted** calendar's living events
@@ -138,9 +162,10 @@ pub fn mark_dirty_for_deleted_calendar(
 
 #[async_trait::async_trait(?Send)]
 impl DigestRepo for SqliteDigestRepo {
-    async fn mark_dirty(
+    async fn mark_dirty_days(
         &self,
         user_id: &str,
+        consumer: DirtyConsumer,
         dates: &[String],
         now_rfc3339: &str,
     ) -> Result<(), RepoError> {
@@ -148,29 +173,69 @@ impl DigestRepo for SqliteDigestRepo {
             return Ok(());
         }
         let conn = lock(&self.db)?;
-        mark_dirty_dates(&conn, user_id, dates, now_rfc3339)
+        mark_consumer_dates(&conn, user_id, consumer, dates, now_rfc3339)
     }
 
-    async fn list_dirty(&self, user_id: &str, limit: usize) -> Result<Vec<String>, RepoError> {
+    async fn list_dirty_days(
+        &self,
+        user_id: &str,
+        consumer: DirtyConsumer,
+        limit: usize,
+    ) -> Result<Vec<DirtyDay>, RepoError> {
         #[derive(Deserialize)]
-        struct DateRow {
+        struct DirtyRow {
             local_date: String,
+            enqueued_at: String,
         }
         let conn = lock(&self.db)?;
         let limit = limit as i64;
-        let rows: Vec<DateRow> = query_vec(&conn, DIGEST_LIST_DIRTY_SQL, &[&user_id, &limit])?;
-        Ok(rows.into_iter().map(|row| row.local_date).collect())
+        let consumer = consumer.as_str();
+        let rows: Vec<DirtyRow> =
+            query_vec(&conn, DIRTY_DAYS_LIST_SQL, &[&user_id, &consumer, &limit])?;
+        Ok(rows
+            .into_iter()
+            .map(|row| DirtyDay {
+                local_date: row.local_date,
+                enqueued_at: row.enqueued_at,
+            })
+            .collect())
     }
 
-    async fn count_dirty(&self, user_id: &str) -> Result<i64, RepoError> {
+    async fn count_dirty_days(
+        &self,
+        user_id: &str,
+        consumer: DirtyConsumer,
+    ) -> Result<i64, RepoError> {
         #[derive(Deserialize)]
         struct CountRow {
             dirty_days: i64,
         }
         let conn = lock(&self.db)?;
+        let consumer = consumer.as_str();
         let row: Option<CountRow> =
-            query_one(&conn, DIGEST_COUNT_DIRTY_SQL, &[&user_id])?;
+            query_one(&conn, DIRTY_DAYS_COUNT_SQL, &[&user_id, &consumer])?;
         Ok(row.map(|row| row.dirty_days).unwrap_or(0))
+    }
+
+    async fn clear_dirty_days(
+        &self,
+        user_id: &str,
+        consumer: DirtyConsumer,
+        days: &[DirtyDay],
+    ) -> Result<(), RepoError> {
+        if days.is_empty() {
+            return Ok(());
+        }
+        let conn = lock(&self.db)?;
+        let consumer = consumer.as_str();
+        for day in days {
+            exec(
+                &conn,
+                DIRTY_DAYS_CLEAR_SQL,
+                &[&user_id, &consumer, &day.local_date, &day.enqueued_at],
+            )?;
+        }
+        Ok(())
     }
 
     async fn clear_dirty(&self, user_id: &str, dates: &[String]) -> Result<(), RepoError> {
@@ -178,8 +243,13 @@ impl DigestRepo for SqliteDigestRepo {
             return Ok(());
         }
         let conn = lock(&self.db)?;
+        let consumer = DirtyConsumer::Digest.as_str();
         for date in dates {
-            exec(&conn, DIGEST_CLEAR_DIRTY_SQL, &[&user_id, date])?;
+            exec(
+                &conn,
+                DIRTY_DAYS_CLEAR_UNSTAMPED_SQL,
+                &[&user_id, &consumer, date],
+            )?;
         }
         Ok(())
     }
@@ -419,6 +489,34 @@ impl DigestRepo for SqliteDigestRepo {
         let row: Option<EarliestRow> =
             query_one(&conn, DIGEST_EARLIEST_EVENT_DATE_SQL, &[&user_id])?;
         Ok(row.and_then(|row| row.earliest_date))
+    }
+
+    async fn latest_event_end_date(&self, user_id: &str) -> Result<Option<String>, RepoError> {
+        #[derive(Deserialize)]
+        struct LatestRow {
+            latest_date: Option<String>,
+        }
+        let conn = lock(&self.db)?;
+        let row: Option<LatestRow> =
+            query_one(&conn, DIGEST_LATEST_EVENT_END_DATE_SQL, &[&user_id])?;
+        Ok(row.and_then(|row| row.latest_date))
+    }
+
+    async fn set_event_distributed_durations(
+        &self,
+        updates: &[(String, i64)],
+    ) -> Result<(), RepoError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let conn = lock(&self.db)?;
+        for (id, seconds) in updates {
+            // Bind the integer as an integer (not a string), and keep the two
+            // heterogeneous values in one trait-object slice for `exec`.
+            let params: [&dyn rusqlite::types::ToSql; 2] = [seconds, id];
+            exec(&conn, DISTRIBUTION_EVENT_UPDATE_SQL, &params)?;
+        }
+        Ok(())
     }
 }
 

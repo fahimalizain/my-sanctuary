@@ -99,7 +99,8 @@ pub use config::{
 };
 pub use digest::{
     bed_minutes_past_noon, digest_days, digest_status, dirty_dates_for_span, dirty_dates_for_spans,
-    effective_zone_name, ensure_backfill_job, include_event, marker_kind, normalized_zone_name,
+    distribute_event_durations, effective_zone_name, ensure_backfill_job, include_event,
+    marker_kind, normalized_zone_name,
     resolve_sleep_category_id, run_digest_tick, run_digest_tick_user, shift_date,
     untracked_seconds, wake_minutes_past_midnight, BackfillJob, CategorySeconds, DayAnchors,
     DayDigest, DigestEvent, DigestEventRow, DigestJobKind, DigestQueueMessage, DigestRepo,

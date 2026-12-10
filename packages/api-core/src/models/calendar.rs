@@ -176,6 +176,10 @@ pub struct StandaloneCalendarSeed {
 /// - Identity columns (`ical_uid`, `sequence`, `status`, `recurring_event_id`,
 ///   `original_start`, `start_time_zone`, `end_time_zone`, `is_all_day`,
 ///   `raw_json`) are Google-owned; a merge may overwrite them.
+/// - [`CalendarEvent::distributed_duration_seconds`] is app-owned and
+///   digest-derived: the cache INSERT leaves it `NULL` and the upsert's SET
+///   list never mentions it, so an `ON CONFLICT` preserves the refined value.
+///   `None` means "not computed yet" — readers fall back to the raw span.
 /// - [`CalendarEvent::raw_json`] is the Google payload for later schema
 ///   migrations; it is `skip_serializing` so the HTTP envelope never leaks it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +248,14 @@ pub struct CalendarEvent {
     /// `fromGmail`); `""` = unknown (legacy rows).
     #[serde(default, deserialize_with = "de_empty_string")]
     pub event_type: String,
+    /// App-owned, digest-derived duration in whole seconds **after fair
+    /// overlap sharing**. `None` = not computed yet: the cache INSERT leaves
+    /// the column `NULL` and the upsert never writes it, so `ON CONFLICT`
+    /// preserves the digest-refined value. Readers fall back to the raw
+    /// `start_time`/`end_time` span while this is `None`. The storage column
+    /// name matches the field.
+    #[serde(default)]
+    pub distributed_duration_seconds: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
     /// Soft-delete marker; reads filter on `deleted_at IS NULL`.
@@ -590,6 +602,7 @@ mod tests {
             category_id: Some("cat-work".to_string()),
             is_self_organized: true,
             event_type: "default".to_string(),
+            distributed_duration_seconds: Some(1800),
             created_at: "2026-08-17T12:00:00Z".to_string(),
             updated_at: "2026-08-17T12:00:00Z".to_string(),
             deleted_at: None,
@@ -616,6 +629,10 @@ mod tests {
         );
         assert_eq!(value["is_self_organized"], true);
         assert_eq!(value["event_type"], "default");
+        assert_eq!(
+            value["distributed_duration_seconds"], 1800,
+            "the digest-derived duration is part of the payload"
+        );
         assert!(
             value.get("raw_json").is_none(),
             "raw_json must never serialize onto the HTTP envelope: {value}"
@@ -649,6 +666,7 @@ mod tests {
             category_id: None,
             is_self_organized: false,
             event_type: String::new(),
+            distributed_duration_seconds: None,
             created_at: "2026-08-17T12:00:00Z".to_string(),
             updated_at: "2026-08-17T12:00:00Z".to_string(),
             deleted_at: None,
@@ -716,6 +734,10 @@ mod tests {
             "absent organizer flag defaults to organized (schema default 1)"
         );
         assert_eq!(event.event_type, "", "absent eventType reads as unknown");
+        assert_eq!(
+            event.distributed_duration_seconds, None,
+            "absent digest column reads as not-computed-yet"
+        );
     }
 
     #[test]

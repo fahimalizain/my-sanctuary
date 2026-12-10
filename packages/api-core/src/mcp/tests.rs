@@ -1190,6 +1190,7 @@ fn rest_event(index: usize) -> Value {
         "category_id": null,
         "is_self_organized": true,
         "event_type": "default",
+        "distributed_duration_seconds": 1800,
         "created_at": "2026-01-01T00:00:00Z",
         "updated_at": "2026-01-01T00:00:00Z",
         "deleted_at": null,
@@ -1645,6 +1646,7 @@ fn project_events_drops_the_sync_envelope_and_caps_at_100() {
     assert_eq!(first["color"], json!("#445566"));
     assert_eq!(first["start_time_zone"], json!("UTC"));
     assert_eq!(first["is_all_day"], json!(false));
+    assert_eq!(first["distributed_duration_seconds"], json!(1800));
     assert!(first.get("description").is_none());
     assert!(first.get("google_event_id").is_none());
     assert_eq!(
@@ -1653,6 +1655,7 @@ fn project_events_drops_the_sync_envelope_and_caps_at_100() {
             "calendar_id",
             "category_id",
             "color",
+            "distributed_duration_seconds",
             "end_time",
             "id",
             "is_all_day",
@@ -1681,6 +1684,24 @@ fn project_events_nulls_a_blank_or_missing_category_id() {
         assert_eq!(rows[index]["category_id"], Value::Null, "row {index}");
     }
     assert_eq!(rows[2]["category_id"], json!("cat1"));
+}
+
+#[test]
+fn project_events_keeps_null_and_zero_distributed_durations() {
+    let body = json!({
+        "events": [
+            { "id": "e1" },
+            { "id": "e2", "distributed_duration_seconds": null },
+            { "id": "e3", "distributed_duration_seconds": 0 },
+            { "id": "e4", "distributed_duration_seconds": 1800 },
+        ],
+    });
+    let projected = project_events(&body).expect("projected");
+    let rows = projected["events"].as_array().expect("array");
+    assert_eq!(rows[0]["distributed_duration_seconds"], Value::Null);
+    assert_eq!(rows[1]["distributed_duration_seconds"], Value::Null);
+    assert_eq!(rows[2]["distributed_duration_seconds"], json!(0), "0 is a real value");
+    assert_eq!(rows[3]["distributed_duration_seconds"], json!(1800));
 }
 
 #[test]
@@ -2356,6 +2377,11 @@ fn project_move_result_copies_a_null_event_as_null() {
         .expect("projected");
     assert_eq!(projected["event"]["id"], json!("e0"));
     assert_eq!(projected["event"]["color"], json!(""));
+    assert_eq!(
+        projected["event"]["distributed_duration_seconds"],
+        json!(1800),
+        "the event chip carries the digest-derived duration"
+    );
 
     assert_eq!(
         project_move_result(&json!({ "event": rest_event(0) })),
@@ -2393,6 +2419,11 @@ fn project_created_event_drops_sync_and_raw_json() {
     assert_eq!(keys(&projected), vec!["event", "source"]);
     assert_eq!(projected["source"], json!("google"));
     assert_eq!(projected["event"]["id"], json!("e0"));
+    assert_eq!(
+        projected["event"]["distributed_duration_seconds"],
+        json!(1800),
+        "the create result carries the digest-derived duration"
+    );
     assert!(projected["event"].get("sync").is_none());
     assert!(projected["event"].get("raw_json").is_none());
     assert!(projected["event"].get("google_event_id").is_none());

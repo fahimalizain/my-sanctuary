@@ -15,10 +15,23 @@
 //!
 //! Each survivor is dated by **its own zone** (the start zone, then the end
 //! zone, then UTC — see [`effective_zone_name`]), not the report's zone, and
-//! kept when that civil date falls inside `[from, to]`. Its **full** duration is
-//! credited once: a block crossing midnight is not split, and overlapping blocks
-//! are not shared. These are gross logged seconds, so they will not match The
-//! Record's ranking.
+//! kept when that civil date falls inside `[from, to]`. Its **full** credited
+//! duration lands once on that start date: a block crossing midnight is not
+//! split.
+//!
+//! # Overlap-shared seconds
+//!
+//! The credited value is the digest's
+//! [`DigestEvent::distributed_duration_seconds`] — the event's share of the
+//! overlapping time it occupies — so two fully overlapping 1h blocks contribute
+//! their shares instead of double-counting two hours each. While that column is
+//! `NULL` (never computed yet) the raw `end - start` span stands in, which keeps
+//! the report working during the backfill.
+//!
+//! This is the 14-day **platform** aggregate, not a 24h claim: only classified
+//! platforms are included, and synthetic sleep and untracked fill are not part
+//! of this subset. The Record remains the canonical per-day tracked/untracked
+//! 24h view.
 //!
 //! # A fixed slug grammar
 //!
@@ -74,14 +87,14 @@ pub struct ConsumptionReport {
     pub rows: Vec<ConsumptionRow>,
 }
 
-/// One group's gross seconds across the window.
+/// One group's overlap-shared seconds across the window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConsumptionGroupTotal {
     pub group: String,
     pub seconds: i64,
 }
 
-/// One platform's gross seconds across the window.
+/// One platform's overlap-shared seconds across the window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConsumptionRow {
     pub platform: String,
@@ -90,7 +103,7 @@ pub struct ConsumptionRow {
     pub seconds: i64,
     /// Event count — adjacent blocks are never merged.
     pub sessions: i64,
-    /// The single longest block's seconds.
+    /// The single largest distributed duration.
     pub longest_seconds: i64,
 }
 
@@ -109,8 +122,11 @@ struct Bucket {
 /// Folds the loaded events into the 14-day report.
 ///
 /// `from`/`to` are inclusive `YYYY-MM-DD` civil dates; an event is dated in its
-/// own zone and counted only when that date falls inside them. `as_of` and
-/// `time_zone` are echoed back untouched.
+/// own zone and counted only when that date falls inside them. Each event is
+/// credited with its stored, overlap-shared `distributed_duration_seconds` —
+/// falling back to the raw `end - start` span while that value is `NULL` — and
+/// that full value lands on the start date without a midnight split. `as_of`
+/// and `time_zone` are echoed back untouched.
 pub fn assemble_consumption(
     events: &[DigestEvent],
     categories: &[RecordCategoryRow],
@@ -138,7 +154,14 @@ pub fn assemble_consumption(
         ) else {
             continue;
         };
-        let seconds = end_unix - start_unix;
+        // The digest's overlap-shared value once computed; the raw span is only
+        // the backfill fallback. Clamped so a negative stored or raw value can
+        // never subtract from a platform, and a zero share counts no session.
+        let raw_seconds = end_unix - start_unix;
+        let seconds = event
+            .distributed_duration_seconds
+            .unwrap_or(raw_seconds)
+            .max(0);
         if seconds <= 0 {
             continue;
         }

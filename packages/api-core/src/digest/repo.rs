@@ -21,36 +21,63 @@ use crate::time::{civil_date_in_zone, rfc3339_to_unix_secs};
 use super::{effective_zone_name, shift_date, DayDigest, DigestEvent};
 
 // ──────────────────────────────────────────
-// dirty_local_days
+// dirty_days
 // ──────────────────────────────────────────
 
-/// Marks days dirty. `enqueued_at` is refreshed on conflict so the newest
-/// cause wins (the tick does not care *when*, only *that*).
+/// Which consumer a dirty row belongs to. Both queues share `dirty_days`; the
+/// `consumer` column keeps them independent (a digest rebuild never drains
+/// distribution work and vice versa).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirtyConsumer {
+    /// The `daily_*` day rollups.
+    Digest,
+    /// `calendar_events.distributed_duration_seconds`.
+    Distribution,
+}
+
+impl DirtyConsumer {
+    /// The stored `dirty_days.consumer` value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Digest => "digest",
+            Self::Distribution => "distribution",
+        }
+    }
+}
+
+/// One pending dirty day, with the stamp that enqueued it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirtyDay {
+    pub local_date: String,
+    pub enqueued_at: String,
+}
+
+/// Marks days dirty for one consumer. `enqueued_at` is refreshed on conflict so
+/// the newest cause wins (the tick does not care *when*, only *that*).
 ///
-/// Binds: user_id, local_date, enqueued_at (3 per row).
-pub const DIGEST_MARK_DIRTY_SQL: &str = "
-    INSERT INTO dirty_local_days (user_id, local_date, enqueued_at)
-    VALUES (?, ?, ?)
-    ON CONFLICT(user_id, local_date) DO UPDATE SET enqueued_at = excluded.enqueued_at
+/// Binds: user_id, consumer, local_date, enqueued_at (4 per row).
+pub const DIRTY_DAYS_MARK_SQL: &str = "
+    INSERT INTO dirty_days (user_id, consumer, local_date, enqueued_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(user_id, consumer, local_date) DO UPDATE SET enqueued_at = excluded.enqueued_at
 ";
 
-/// Rows per dirty-mark statement (3 binds each).
+/// Rows per dirty-mark statement (4 binds each).
 ///
-/// The chunk keeps one bind of headroom back (`(100 - 1) / 3 = 33` rows = 99
+/// The chunk keeps one bind of headroom back (`(100 - 1) / 4 = 24` rows = 96
 /// binds): a statement-level bind added later must not push a full chunk over
 /// D1's 100-parameter limit — the category merge flag taught us that
 /// (`EVENT_UPSERT_PRESERVE_BIND`).
-pub const DIGEST_MARK_DIRTY_COL_COUNT: usize = 3;
+pub const DIRTY_DAYS_MARK_COL_COUNT: usize = 4;
 /// Headroom kept back for a future statement-level bind.
-pub const DIGEST_MARK_DIRTY_SPARE_BINDS: usize = 1;
-pub const DIGEST_MARK_DIRTY_CHUNK_SIZE: usize =
-    (100 - DIGEST_MARK_DIRTY_SPARE_BINDS) / DIGEST_MARK_DIRTY_COL_COUNT; // 33
+pub const DIRTY_DAYS_MARK_SPARE_BINDS: usize = 1;
+pub const DIRTY_DAYS_MARK_CHUNK_SIZE: usize =
+    (100 - DIRTY_DAYS_MARK_SPARE_BINDS) / DIRTY_DAYS_MARK_COL_COUNT; // 24
 
 /// Compile-time guard: a full dirty-mark chunk plus its spare bind stays inside
 /// D1's 100-parameter limit.
 const _: () = assert!(
-    DIGEST_MARK_DIRTY_CHUNK_SIZE * DIGEST_MARK_DIRTY_COL_COUNT + DIGEST_MARK_DIRTY_SPARE_BINDS
-        <= 100
+    DIRTY_DAYS_MARK_CHUNK_SIZE * DIRTY_DAYS_MARK_COL_COUNT + DIRTY_DAYS_MARK_SPARE_BINDS <= 100
 );
 
 /// A day that may be touched by an interval, plus its ±1 calendar-day sleep
@@ -137,66 +164,78 @@ pub fn dirty_dates_for_spans(spans: &[EventSpan<'_>]) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// Builds one chunk of the dirty-mark upsert (`args` are the raw bound values
-/// in statement order; INTEGER affinity coerces the timestamps it needs to).
-pub fn build_mark_dirty_sql(
+/// Builds one chunk of the dirty-day upsert (`args` are the raw bound values in
+/// statement order; INTEGER affinity coerces the timestamps it needs to).
+pub fn build_mark_dirty_days_sql(
     user_id: &str,
+    consumer: DirtyConsumer,
     dates: &[String],
     now_rfc3339: &str,
 ) -> (String, Vec<String>) {
+    assert!(!dates.is_empty(), "dirty-day chunk must not be empty");
     assert!(
-        !dates.is_empty(),
-        "mark_dirty chunk must not be empty"
-    );
-    assert!(
-        dates.len() <= DIGEST_MARK_DIRTY_CHUNK_SIZE,
-        "mark_dirty chunk exceeds {DIGEST_MARK_DIRTY_CHUNK_SIZE} rows"
+        dates.len() <= DIRTY_DAYS_MARK_CHUNK_SIZE,
+        "dirty-day chunk exceeds {DIRTY_DAYS_MARK_CHUNK_SIZE} rows"
     );
     let mut sql = String::from(
-        "INSERT INTO dirty_local_days (user_id, local_date, enqueued_at) VALUES ",
+        "INSERT INTO dirty_days (user_id, consumer, local_date, enqueued_at) VALUES ",
     );
-    let mut args: Vec<String> = Vec::with_capacity(dates.len() * DIGEST_MARK_DIRTY_COL_COUNT);
+    let mut args: Vec<String> = Vec::with_capacity(dates.len() * DIRTY_DAYS_MARK_COL_COUNT);
     for (index, date) in dates.iter().enumerate() {
         if index > 0 {
             sql.push(',');
         }
-        sql.push_str("(?,?,?)");
+        sql.push_str("(?,?,?,?)");
         args.push(user_id.to_string());
+        args.push(consumer.as_str().to_string());
         args.push(date.clone());
         args.push(now_rfc3339.to_string());
     }
-    sql.push_str(" ON CONFLICT(user_id, local_date) DO UPDATE SET enqueued_at = excluded.enqueued_at");
+    sql.push_str(" ON CONFLICT(user_id, consumer, local_date) DO UPDATE SET enqueued_at = excluded.enqueued_at");
     (sql, args)
 }
 
-/// The next dirty days for one user, oldest first.
-pub const DIGEST_LIST_DIRTY_SQL: &str = "
-    SELECT local_date FROM dirty_local_days
-    WHERE user_id = ?
+/// The next dirty days for one consumer, oldest first.
+///
+/// `enqueued_at` travels with the date: the clear step is fenced on it, so a
+/// day re-marked *after* this read is not erased by the stale clear.
+pub const DIRTY_DAYS_LIST_SQL: &str = "
+    SELECT local_date, enqueued_at FROM dirty_days
+    WHERE user_id = ? AND consumer = ?
     ORDER BY local_date
     LIMIT ?
 ";
 
-/// How many days are waiting to be rebuilt.
-pub const DIGEST_COUNT_DIRTY_SQL: &str =
-    "SELECT COUNT(*) AS dirty_days FROM dirty_local_days WHERE user_id = ?";
+/// How many days are waiting for one consumer.
+pub const DIRTY_DAYS_COUNT_SQL: &str =
+    "SELECT COUNT(*) AS dirty_days FROM dirty_days WHERE user_id = ? AND consumer = ?";
 
-/// Clears one rebuilt day (idempotent).
-pub const DIGEST_CLEAR_DIRTY_SQL: &str =
-    "DELETE FROM dirty_local_days WHERE user_id = ? AND local_date = ?";
+/// Clears one day for one consumer, but only while its stamp is still the one
+/// that was listed: a concurrent re-mark bumps `enqueued_at`, so `<= ?` leaves
+/// the newer mark in place. Idempotent — a missing/advanced row deletes
+/// nothing.
+pub const DIRTY_DAYS_CLEAR_SQL: &str =
+    "DELETE FROM dirty_days WHERE user_id = ? AND consumer = ? AND local_date = ? AND enqueued_at <= ?";
 
-/// Users with work: a dirty day, or a job still `running` (so a stuck job is
-/// always picked up again).
+/// Date-only clear (no stamp fence) — the digest rebuild path does not carry
+/// `enqueued_at`. Binds: user_id, consumer, local_date.
+pub const DIRTY_DAYS_CLEAR_UNSTAMPED_SQL: &str =
+    "DELETE FROM dirty_days WHERE user_id = ? AND consumer = ? AND local_date = ?";
+
+/// Users with work: a dirty day for either consumer, or a job still `running`
+/// (so a stuck job is always picked up again).
 ///
-/// Ordered by the **oldest** dirty `enqueued_at`, then `user_id`: without an
-/// `ORDER BY` the same user can be picked tick after tick while everyone else
-/// starves. A user whose only work is a `running` job has no dirty stamp and
-/// sorts after every dirty user (a running job is drained within a tick or two,
-/// so it cannot starve the queue; it is still never dropped).
+/// One `dirty_days` branch covers both queues: the `consumer` column only
+/// partitions rows, it does not change the work order. Ordered by the **oldest**
+/// dirty `enqueued_at`, then `user_id`: without an `ORDER BY` the same user can
+/// be picked tick after tick while everyone else starves. A user whose only work
+/// is a `running` job has no dirty stamp and sorts after every dirty user (a
+/// running job is drained within a tick or two, so it cannot starve the queue;
+/// it is still never dropped).
 pub const DIGEST_USERS_WITH_WORK_SQL: &str = "
     SELECT user_id, MIN(oldest_dirty) AS oldest_dirty FROM (
       SELECT user_id, MIN(enqueued_at) AS oldest_dirty
-      FROM dirty_local_days
+      FROM dirty_days
       GROUP BY user_id
       UNION ALL
       SELECT user_id, NULL AS oldest_dirty
@@ -386,7 +425,8 @@ pub const DIGEST_LOAD_EVENTS_SQL: &str = "
       e.event_type AS event_type,
       e.recurrence AS recurrence,
       e.status AS status,
-      e.deleted_at AS deleted_at
+      e.deleted_at AS deleted_at,
+      e.distributed_duration_seconds AS distributed_duration_seconds
     FROM calendar_events e
     JOIN google_calendars c ON c.id = e.calendar_id
     WHERE c.user_id = ?
@@ -420,6 +460,8 @@ pub struct DigestEventRow {
     #[serde(default, deserialize_with = "de_empty_string")]
     pub status: String,
     pub deleted_at: Option<String>,
+    #[serde(default)]
+    pub distributed_duration_seconds: Option<i64>,
 }
 
 fn default_true() -> bool {
@@ -442,6 +484,7 @@ impl From<DigestEventRow> for DigestEvent {
             recurrence: row.recurrence,
             status: row.status,
             deleted: row.deleted_at.is_some_and(|value| !value.is_empty()),
+            distributed_duration_seconds: row.distributed_duration_seconds,
         }
     }
 }
@@ -486,6 +529,19 @@ pub const DIGEST_LATEST_ZONE_BEFORE_SQL: &str = "
 /// `None` (no row) also answers "does this user have any calendar event?".
 pub const DIGEST_EARLIEST_EVENT_DATE_SQL: &str = "
     SELECT MIN(substr(e.start_time, 1, 10)) AS earliest_date
+    FROM calendar_events e
+    JOIN google_calendars c ON c.id = e.calendar_id
+    WHERE c.user_id = ?
+      AND c.deleted_at IS NULL
+      AND e.deleted_at IS NULL
+";
+
+/// The latest civil date any living event ends on — the distribution job's
+/// horizon. Same living-event/living-calendar scope as
+/// [`DIGEST_LOAD_EVENTS_SQL`]; no `sync_enabled` filter (a disabled calendar's
+/// cached events are still digest input).
+pub const DIGEST_LATEST_EVENT_END_DATE_SQL: &str = "
+    SELECT MAX(substr(e.end_time, 1, 10)) AS latest_date
     FROM calendar_events e
     JOIN google_calendars c ON c.id = e.calendar_id
     WHERE c.user_id = ?
@@ -632,6 +688,23 @@ pub struct ReclassifyRow {
 /// not a content change.
 pub const DIGEST_SET_CATEGORY_SQL: &str =
     "UPDATE calendar_events SET category_id = NULLIF(?, ''), category_classified = 1 WHERE id = ? AND deleted_at IS NULL";
+
+/// Writes one event's refined `distributed_duration_seconds`. The digest owns
+/// every non-NULL value; the cache upsert never writes the column.
+/// Binds: seconds, id (2 per row).
+pub const DISTRIBUTION_EVENT_UPDATE_SQL: &str =
+    "UPDATE calendar_events SET distributed_duration_seconds = ? WHERE id = ? AND deleted_at IS NULL";
+
+/// Binds per [`DISTRIBUTION_EVENT_UPDATE_SQL`] statement (seconds, id).
+pub const DISTRIBUTION_EVENT_UPDATE_BIND: usize = 2;
+/// Update statements per D1 batch (50). Each statement is its own two-bind
+/// UPDATE, so this sizes the **batch**, not one statement's binds: 50
+/// statements go out in one round trip.
+pub const DISTRIBUTION_EVENT_UPDATE_CHUNK_SIZE: usize = 50;
+
+/// Compile-time guard on the batch budget: 50 statements × 2 binds is 100
+/// bound parameters in total (a batch-sized ceiling, not a per-statement one).
+const _: () = assert!(DISTRIBUTION_EVENT_UPDATE_CHUNK_SIZE * DISTRIBUTION_EVENT_UPDATE_BIND <= 100);
 
 /// The stored span of one event, for dirty marking an edit/delete. No
 /// `deleted_at` filter — a resurrected row's old span still matters.
@@ -807,7 +880,7 @@ impl JobStatus {
 /// Persistence for the digest tables.
 ///
 /// Two implementations exist: `apps/worker/src/db/digest.rs` (`D1DigestRepo`,
-/// production) and `packages/d1-sync/src/repos.rs` (`SqliteDigestRepo`, which
+/// production) and `packages/d1-sync/src/digest.rs` (`SqliteDigestRepo`, which
 /// applies the real migrations and round-trips a day in `cargo test -p
 /// d1-sync`).
 ///
@@ -817,21 +890,126 @@ impl JobStatus {
 /// running the same day twice must leave identical rows.
 #[async_trait(?Send)]
 pub trait DigestRepo: Send + Sync {
-    /// Upserts dirty days (`enqueued_at` refreshed). Empty `dates` is a no-op.
+    /// Upserts dirty days for one consumer (`enqueued_at` refreshed). Empty
+    /// `dates` is a no-op.
+    async fn mark_dirty_days(
+        &self,
+        user_id: &str,
+        consumer: DirtyConsumer,
+        dates: &[String],
+        now_rfc3339: &str,
+    ) -> Result<(), RepoError>;
+    /// The next dirty days for one consumer, oldest first, each with the
+    /// `enqueued_at` stamp that got it listed.
+    async fn list_dirty_days(
+        &self,
+        user_id: &str,
+        consumer: DirtyConsumer,
+        limit: usize,
+    ) -> Result<Vec<DirtyDay>, RepoError>;
+    /// How many days are waiting for one consumer.
+    async fn count_dirty_days(
+        &self,
+        user_id: &str,
+        consumer: DirtyConsumer,
+    ) -> Result<i64, RepoError>;
+    /// Clears each listed day only when it has not been re-enqueued since the
+    /// list was read. Empty = no-op. Idempotent.
+    ///
+    /// **Concurrency guard:** the delete is fenced on the listed `enqueued_at`
+    /// (`... AND enqueued_at <= ?`), so a day an event write re-marked while
+    /// this batch ran keeps its newer stamp and is rebuilt again on the next
+    /// tick instead of being lost.
+    async fn clear_dirty_days(
+        &self,
+        user_id: &str,
+        consumer: DirtyConsumer,
+        days: &[DirtyDay],
+    ) -> Result<(), RepoError>;
+
+    /// Upserts digest dirty days (`enqueued_at` refreshed). Empty `dates` is a
+    /// no-op.
     async fn mark_dirty(
         &self,
         user_id: &str,
         dates: &[String],
         now_rfc3339: &str,
-    ) -> Result<(), RepoError>;
-    /// The next dirty days to rebuild, oldest first.
-    async fn list_dirty(&self, user_id: &str, limit: usize) -> Result<Vec<String>, RepoError>;
-    /// How many days are waiting to be rebuilt.
-    async fn count_dirty(&self, user_id: &str) -> Result<i64, RepoError>;
-    /// Drops dirty rows for the days a caller just rebuilt. Empty `dates` is a
-    /// no-op.
+    ) -> Result<(), RepoError> {
+        self.mark_dirty_days(user_id, DirtyConsumer::Digest, dates, now_rfc3339)
+            .await
+    }
+    /// The next digest dirty days to rebuild, oldest first.
+    async fn list_dirty(&self, user_id: &str, limit: usize) -> Result<Vec<String>, RepoError> {
+        let days = self
+            .list_dirty_days(user_id, DirtyConsumer::Digest, limit)
+            .await?;
+        Ok(days.into_iter().map(|day| day.local_date).collect())
+    }
+    /// How many digest days are waiting to be rebuilt.
+    async fn count_dirty(&self, user_id: &str) -> Result<i64, RepoError> {
+        self.count_dirty_days(user_id, DirtyConsumer::Digest).await
+    }
+    /// Drops digest dirty rows for the days a caller just rebuilt. Date-only:
+    /// no stamp fence (the digest rebuild does not carry `enqueued_at`). Empty
+    /// `dates` is a no-op.
     async fn clear_dirty(&self, user_id: &str, dates: &[String]) -> Result<(), RepoError>;
-    /// Users with a dirty day or a `running` job, at most `limit`.
+
+    /// Upserts distribution dirty days (`enqueued_at` refreshed). Empty `dates`
+    /// is a no-op.
+    ///
+    /// **Eventual consistency:** a mark only promises the day's
+    /// `distributed_duration_seconds` is refined on a later tick. A lost mark
+    /// delays the refinement (readers keep the raw span / the stale stored
+    /// value); it never fails the calendar write that caused it.
+    async fn mark_distribution_dirty(
+        &self,
+        user_id: &str,
+        dates: &[String],
+        now_rfc3339: &str,
+    ) -> Result<(), RepoError> {
+        self.mark_dirty_days(user_id, DirtyConsumer::Distribution, dates, now_rfc3339)
+            .await
+    }
+    /// The next distribution dirty days to refine, oldest first, each with the
+    /// `enqueued_at` stamp that got it listed.
+    async fn list_distribution_dirty(
+        &self,
+        user_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DirtyDay>, RepoError> {
+        self.list_dirty_days(user_id, DirtyConsumer::Distribution, limit)
+            .await
+    }
+    /// How many days are waiting for their distributed durations to be refined.
+    async fn count_distribution_dirty(&self, user_id: &str) -> Result<i64, RepoError> {
+        self.count_dirty_days(user_id, DirtyConsumer::Distribution)
+            .await
+    }
+    /// Clears each listed day only when it has not been re-enqueued since the
+    /// list was read. Empty = no-op. Idempotent (see [`Self::clear_dirty_days`]).
+    async fn clear_distribution_dirty(
+        &self,
+        user_id: &str,
+        days: &[DirtyDay],
+    ) -> Result<(), RepoError> {
+        self.clear_dirty_days(user_id, DirtyConsumer::Distribution, days)
+            .await
+    }
+    /// Latest civil date any living event ends on (MAX(substr(end_time,1,10))).
+    async fn latest_event_end_date(&self, user_id: &str) -> Result<Option<String>, RepoError>;
+    /// Writes refined values; only rows whose value changed. Empty = no-op.
+    ///
+    /// **Eventual consistency:** the write is deliberately not fenced on the
+    /// dirty stamp — a concurrent cache upsert keeps the Google span, and the
+    /// stale refinement is corrected by the next mark. Each tuple is
+    /// `(event_id, seconds)`.
+    async fn set_event_distributed_durations(
+        &self,
+        updates: &[(String, i64)],
+    ) -> Result<(), RepoError>;
+
+    /// Users with a dirty digest day, a dirty distribution day, or a `running`
+    /// job, at most `limit`.
     async fn users_with_work(&self, limit: usize) -> Result<Vec<String>, RepoError>;
     /// Replaces one day's meta + category + hour rows and its `wake_date`
     /// nights. Idempotent.
@@ -907,4 +1085,92 @@ pub trait DigestRepo: Send + Sync {
     async fn has_stale_meta(&self, user_id: &str, algo_version: i64) -> Result<bool, RepoError>;
     /// The earliest civil date a living event starts on.
     async fn earliest_event_date(&self, user_id: &str) -> Result<Option<String>, RepoError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_mark_builder_binds_four_per_row() {
+        let dates = vec!["2026-01-01".to_string(), "2026-01-02".to_string()];
+        let now = "2026-01-03T00:00:00Z";
+        let (sql, args) =
+            build_mark_dirty_days_sql("u-1", DirtyConsumer::Distribution, &dates, now);
+
+        assert!(sql.starts_with("INSERT INTO dirty_days"));
+        assert!(sql.contains(
+            "ON CONFLICT(user_id, consumer, local_date) DO UPDATE SET enqueued_at = excluded.enqueued_at"
+        ));
+        assert_eq!(sql.matches('?').count(), dates.len() * DIRTY_DAYS_MARK_COL_COUNT);
+        assert_eq!(args.len(), dates.len() * DIRTY_DAYS_MARK_COL_COUNT);
+        assert_eq!(args[0], "u-1");
+        assert_eq!(args[1], "distribution");
+        assert_eq!(args[2], dates[0]);
+        assert_eq!(args[3], now);
+    }
+
+    #[test]
+    fn dirty_consumers_name_their_rows() {
+        assert_eq!(DirtyConsumer::Digest.as_str(), "digest");
+        assert_eq!(DirtyConsumer::Distribution.as_str(), "distribution");
+    }
+
+    #[test]
+    fn dirty_day_statements_target_the_shared_table() {
+        for sql in [
+            DIRTY_DAYS_MARK_SQL,
+            DIRTY_DAYS_LIST_SQL,
+            DIRTY_DAYS_COUNT_SQL,
+            DIRTY_DAYS_CLEAR_SQL,
+            DIRTY_DAYS_CLEAR_UNSTAMPED_SQL,
+        ] {
+            assert!(sql.contains("dirty_days"), "{sql}");
+        }
+        assert!(DIRTY_DAYS_LIST_SQL.contains("SELECT local_date, enqueued_at"));
+        assert!(DIRTY_DAYS_LIST_SQL.contains("AND consumer = ?"));
+        assert!(DIRTY_DAYS_LIST_SQL.contains("ORDER BY local_date"));
+        assert!(DIRTY_DAYS_COUNT_SQL.contains("COUNT(*) AS dirty_days"));
+        assert!(DIRTY_DAYS_CLEAR_SQL.contains("consumer = ?"));
+        assert!(DIRTY_DAYS_CLEAR_SQL.contains("enqueued_at <= ?"));
+        assert_eq!(DIRTY_DAYS_CLEAR_SQL.matches('?').count(), 4);
+        assert_eq!(DIRTY_DAYS_CLEAR_UNSTAMPED_SQL.matches('?').count(), 3);
+        assert!(!DIRTY_DAYS_CLEAR_UNSTAMPED_SQL.contains("enqueued_at"));
+    }
+
+    #[test]
+    fn event_distribution_statements_target_calendar_events() {
+        assert!(DIGEST_LATEST_EVENT_END_DATE_SQL.contains("MAX(substr(e.end_time, 1, 10))"));
+        assert!(DIGEST_LATEST_EVENT_END_DATE_SQL.contains("FROM calendar_events e"));
+        assert!(DIGEST_LATEST_EVENT_END_DATE_SQL.contains("c.deleted_at IS NULL"));
+        assert!(DIGEST_LATEST_EVENT_END_DATE_SQL.contains("e.deleted_at IS NULL"));
+        assert!(!DIGEST_LATEST_EVENT_END_DATE_SQL.contains("sync_enabled"));
+
+        assert!(DISTRIBUTION_EVENT_UPDATE_SQL.starts_with("UPDATE calendar_events"));
+        assert!(DISTRIBUTION_EVENT_UPDATE_SQL.contains("distributed_duration_seconds = ?"));
+        assert!(DISTRIBUTION_EVENT_UPDATE_SQL.contains("deleted_at IS NULL"));
+        assert_eq!(
+            DISTRIBUTION_EVENT_UPDATE_SQL.matches('?').count(),
+            DISTRIBUTION_EVENT_UPDATE_BIND
+        );
+        assert_eq!(DISTRIBUTION_EVENT_UPDATE_BIND, 2);
+        assert_eq!(DISTRIBUTION_EVENT_UPDATE_CHUNK_SIZE, 50);
+        assert_eq!(
+            DISTRIBUTION_EVENT_UPDATE_CHUNK_SIZE * DISTRIBUTION_EVENT_UPDATE_BIND,
+            100
+        );
+    }
+
+    #[test]
+    fn the_event_projection_reads_the_stored_distribution() {
+        assert!(DIGEST_LOAD_EVENTS_SQL
+            .contains("e.distributed_duration_seconds AS distributed_duration_seconds"));
+    }
+
+    #[test]
+    fn the_work_order_reads_the_shared_dirty_table() {
+        assert!(DIGEST_USERS_WITH_WORK_SQL.contains("dirty_days"));
+        assert!(!DIGEST_USERS_WITH_WORK_SQL.contains("dirty_local_days"));
+        assert!(DIGEST_USERS_WITH_WORK_SQL.contains("ORDER BY oldest_dirty IS NULL"));
+    }
 }

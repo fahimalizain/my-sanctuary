@@ -11,10 +11,12 @@ use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
 
-use super::repo::{DigestRepo, JobStatus, ReclassifyRow};
+use super::repo::{DigestRepo, DirtyConsumer, DirtyDay, JobStatus, ReclassifyRow};
 use super::sleep::resolve_sleep_category_id;
 use super::tests::support::{day_events, event, kolkata_event, tick_now, utc};
-use super::tick::{JOB_BACKFILL, JOB_DONE, JOB_RECLASSIFY, JOB_RUNNING, RECLASSIFY_BATCH_LIMIT};
+use super::tick::{
+    JOB_BACKFILL, JOB_DISTRIBUTE, JOB_DONE, JOB_RECLASSIFY, JOB_RUNNING, RECLASSIFY_BATCH_LIMIT,
+};
 use super::*;
 use crate::models::{
     NewTaskCategory, NewTaskCategoryPattern, TaskCategory, TaskCategoryPattern,
@@ -67,6 +69,10 @@ pub struct FakeState {
     pub events: Vec<DigestEvent>,
     pub rows: Vec<FakeRow>,
     pub stamps: BTreeMap<String, Option<String>>,
+    /// The `Distribution` consumer's dirty queue, mirroring `dirty` (date → stamp).
+    pub distribution_dirty: BTreeMap<String, String>,
+    /// Every `set_event_distributed_durations` write, in call order.
+    pub distribution_updates: Vec<(String, i64)>,
     /// Every `(from, to)` window `load_events_touching` was asked for.
     pub load_windows: Vec<(String, String)>,
     pub mark_dirty_fails: bool,
@@ -107,6 +113,27 @@ impl FakeDigestRepo {
         self.state.lock().expect("fake lock").dirty.keys().cloned().collect()
     }
 
+    pub fn distribution_dirty_dates(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("fake lock")
+            .distribution_dirty
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// The stored `distributed_duration_seconds` per event id.
+    pub fn distribution_values(&self) -> BTreeMap<String, Option<i64>> {
+        self.state
+            .lock()
+            .expect("fake lock")
+            .events
+            .iter()
+            .map(|event| (event.id.clone(), event.distributed_duration_seconds))
+            .collect()
+    }
+
     pub fn job(&self, kind: &str) -> Option<JobStatus> {
         self.state.lock().expect("fake lock").jobs.get(kind).cloned()
     }
@@ -114,33 +141,87 @@ impl FakeDigestRepo {
 
 #[async_trait(?Send)]
 impl DigestRepo for FakeDigestRepo {
-    async fn mark_dirty(
+    async fn mark_dirty_days(
         &self,
         user_id: &str,
+        consumer: DirtyConsumer,
         dates: &[String],
         now_rfc3339: &str,
     ) -> Result<(), RepoError> {
         let mut state = self.state.lock().expect("fake lock");
-        if state.mark_dirty_fails {
+        if matches!(consumer, DirtyConsumer::Digest) && state.mark_dirty_fails {
             return Err(backend("mark_dirty failed"));
         }
         assert_eq!(user_id, state.user_id, "one user per fake");
+        let queue = match consumer {
+            DirtyConsumer::Digest => &mut state.dirty,
+            DirtyConsumer::Distribution => &mut state.distribution_dirty,
+        };
         for date in dates {
-            state.dirty.insert(date.clone(), now_rfc3339.to_string());
+            queue.insert(date.clone(), now_rfc3339.to_string());
         }
         Ok(())
     }
 
-    async fn list_dirty(&self, user_id: &str, limit: usize) -> Result<Vec<String>, RepoError> {
+    async fn list_dirty_days(
+        &self,
+        user_id: &str,
+        consumer: DirtyConsumer,
+        limit: usize,
+    ) -> Result<Vec<DirtyDay>, RepoError> {
         let state = self.state.lock().expect("fake lock");
         assert_eq!(user_id, state.user_id);
-        Ok(state.dirty.keys().take(limit).cloned().collect())
+        let queue = match consumer {
+            DirtyConsumer::Digest => &state.dirty,
+            DirtyConsumer::Distribution => &state.distribution_dirty,
+        };
+        Ok(queue
+            .iter()
+            .take(limit)
+            .map(|(local_date, enqueued_at)| DirtyDay {
+                local_date: local_date.clone(),
+                enqueued_at: enqueued_at.clone(),
+            })
+            .collect())
     }
 
-    async fn count_dirty(&self, user_id: &str) -> Result<i64, RepoError> {
+    async fn count_dirty_days(
+        &self,
+        user_id: &str,
+        consumer: DirtyConsumer,
+    ) -> Result<i64, RepoError> {
         let state = self.state.lock().expect("fake lock");
         assert_eq!(user_id, state.user_id);
-        Ok(state.dirty.len() as i64)
+        let count = match consumer {
+            DirtyConsumer::Digest => state.dirty.len(),
+            DirtyConsumer::Distribution => state.distribution_dirty.len(),
+        };
+        Ok(count as i64)
+    }
+
+    async fn clear_dirty_days(
+        &self,
+        user_id: &str,
+        consumer: DirtyConsumer,
+        days: &[DirtyDay],
+    ) -> Result<(), RepoError> {
+        let mut state = self.state.lock().expect("fake lock");
+        assert_eq!(user_id, state.user_id);
+        let queue = match consumer {
+            DirtyConsumer::Digest => &mut state.dirty,
+            DirtyConsumer::Distribution => &mut state.distribution_dirty,
+        };
+        for day in days {
+            // Guarded delete, mirroring the SQL: only the listed stamp (or an
+            // older one) goes, so a concurrent re-mark survives this pass.
+            let removable = queue
+                .get(&day.local_date)
+                .is_some_and(|stamp| stamp.as_str() <= day.enqueued_at.as_str());
+            if removable {
+                queue.remove(&day.local_date);
+            }
+        }
+        Ok(())
     }
 
     async fn clear_dirty(&self, user_id: &str, dates: &[String]) -> Result<(), RepoError> {
@@ -155,9 +236,34 @@ impl DigestRepo for FakeDigestRepo {
     async fn users_with_work(&self, _limit: usize) -> Result<Vec<String>, RepoError> {
         let state = self.state.lock().expect("fake lock");
         let busy = !state.dirty.is_empty()
+            || !state.distribution_dirty.is_empty()
             || state.jobs.values().any(JobStatus::is_running)
             || state.rules_broken.is_some();
         Ok(if busy { vec![state.user_id.clone()] } else { Vec::new() })
+    }
+
+    async fn latest_event_end_date(&self, user_id: &str) -> Result<Option<String>, RepoError> {
+        let state = self.state.lock().expect("fake lock");
+        assert_eq!(user_id, state.user_id);
+        Ok(state
+            .events
+            .iter()
+            .filter_map(|event| event.end_rfc3339.get(0..10).map(str::to_string))
+            .max())
+    }
+
+    async fn set_event_distributed_durations(
+        &self,
+        updates: &[(String, i64)],
+    ) -> Result<(), RepoError> {
+        let mut state = self.state.lock().expect("fake lock");
+        for (id, seconds) in updates {
+            state.distribution_updates.push((id.clone(), *seconds));
+            if let Some(event) = state.events.iter_mut().find(|event| event.id == *id) {
+                event.distributed_duration_seconds = Some(*seconds);
+            }
+        }
+        Ok(())
     }
 
     async fn replace_day(&self, user_id: &str, day: &DayDigest) -> Result<(), RepoError> {
@@ -1729,4 +1835,455 @@ fn kolkata_events_reach_the_stored_day() {
         .map(|row| row.seconds)
         .sum();
     assert_eq!(work, 3600, "one hour of tracked work");
+}
+
+// ──────────────────────────────────────────
+// Distribution pass
+// ──────────────────────────────────────────
+
+/// A finished `distribute` row: the history walk is over, so only a dirty day
+/// is left to refine (which keeps these tests independent of the walk).
+fn done_distribution_job() -> JobStatus {
+    done_job()
+}
+
+#[test]
+fn a_stamped_distribution_clear_keeps_a_newer_remark() {
+    // The repo's clear is stamped: deleting with a listing from before a
+    // concurrent re-mark must not drop the newer mark.
+    let repo = FakeDigestRepo::new("u-1");
+    repo.mutate(|state| {
+        state
+            .distribution_dirty
+            .insert("2026-01-05".to_string(), "t1".to_string());
+    });
+
+    let stale = poll(repo.list_distribution_dirty("u-1", 10)).expect("list");
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].local_date, "2026-01-05");
+    assert_eq!(stale[0].enqueued_at, "t1");
+
+    // An event write re-marks the day with a newer stamp while the tick works.
+    poll(repo.mark_distribution_dirty("u-1", &["2026-01-05".to_string()], "t2"))
+        .expect("re-mark");
+
+    poll(repo.clear_distribution_dirty("u-1", &stale)).expect("stale clear");
+    assert_eq!(
+        repo.distribution_dirty_dates(),
+        vec!["2026-01-05".to_string()],
+        "the newer stamp survives a clear built from the older listing"
+    );
+
+    let fresh = poll(repo.list_distribution_dirty("u-1", 10)).expect("list");
+    assert_eq!(fresh[0].enqueued_at, "t2");
+    poll(repo.clear_distribution_dirty("u-1", &fresh)).expect("fresh clear");
+    assert!(
+        repo.distribution_dirty_dates().is_empty(),
+        "the current stamp clears the day"
+    );
+}
+
+#[test]
+fn distribution_updates_overlapping_neighbors_on_a_dirty_day() {
+    let repo = FakeDigestRepo::new("u-1");
+    repo.mutate(|state| {
+        state.events = vec![
+            event(
+                "a",
+                "a",
+                "2026-01-05T10:00:00Z",
+                "2026-01-05T11:00:00Z",
+                "UTC",
+                Some("work"),
+            ),
+            event(
+                "b",
+                "b",
+                "2026-01-05T10:00:00Z",
+                "2026-01-05T11:00:00Z",
+                "UTC",
+                Some("work"),
+            ),
+        ];
+        state
+            .distribution_dirty
+            .insert("2026-01-05".to_string(), "x".to_string());
+        state.jobs.insert(JOB_BACKFILL.to_string(), done_job());
+        state
+            .jobs
+            .insert(JOB_DISTRIBUTE.to_string(), done_distribution_job());
+    });
+    let taxonomy = FakeTaxonomyRepo::empty();
+
+    let report = poll(run_digest_tick_user(&repo, &taxonomy, "u-1", 7, today()));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let values = repo.distribution_values();
+    assert_eq!(values.get("a"), Some(&Some(1_800)), "the shared hour");
+    assert_eq!(values.get("b"), Some(&Some(1_800)));
+    assert!(
+        repo.distribution_dirty_dates().is_empty(),
+        "the refined day is cleared"
+    );
+}
+
+#[test]
+fn distribution_processes_a_future_dirty_day() {
+    // 2026-01-20 is after `tick_now`'s civil date (2026-01-10): the digest
+    // clips at `now` and never rebuilds a future date, but sharing a completed
+    // span needs no clip, so distribution must still write it.
+    let repo = FakeDigestRepo::new("u-1");
+    repo.mutate(|state| {
+        state.events = vec![
+            event(
+                "a",
+                "a",
+                "2026-01-20T10:00:00Z",
+                "2026-01-20T11:00:00Z",
+                "UTC",
+                Some("work"),
+            ),
+            event(
+                "b",
+                "b",
+                "2026-01-20T10:00:00Z",
+                "2026-01-20T11:00:00Z",
+                "UTC",
+                Some("work"),
+            ),
+        ];
+        state
+            .distribution_dirty
+            .insert("2026-01-20".to_string(), "x".to_string());
+        state.jobs.insert(JOB_BACKFILL.to_string(), done_job());
+        state
+            .jobs
+            .insert(JOB_DISTRIBUTE.to_string(), done_distribution_job());
+    });
+    let taxonomy = FakeTaxonomyRepo::empty();
+
+    let report = poll(run_digest_tick_user(&repo, &taxonomy, "u-1", 7, today()));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let values = repo.distribution_values();
+    assert_eq!(values.get("a"), Some(&Some(1_800)));
+    assert_eq!(values.get("b"), Some(&Some(1_800)));
+    assert!(
+        !repo
+            .state()
+            .replace_day_calls
+            .iter()
+            .any(|date| date == "2026-01-20"),
+        "the digest still never rebuilds a future date"
+    );
+    assert!(repo.distribution_dirty_dates().is_empty());
+}
+
+#[test]
+fn distribution_restores_full_duration_after_neighbor_delete() {
+    let repo = FakeDigestRepo::new("u-1");
+    repo.mutate(|state| {
+        state.events = vec![
+            event(
+                "a",
+                "a",
+                "2026-01-05T10:00:00Z",
+                "2026-01-05T11:00:00Z",
+                "UTC",
+                Some("work"),
+            ),
+            event(
+                "b",
+                "b",
+                "2026-01-05T10:00:00Z",
+                "2026-01-05T11:00:00Z",
+                "UTC",
+                Some("work"),
+            ),
+        ];
+        state
+            .distribution_dirty
+            .insert("2026-01-05".to_string(), "x".to_string());
+        state.jobs.insert(JOB_BACKFILL.to_string(), done_job());
+        state
+            .jobs
+            .insert(JOB_DISTRIBUTE.to_string(), done_distribution_job());
+    });
+    let taxonomy = FakeTaxonomyRepo::empty();
+
+    let report = poll(run_digest_tick_user(&repo, &taxonomy, "u-1", 7, today()));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(repo.distribution_values().get("a"), Some(&Some(1_800)));
+
+    // The neighbour is soft-deleted: it leaves the pool, so the survivor owns
+    // the whole hour again. The deleted row itself is never rewritten.
+    repo.mutate(|state| {
+        if let Some(gone) = state.events.iter_mut().find(|event| event.id == "b") {
+            gone.deleted = true;
+        }
+        state
+            .distribution_dirty
+            .insert("2026-01-05".to_string(), "x".to_string());
+    });
+
+    let report = poll(run_digest_tick_user(&repo, &taxonomy, "u-1", 7, today()));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let values = repo.distribution_values();
+    assert_eq!(values.get("a"), Some(&Some(3_600)), "the survivor's full span");
+    assert_eq!(
+        values.get("b"),
+        Some(&Some(1_800)),
+        "a soft-deleted row keeps its last stored value: the digest never writes it"
+    );
+    assert!(repo.distribution_dirty_dates().is_empty());
+}
+
+#[test]
+fn distribution_widens_for_a_long_neighbor() {
+    // The target sits on the dirty date; the long neighbour starts well before
+    // the padded window. Sharing the target's slice is only correct if the
+    // whole neighbour is loaded, so the window must widen to cover it.
+    let repo = FakeDigestRepo::new("u-1");
+    repo.mutate(|state| {
+        state.events = vec![
+            event(
+                "target",
+                "target",
+                "2026-01-05T10:00:00Z",
+                "2026-01-05T11:00:00Z",
+                "UTC",
+                Some("work"),
+            ),
+            event(
+                "long",
+                "long",
+                "2025-12-20T00:00:00Z",
+                "2026-01-06T00:00:00Z",
+                "UTC",
+                Some("work"),
+            ),
+        ];
+        state
+            .distribution_dirty
+            .insert("2026-01-05".to_string(), "x".to_string());
+        state.jobs.insert(JOB_BACKFILL.to_string(), done_job());
+        state
+            .jobs
+            .insert(JOB_DISTRIBUTE.to_string(), done_distribution_job());
+    });
+    let taxonomy = FakeTaxonomyRepo::empty();
+
+    let report = poll(run_digest_tick_user(&repo, &taxonomy, "u-1", 7, today()));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let windows = repo.state().load_windows.clone();
+    assert!(
+        windows
+            .iter()
+            .any(|(from, to)| from.as_str() <= "2025-12-20" && to.as_str() >= "2026-01-06"),
+        "the long neighbour's whole span was loaded: {windows:?}"
+    );
+    let values = repo.distribution_values();
+    assert_eq!(
+        values.get("target"),
+        Some(&Some(1_800)),
+        "the shared hour, not the raw 3600"
+    );
+    assert_eq!(
+        values.get("long"),
+        Some(&Some(17 * 86_400 - 1_800)),
+        "the neighbour lost half of the shared hour"
+    );
+    assert!(repo.distribution_dirty_dates().is_empty());
+}
+
+#[test]
+fn distribution_keeps_a_full_pad_around_a_mixed_offset_target() {
+    // The target starts on the dirty day's text-date edge (D-2) but its
+    // +05:30 instant is D-3 19:00Z. The neighbour is a short Z block earlier
+    // that same UTC evening, so its text dates are D-3 and the initial
+    // `D-2..D+2` load would miss it. The window must widen by a full pad
+    // around the target before T may be written; otherwise T's share is too
+    // high.
+    let repo = FakeDigestRepo::new("u-1");
+    repo.mutate(|state| {
+        state.events = vec![
+            event(
+                "target",
+                "target",
+                "2026-01-03T00:30:00+05:30",
+                "2026-01-05T12:00:00+05:30",
+                "Asia/Kolkata",
+                Some("work"),
+            ),
+            event(
+                "neighbor",
+                "neighbor",
+                "2026-01-02T18:00:00Z",
+                "2026-01-02T20:00:00Z",
+                "UTC",
+                Some("work"),
+            ),
+        ];
+        state
+            .distribution_dirty
+            .insert("2026-01-05".to_string(), "x".to_string());
+        state.jobs.insert(JOB_BACKFILL.to_string(), done_job());
+        state
+            .jobs
+            .insert(JOB_DISTRIBUTE.to_string(), done_distribution_job());
+    });
+    let taxonomy = FakeTaxonomyRepo::empty();
+
+    let report = poll(run_digest_tick_user(&repo, &taxonomy, "u-1", 7, today()));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let windows = repo.state().load_windows.clone();
+    assert!(
+        windows
+            .iter()
+            .any(|(from, _)| from.as_str() <= "2026-01-01"),
+        "the target's pad widened the load window: {windows:?}"
+    );
+    let values = repo.distribution_values();
+    assert_eq!(
+        values.get("target"),
+        Some(&Some(212_400)),
+        "the target's half of the shared hour was removed from its 214_200s span"
+    );
+    assert_eq!(
+        values.get("neighbor"),
+        Some(&None),
+        "a non-target neighbour is computed but not written"
+    );
+    assert!(repo.distribution_dirty_dates().is_empty());
+}
+
+#[test]
+fn an_excluded_long_target_is_written_zero_without_widening() {
+    // A multi-month all-day row is credited 0 and takes nothing from a
+    // participant's slices, so it must not drag the load window out to its own
+    // span (which would hit the 400-day cap for every dirty day near it).
+    let repo = FakeDigestRepo::new("u-1");
+    repo.mutate(|state| {
+        let mut all_day = event(
+            "all-day",
+            "all-day",
+            "2024-06-01T00:00:00Z",
+            "2026-06-01T00:00:00Z",
+            "UTC",
+            Some("work"),
+        );
+        all_day.is_all_day = true;
+        state.events = vec![all_day];
+        state
+            .distribution_dirty
+            .insert("2026-01-05".to_string(), "x".to_string());
+        state.jobs.insert(JOB_BACKFILL.to_string(), done_job());
+        state
+            .jobs
+            .insert(JOB_DISTRIBUTE.to_string(), done_distribution_job());
+    });
+    let taxonomy = FakeTaxonomyRepo::empty();
+
+    let report = poll(run_digest_tick_user(&repo, &taxonomy, "u-1", 7, today()));
+    assert!(
+        report.errors.is_empty(),
+        "a non-participant must never reach the span cap: {:?}",
+        report.errors
+    );
+
+    let windows = repo.state().load_windows.clone();
+    assert!(
+        windows.iter().all(|(from, _)| from.as_str() > "2024-06-01"),
+        "a non-participant never widens the load window: {windows:?}"
+    );
+    assert_eq!(
+        repo.distribution_values().get("all-day"),
+        Some(&Some(0)),
+        "the excluded target is credited no time"
+    );
+    assert!(repo.distribution_dirty_dates().is_empty());
+}
+
+#[test]
+fn distribution_job_backfills_history_and_finishes() {
+    // One dirty day queues the walk; its cursor then covers the whole history
+    // in chunks of `DISTRIBUTION_TICK_BUDGET_DAYS` (7) days.
+    let repo = FakeDigestRepo::new("u-1");
+    repo.mutate(|state| {
+        state.events = vec![
+            event(
+                "early",
+                "early",
+                "2025-12-01T10:00:00Z",
+                "2025-12-01T11:00:00Z",
+                "UTC",
+                Some("work"),
+            ),
+            event(
+                "late",
+                "late",
+                "2026-01-06T10:00:00Z",
+                "2026-01-06T11:00:00Z",
+                "UTC",
+                Some("work"),
+            ),
+        ];
+        state
+            .distribution_dirty
+            .insert("2025-12-01".to_string(), "x".to_string());
+        state.jobs.insert(JOB_BACKFILL.to_string(), done_job());
+    });
+    let taxonomy = FakeTaxonomyRepo::empty();
+
+    let mut ticks = 0;
+    loop {
+        let report = poll(run_digest_tick_user(&repo, &taxonomy, "u-1", 7, today()));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        ticks += 1;
+        if repo.job(JOB_DISTRIBUTE).map(|job| job.status) == Some(JOB_DONE.to_string()) {
+            break;
+        }
+        assert!(report.remaining, "a running walk keeps the tick enqueued");
+        assert!(ticks < 20, "the 37-day history must finish in bounded ticks");
+    }
+
+    let values = repo.distribution_values();
+    assert_eq!(values.get("early"), Some(&Some(3_600)));
+    assert_eq!(values.get("late"), Some(&Some(3_600)));
+    assert!(ticks > 1, "the history is wider than one chunk ({ticks} ticks)");
+    assert!(
+        repo.distribution_dirty_dates().is_empty(),
+        "the seeding dirty day was cleared"
+    );
+}
+
+#[test]
+fn no_distribution_work_does_not_start_the_job() {
+    // A user with events but no dirty day and no `distribute` row must not do
+    // distribution work: existing ticks (and existing history) stay untouched.
+    let repo = FakeDigestRepo::new("u-1");
+    repo.mutate(|state| {
+        state.events = day_events("2026-01-02", "2026-01-02");
+        state.jobs.insert(JOB_BACKFILL.to_string(), done_job());
+    });
+    let taxonomy = FakeTaxonomyRepo::empty();
+
+    let report = poll(run_digest_tick_user(&repo, &taxonomy, "u-1", 7, today()));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        repo.job(JOB_DISTRIBUTE),
+        None,
+        "no dirty day ⇒ no history walk"
+    );
+    assert!(
+        repo.state().distribution_updates.is_empty(),
+        "no event was touched"
+    );
+    assert_eq!(
+        repo.distribution_values().get("ev-2026-01-02"),
+        Some(&None),
+        "the stored value stays NULL"
+    );
 }

@@ -33,6 +33,7 @@ use chrono_tz::Tz;
 
 use crate::time::{civil_date_in_zone, parse_iana_tz, rfc3339_to_unix_secs, unix_secs_to_rfc3339};
 
+pub mod distribute;
 pub mod queue;
 pub mod repo;
 pub mod sleep;
@@ -41,11 +42,13 @@ pub mod tick;
 #[cfg(test)]
 mod tests;
 
+pub use distribute::distribute_event_durations;
 pub use queue::{DigestJobKind, DigestQueueMessage, WorkerQueueMessage};
 pub use repo::{
     build_event_spans_by_google_ids_sql, dirty_dates_for_span, dirty_dates_for_spans,
-    sleep_target_secs_from_params, DigestEventRow, DigestRepo, EventSpan, EventSpanKeyRow,
-    EventSpanRow, JobStatus, ReclassifyRow, DIGEST_EVENT_SPANS_MAX_IDS, DIGEST_MARK_DIRTY_CHUNK_SIZE,
+    sleep_target_secs_from_params, DigestEventRow, DigestRepo, DirtyConsumer, DirtyDay, EventSpan,
+    EventSpanKeyRow, EventSpanRow, JobStatus, ReclassifyRow, DIGEST_EVENT_SPANS_MAX_IDS,
+    DIRTY_DAYS_MARK_CHUNK_SIZE,
 };
 pub use sleep::{
     bed_minutes_past_noon, marker_kind, resolve_sleep_category_id, wake_minutes_past_midnight,
@@ -54,8 +57,8 @@ pub use sleep::{
 };
 pub use tick::{
     digest_status, ensure_backfill_job, run_digest_tick, run_digest_tick_user, BackfillJob,
-    DigestStatus, DigestTickReport, JOB_BACKFILL, JOB_DONE, JOB_RECLASSIFY, JOB_RUNNING,
-    DIGEST_TICK_BUDGET_DAYS, RECLASSIFY_BATCH_LIMIT,
+    DigestStatus, DigestTickReport, JOB_BACKFILL, JOB_DISTRIBUTE, JOB_DONE, JOB_RECLASSIFY,
+    JOB_RUNNING, DIGEST_TICK_BUDGET_DAYS, RECLASSIFY_BATCH_LIMIT,
 };
 
 /// A cached calendar event as the digest reads it.
@@ -81,6 +84,8 @@ pub struct DigestEvent {
     pub recurrence: String,
     pub status: String,
     pub deleted: bool,
+    /// Stored `distributed_duration_seconds`; `None` = never computed.
+    pub distributed_duration_seconds: Option<i64>,
 }
 
 /// One category's post-share seconds on a date.
@@ -305,58 +310,16 @@ struct SegKey {
 
 /// Seconds per segment after overlap sharing, in the pool's order.
 ///
-/// The port of `events.py`'s `handle_overlapping_event_durations`, in integer
-/// seconds on absolute instants:
-///
-/// * boundaries are every segment start and end;
-/// * for each adjacent slice with `secs > 0`, the *active* segments are those
-///   covering it (`start <= slice_start && end >= slice_end`, the Python
-///   predicate);
-/// * `base = secs / n` goes to every active segment, and the `secs % n`
-///   leftover seconds go one each to the active segments with the smallest
-///   event id (string order).
-///
-/// The parts always sum to the slice length, so nothing is created or lost.
+/// A thin adapter over [`distribute::share_intervals`]: the segment's identity
+/// is its [`SegKey`] (event id, then creation order), which is exactly the
+/// interval tuple's `(id, ord)` tie-break. See that function for the algorithm
+/// (the port of `events.py`'s `handle_overlapping_event_durations`).
 fn share_seconds(segments: &[Segment]) -> Vec<i64> {
-    let mut out = vec![0_i64; segments.len()];
-    if segments.is_empty() {
-        return out;
-    }
-    let mut boundaries: Vec<i64> = Vec::with_capacity(segments.len() * 2);
-    for segment in segments {
-        boundaries.push(segment.start);
-        boundaries.push(segment.end);
-    }
-    boundaries.sort_unstable();
-    boundaries.dedup();
-
-    let mut order: Vec<usize> = Vec::new();
-    for window in boundaries.windows(2) {
-        let (slice_start, slice_end) = (window[0], window[1]);
-        let slice_secs = slice_end - slice_start;
-        if slice_secs <= 0 {
-            continue;
-        }
-        order.clear();
-        order.extend(
-            segments
-                .iter()
-                .enumerate()
-                .filter(|(_, segment)| segment.start <= slice_start && segment.end >= slice_end)
-                .map(|(index, _)| index),
-        );
-        if order.is_empty() {
-            continue;
-        }
-        let active = order.len() as i64;
-        let base = slice_secs / active;
-        let remainder = slice_secs % active;
-        order.sort_by(|&left, &right| segments[left].key.cmp(&segments[right].key));
-        for (rank, &index) in order.iter().enumerate() {
-            out[index] += base + i64::from((rank as i64) < remainder);
-        }
-    }
-    out
+    let intervals: Vec<(String, usize, i64, i64)> = segments
+        .iter()
+        .map(|segment| (segment.key.id.clone(), segment.key.ord, segment.start, segment.end))
+        .collect();
+    distribute::share_intervals(&intervals)
 }
 
 /// Splits `[start, end)` into `(local hour, seconds)` buckets in `tz`.

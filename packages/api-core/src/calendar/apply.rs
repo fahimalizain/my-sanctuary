@@ -324,6 +324,9 @@ pub fn row_from_new_event(
         category_id: event.category_id,
         is_self_organized: event.is_self_organized,
         event_type: event.event_type,
+        // Digest-owned and never written by the cache upsert: a freshly
+        // inserted row has no overlap-shared value yet.
+        distributed_duration_seconds: None,
         created_at: now_rfc3339.to_string(),
         updated_at: now_rfc3339.to_string(),
         deleted_at: None,

@@ -39,6 +39,7 @@ pub fn event(
         recurrence: String::new(),
         status: "confirmed".to_string(),
         deleted: false,
+        distributed_duration_seconds: None,
     }
 }
 

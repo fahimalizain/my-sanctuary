@@ -1178,8 +1178,9 @@ impl D1CalendarEventRepo {
     /// Google cache is the source of truth, and a lost mark only delays a
     /// rebuild — while a failed event write loses real data.
     ///
-    /// One statement for the whole chunk: the union of every event's stored and
-    /// incoming spans (`mark_dirty_dates` chunks it under D1's bind limit).
+    /// One batch for the whole chunk: the union of every event's stored and
+    /// incoming spans, marked for both consumers (`dirty_day_statements` chunks
+    /// each consumer's rows under D1's bind limit).
     async fn apply_dirty(&self, pending: &DirtyChunk, now_rfc3339: &str) {
         let Some(user_id) = pending.user_id.as_deref() else {
             return;

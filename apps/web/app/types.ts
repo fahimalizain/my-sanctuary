@@ -69,6 +69,12 @@ export interface CalendarEvent {
    * `''` / missing = unknown (legacy rows).
    */
   event_type?: string;
+  /**
+   * Integer seconds after fair overlap sharing (digest-derived). `null` /
+   * missing = not computed yet — fall back to the raw `start_time`/`end_time`
+   * span. Optional because optimistic/local rows and older workers omit it.
+   */
+  distributed_duration_seconds?: number | null;
 }
 
 export type CalendarSyncAggregateStatus =
@@ -1161,13 +1167,13 @@ export interface RecordReport {
 // the client's own formatting of `seconds`.
 // ──────────────────────────────────────────
 
-// One group's gross seconds across the window.
+// One group's overlap-shared seconds across the window.
 export interface ConsumptionGroupTotal {
   group: string;
   seconds: number;
 }
 
-// One platform's gross seconds across the window.
+// One platform's overlap-shared seconds across the window.
 export interface ConsumptionRow {
   platform: string;
   /** `"series" | "social" | "messaging" | "gaming"`. */
@@ -1175,7 +1181,7 @@ export interface ConsumptionRow {
   seconds: number;
   /** Event count — adjacent blocks are never merged. */
   sessions: number;
-  /** The single longest block's seconds. */
+  /** The single largest distributed duration. */
   longest_seconds: number;
 }
 

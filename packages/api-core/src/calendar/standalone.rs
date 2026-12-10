@@ -699,6 +699,7 @@ mod tests {
             category_id: None,
             is_self_organized: true,
             event_type: "default".to_string(),
+            distributed_duration_seconds: None,
             created_at: "2023-11-14T22:13:20Z".to_string(),
             updated_at: "2023-11-14T22:13:20Z".to_string(),
             deleted_at: None,
