@@ -342,10 +342,9 @@ impl DigestRepo for D1DigestRepo {
     }
 
     async fn replace_day(&self, user_id: &str, day: &DayDigest) -> Result<(), RepoError> {
-        // A logical replace, not a transaction: DELETEs then INSERTs, so a
-        // crash midway leaves a partial day that the next dirty rebuild
-        // repairs. Idempotence is what matters — a second identical run leaves
-        // identical rows.
+        // One batch = one implicit transaction: concurrent rebuilds of the same
+        // day cannot interleave a DELETE between another run's INSERTs.
+        let mut stmts = Vec::with_capacity(3);
         for sql in [
             DIGEST_DELETE_CATEGORY_SQL,
             DIGEST_DELETE_HOURS_SQL,
@@ -356,7 +355,7 @@ impl DigestRepo for D1DigestRepo {
                 .prepare(sql)
                 .bind_refs(&[D1Type::Text(user_id), D1Type::Text(&day.local_date)])
                 .map_err(backend)?;
-            run_stmt(stmt).await?;
+            stmts.push(stmt);
         }
 
         let category_rows: Vec<(String, i64)> = day
@@ -366,12 +365,7 @@ impl DigestRepo for D1DigestRepo {
             .collect();
         for chunk in category_rows.chunks(DIGEST_CATEGORY_INSERT_CHUNK_SIZE) {
             let (sql, args) = build_digest_category_insert_sql(user_id, &day.local_date, chunk);
-            let stmt = self
-                .db
-                .prepare(&sql)
-                .bind_refs(&bind_text(&args))
-                .map_err(backend)?;
-            run_stmt(stmt).await?;
+            stmts.push(super::prepare_text(&self.db, &sql, &args)?);
         }
 
         let hour_rows: Vec<(i64, String, i64)> = day
@@ -381,12 +375,7 @@ impl DigestRepo for D1DigestRepo {
             .collect();
         for chunk in hour_rows.chunks(DIGEST_HOUR_INSERT_CHUNK_SIZE) {
             let (sql, args) = build_digest_hour_insert_sql(user_id, &day.local_date, chunk);
-            let stmt = self
-                .db
-                .prepare(&sql)
-                .bind_refs(&bind_text(&args))
-                .map_err(backend)?;
-            run_stmt(stmt).await?;
+            stmts.push(super::prepare_text(&self.db, &sql, &args)?);
         }
 
         let night_rows: Vec<NightInsert> = day
@@ -404,12 +393,12 @@ impl DigestRepo for D1DigestRepo {
             .collect();
         for chunk in night_rows.chunks(DIGEST_NIGHT_INSERT_CHUNK_SIZE) {
             let (sql, args) = build_digest_night_insert_sql(user_id, chunk);
-            let stmt = self
-                .db
-                .prepare(&sql)
-                .bind_refs(&bind_text(&args))
-                .map_err(backend)?;
-            run_stmt(stmt).await?;
+            stmts.push(super::prepare_text(&self.db, &sql, &args)?);
+        }
+
+        let results = super::run_batch(&self.db, stmts).await?;
+        for result in &results {
+            super::result_changes(result)?;
         }
 
         let algo_version = api_core::ALGO_VERSION.to_string();

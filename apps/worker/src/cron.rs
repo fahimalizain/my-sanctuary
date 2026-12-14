@@ -120,8 +120,10 @@ async fn run_digest(env: &Env, now_unix: i64) {
         report.remaining,
         report.errors.len()
     );
-    // Latency: pull the next tick forward instead of waiting for the cron.
-    if report.remaining {
+    // Latency: pull the next tick forward instead of waiting for the cron. Only
+    // a clean partial tick re-enqueues; on error the cron retries, so a failing
+    // chain ends instead of feeding itself.
+    if report.remaining && report.errors.is_empty() {
         if let Some(user_id) = report.user_id {
             match env.queue("CALENDAR_SYNC") {
                 Ok(queue) => {

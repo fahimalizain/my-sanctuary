@@ -52,7 +52,9 @@ async fn run_digest_for_user(env: &Env, user_id: &str, now_unix: i64) -> Result<
         report.kept_dirty,
         report.remaining
     );
-    if report.remaining {
+    // Re-enqueue only a clean partial tick: an errored one would feed itself
+    // forever. The cron retries, so the chain ends here.
+    if report.remaining && report.errors.is_empty() {
         // Same pattern as the calendar re-enqueue: the follow-up is a new
         // message, so this one is acked either way.
         match env.queue("CALENDAR_SYNC") {
