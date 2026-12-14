@@ -897,10 +897,10 @@ impl JobStatus {
 /// applies the real migrations and round-trips a day in `cargo test -p
 /// d1-sync`).
 ///
-/// `replace_day` is a **logical** replace, not a transaction: the DELETEs and
-/// INSERTs run in sequence, and a crash midway leaves a partial day that the
-/// next dirty rebuild repairs. Idempotence matters more than atomicity here —
-/// running the same day twice must leave identical rows.
+/// `replace_day` is a **logical** replace, not required to be atomic: the
+/// DELETEs and INSERTs are idempotent, so running the same day twice leaves
+/// identical rows. `D1DigestRepo` runs them as one batch (atomic);
+/// `SqliteDigestRepo` does not.
 #[async_trait(?Send)]
 pub trait DigestRepo: Send + Sync {
     /// Upserts dirty days for one consumer (`enqueued_at` refreshed). Empty
