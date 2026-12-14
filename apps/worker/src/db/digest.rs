@@ -342,8 +342,9 @@ impl DigestRepo for D1DigestRepo {
     }
 
     async fn replace_day(&self, user_id: &str, day: &DayDigest) -> Result<(), RepoError> {
-        // One batch = one implicit transaction: concurrent rebuilds of the same
-        // day cannot interleave a DELETE between another run's INSERTs.
+        // One batch = one implicit transaction: deletes, inserts and the meta
+        // upsert land together, and concurrent rebuilds of the same day cannot
+        // interleave.
         let mut stmts = Vec::with_capacity(3);
         for sql in [
             DIGEST_DELETE_CATEGORY_SQL,
@@ -396,11 +397,6 @@ impl DigestRepo for D1DigestRepo {
             stmts.push(super::prepare_text(&self.db, &sql, &args)?);
         }
 
-        let results = super::run_batch(&self.db, stmts).await?;
-        for result in &results {
-            super::result_changes(result)?;
-        }
-
         let algo_version = api_core::ALGO_VERSION.to_string();
         let tracked = day.tracked_seconds.to_string();
         let sleep = day.sleep_seconds.to_string();
@@ -417,7 +413,13 @@ impl DigestRepo for D1DigestRepo {
                 D1Type::Text(&day.computed_at),
             ])
             .map_err(backend)?;
-        run_stmt(stmt).await
+        stmts.push(stmt);
+
+        let results = super::run_batch(&self.db, stmts).await?;
+        for result in &results {
+            super::result_changes(result)?;
+        }
+        Ok(())
     }
 
     async fn load_events_touching(
