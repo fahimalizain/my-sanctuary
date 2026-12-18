@@ -1373,7 +1373,7 @@ test('dragging an all-day chip onto the timed grid converts it to instants', asy
     await act(async () => {
       allDayChipPointerDown(session.current!, 'e1', dom.chipEl, 10);
     });
-    // Down into the grid: a 30-minute default range at 09:00.
+    // Down into the grid: a 15-minute default range at 09:00.
     await movePointer(dom.gridY(9 * 60));
     await dropPointer(dom.gridY(9 * 60));
     await settle();
@@ -1386,7 +1386,7 @@ test('dragging an all-day chip onto the timed grid converts it to instants', asy
   assert.deepEqual(patches[0].body, {
     is_all_day: false,
     start: new Date(2026, 9, 19, 9, 0, 0, 0).toISOString(),
-    end: new Date(2026, 9, 19, 9, 30, 0, 0).toISOString(),
+    end: new Date(2026, 9, 19, 9, 15, 0, 0).toISOString(),
   });
 });
 

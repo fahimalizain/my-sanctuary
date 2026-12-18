@@ -231,13 +231,24 @@ test('toAllDayRange: Tue → Tue 00:00 to Wed 00:00', () => {
   assert.equal(r.end.getHours(), 0);
 });
 
-test('toTimedRange: 14:00 → 14:00–14:30', () => {
+test('toTimedRange: 14:00 → 14:00–14:15', () => {
   const tue = localDay(2024, 0, 2);
   const r = toTimedRange(slot(tue, 14 * 60));
   assert.equal(r.start.getHours(), 14);
   assert.equal(r.start.getMinutes(), 0);
   assert.equal(r.end.getHours(), 14);
-  assert.equal(r.end.getMinutes(), 30);
+  assert.equal(r.end.getMinutes(), 15);
+});
+
+test('toTimedRange: 23:50 is pulled back to 23:45–24:00', () => {
+  const tue = localDay(2024, 0, 2);
+  const r = toTimedRange(slot(tue, 23 * 60 + 50));
+  assert.equal(r.start.getDate(), 2);
+  assert.equal(r.start.getHours(), 23);
+  assert.equal(r.start.getMinutes(), 45);
+  assert.equal(r.end.getDate(), 3);
+  assert.equal(r.end.getHours(), 0);
+  assert.equal(r.end.getMinutes(), 0);
 });
 
 test('allDayGrabOffsetDays: grab Wed of Mon-start → 2', () => {

@@ -50,7 +50,7 @@ export const SNAP_STEP_MIN_PX = 6;
 export const SNAP_STEP_COARSEST =
   SNAP_STEP_COARSE_LADDER[SNAP_STEP_COARSE_LADDER.length - 1];
 /** Default duration for a click-created event. */
-export const DEFAULT_EVENT_DURATION_MIN = 30;
+export const DEFAULT_EVENT_DURATION_MIN = 15;
 
 // Deterministic palette for event chips. Keyed off a hash of calendar_id
 // (fallback event id) so the same calendar always paints the same color.
