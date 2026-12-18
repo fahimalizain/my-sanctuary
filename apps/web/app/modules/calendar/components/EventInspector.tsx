@@ -21,6 +21,7 @@ import { eventChipColor } from '../lib/calendar-model';
 import { notionEventCssVars } from '../lib/event-colors';
 import { isTempEventId } from '../lib/event-overlays';
 import { DESKTOP_MQ, eventChipSelector } from '../lib/inspector-anchor';
+import { useVisualViewport } from '../hooks/useVisualViewport';
 import {
   allDayRangeToTimed,
   applyAllDayStartDate,
@@ -708,6 +709,7 @@ export function EventInspector({
   // Committed (trimmed) description — blank is a valid clear, unlike title.
   const savedDescriptionRef = useRef((event.description ?? '').trim());
   const isDesktop = useIsDesktop();
+  const viewport = useVisualViewport(!isDesktop);
   const rect = useChipRect(event.id);
   const hidden = isDragging;
   // Mobile drawer: new drafts open expanded (title focus); taps peek.
@@ -1020,6 +1022,11 @@ export function EventInspector({
         'pointer-events-none fixed inset-0 z-[60]',
         hidden && 'invisible',
       )}
+      style={
+        viewport
+          ? { top: viewport.top, height: viewport.height, bottom: 'auto' }
+          : undefined
+      }
       data-event-inspector
     >
       <button
@@ -1039,7 +1046,11 @@ export function EventInspector({
         aria-label="Event details"
         className="pointer-events-auto absolute inset-x-0 bottom-0 flex flex-col overflow-hidden rounded-t-2xl border-t border-border bg-cream shadow-lg transition-[max-height] duration-200 ease-out motion-reduce:transition-none"
         style={{
-          maxHeight: expanded ? '85dvh' : PEEK_SHEET_HEIGHT,
+          maxHeight: expanded
+            ? viewport
+              ? `min(85dvh, ${Math.round(viewport.height * 0.85)}px)`
+              : '85dvh'
+            : PEEK_SHEET_HEIGHT,
         }}
       >
         {!expanded && (

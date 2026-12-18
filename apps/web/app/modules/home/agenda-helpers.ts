@@ -1370,6 +1370,26 @@ export function splitWaitingRows(items: AgendaItemRecord[]): {
   return { waiting, rest };
 }
 
+/** Splits the remaining living rows into the day's **Skipped section** and
+ *  everything else: skipped occurrences leave the main pile so a declined
+ *  routine sits behind its count instead of diluting the plan. Keeps input
+ *  order in both piles and never mutates the input. */
+export function splitSkippedRows(items: AgendaItemRecord[]): {
+  skipped: AgendaItemRecord[];
+  rest: AgendaItemRecord[];
+} {
+  const skipped: AgendaItemRecord[] = [];
+  const rest: AgendaItemRecord[] = [];
+  for (const entry of items) {
+    if (entry.kind === 'occurrence' && entry.occurrence?.status === 'skipped') {
+      skipped.push(entry);
+    } else {
+      rest.push(entry);
+    }
+  }
+  return { skipped, rest };
+}
+
 /** The collapsed Waiting section's whole header copy (ADR 0011 § Agenda):
  *  the count is the summary, and clicking the row reveals the tasks. Kept
  *  pure so the pluralization is testable without mounting the page. */
@@ -1399,16 +1419,24 @@ export function completedSectionLabel(count: number): string {
   return `${count} completed`;
 }
 
+/** The collapsed Skipped section's whole header copy: the count is the
+ *  summary and clicking reveals the declined occurrences. */
+export function skippedSectionLabel(count: number): string {
+  if (count <= 0) return 'No skipped items';
+  return `${count} skipped`;
+}
+
 /** The main pile's placeholder copy when it holds no rows — `null` means the
- *  day paints no placeholder. A Completed dump alone is the day's content, so
- *  "Nothing planned" above it would contradict the rows below. Waiting rows
- *  keep the "else" form: their own section above holds the plan. */
+ *  day paints no placeholder. A Completed or Skipped dump alone is the day's
+ *  content, so "Nothing planned" above it would contradict the rows below.
+ *  Waiting rows keep the "else" form: their own section above holds the plan. */
 export function emptyMainPileLabel(
   waitingCount: number,
   completedCount: number,
+  skippedCount: number,
 ): string | null {
   if (waitingCount > 0) return 'Nothing else planned';
-  return completedCount > 0 ? null : 'Nothing planned';
+  return completedCount > 0 || skippedCount > 0 ? null : 'Nothing planned';
 }
 
 /** What one dnd-kit drop should do — the pure decision HomePage's

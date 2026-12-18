@@ -1830,10 +1830,10 @@ export function HomePage() {
   const [scrollTodayPending, setScrollTodayPending] = useState(false);
 
   /** Success notice's Show: paint the flash and open any collapsed section
-   *  holding the row (Waiting or Completed), then scroll once that commit is
-   *  in the DOM. The clipped body must never be used as the scroll geometry —
-   *  its rows are stacked outside the zero-height grid row until the section
-   *  expands. */
+   *  holding the row (Waiting, Completed, or Skipped), then scroll once that
+   *  commit is in the DOM. The clipped body must never be used as the scroll
+   *  geometry — its rows are stacked outside the zero-height grid row until
+   *  the section expands. */
   const showDestination = (notice: ActionNotice) => {
     setFlashItemId(notice.itemId);
     setPendingShow(notice);

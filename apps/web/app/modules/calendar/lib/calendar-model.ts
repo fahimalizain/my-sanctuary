@@ -34,7 +34,7 @@ export function dayNameShort(date: Date): string {
 }
 
 /**
- * Click-to-create range from a snapped slot: default 30 min, kept inside the day.
+ * Click-to-create range from a snapped slot: default 15 min, kept inside the day.
  */
 export function clickCreateTimesFromSlot(slot: DragSlot): TimedRange {
   return toTimedRange(slot);
@@ -57,7 +57,7 @@ export interface KeyboardCreateRangeInput {
  *
  * When the now-line's civil day is visible, start on the next 30-minute
  * boundary (exact boundaries stay put) and reuse `toTimedRange`, so a late
- * ceil such as 23:50 → 24:00 is pulled back to 23:30–24:00 instead of
+ * ceil such as 23:50 → 24:00 is pulled back to 23:45–24:00 instead of
  * spilling into the next day. Otherwise the first visible day at 09:00.
  * Invalid dates fall back so a malformed clock can never throw or produce
  * NaN instants.
