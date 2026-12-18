@@ -1,4 +1,3 @@
-import { useEffect, useRef, useState } from 'react';
 import { useDroppable } from '@dnd-kit/core';
 import {
   SortableContext,
@@ -16,17 +15,20 @@ import {
   isAgendaRowDraggable,
   partitionAgendaItems,
   shouldShowWaitingSection,
+  skippedSectionLabel,
+  splitSkippedRows,
   splitWaitingRows,
   waitingSectionLabel,
 } from './agenda-helpers';
 import { dayElementId, waitingDayElementId } from './agenda-dom';
 import { canMoveToToday, type AgendaRowHandlers } from './agenda-row-contract';
+import { useCollapsedSection } from './useCollapsedSection';
 
 /** One day of the stream: sticky header (with the past-day catch-up), the
  *  Waiting section (ADR 0011 — the day's living `WAITING` rows, between the
  *  header and the main pile), the living pile as its own droppable + sortable
- *  list (past days are not drop targets), then the Completed dump — collapsed
- *  behind its count, never draggable, never a drop target. */
+ *  list (past days are not drop targets), then the Completed and Skipped
+ *  dumps — collapsed behind their counts, never draggable, never drop targets. */
 export function AgendaDay({
   day,
   serverToday,
@@ -55,7 +57,17 @@ export function AgendaDay({
   // is never painted twice. Each pile gets its own SortableContext; a drop on
   // the Waiting section is a hand-off (or a waiting in-section move), never a
   // normal day reschedule.
-  const { waiting, rest } = splitWaitingRows(living);
+  const { waiting, rest: nonWaiting } = splitWaitingRows(living);
+  const { skipped, rest } = splitSkippedRows(nonWaiting);
+  // Collapsed sections keep their bodies mounted (with `inert`) so the
+  // grid-rows transition can close again and Show can still find a highlighted
+  // row before the open state commits.
+  const { expanded: waitingExpanded, toggle: toggleWaiting } =
+    useCollapsedSection(waiting, highlightedItemId);
+  const { expanded: completedExpanded, toggle: toggleCompleted } =
+    useCollapsedSection(completed, highlightedItemId);
+  const { expanded: skippedExpanded, toggle: toggleSkipped } =
+    useCollapsedSection(skipped, highlightedItemId);
   const pendingCount = items.filter(isAgendaItemPending).length;
   // The count above includes a running occurrence, but the sweep leaves it
   // behind — the button may only appear when something would actually move.
@@ -73,66 +85,17 @@ export function AgendaDay({
     isPast,
     dragging,
   );
-  // The section is collapsed by default — a day with a long waiting list would
-  // otherwise push the actual plan below the fold. The count in the header is
-  // the whole collapsed state; clicking slides the rows open. Keep the body
-  // mounted (with `inert`) so the grid-rows transition can close again and
-  // Show can still find a highlighted row before the open state commits.
-  const [waitingOpen, setWaitingOpen] = useState(false);
   const waitingBodyId = `waiting-body-${day}`;
   const waitingCountLabel = waitingSectionLabel(waiting.length);
-  const highlightedWaiting =
-    highlightedItemId !== null &&
-    waiting.some((entry) => entry.id === highlightedItemId);
-  const waitingExpanded = waitingOpen || highlightedWaiting;
-  useEffect(() => {
-    if (highlightedWaiting) setWaitingOpen(true);
-  }, [highlightedWaiting]);
-  // A row handed into a previously empty section should reveal itself; the
-  // count would otherwise be the only feedback once the drop zone unmounts.
-  const previousWaitingCount = useRef(waiting.length);
-  useEffect(() => {
-    if (waiting.length > previousWaitingCount.current) setWaitingOpen(true);
-    previousWaitingCount.current = waiting.length;
-  }, [waiting.length]);
-  // Leaving zero behind must not keep the next arrival open by default.
-  useEffect(() => {
-    if (waiting.length === 0) setWaitingOpen(false);
-  }, [waiting.length]);
-  // The Completed dump collapses for the same reason: a past day can park a
-  // long list under a plan it no longer has. The count is the summary; a
-  // highlighted row (the success notice's Show) expands it in the same render
-  // so the scroll geometry is already open, exactly like Waiting.
-  const [completedOpen, setCompletedOpen] = useState(false);
-  const completedBodyId = `completed-body-${day}`;
-  const completedCountLabel = completedSectionLabel(completed.length);
-  const highlightedCompleted =
-    highlightedItemId !== null &&
-    completed.some((entry) => entry.id === highlightedItemId);
-  const completedExpanded = completedOpen || highlightedCompleted;
-  useEffect(() => {
-    if (highlightedCompleted) setCompletedOpen(true);
-  }, [highlightedCompleted]);
-  // A row just checked off parks in the dump; reveal it so the action has a
-  // visible destination (and its uncheck stays reachable).
-  const previousCompletedCount = useRef(completed.length);
-  useEffect(() => {
-    if (completed.length > previousCompletedCount.current)
-      setCompletedOpen(true);
-    previousCompletedCount.current = completed.length;
-  }, [completed.length]);
-  useEffect(() => {
-    if (completed.length === 0) setCompletedOpen(false);
-  }, [completed.length]);
-  // A Completed dump alone is the day's content — no "Nothing planned" line
-  // above it.
+  // A Completed or Skipped dump alone is the day's content — no "Nothing
+  // planned" line above it.
   const mainPilePlaceholder =
     rest.length === 0
-      ? emptyMainPileLabel(waiting.length, completed.length)
+      ? emptyMainPileLabel(waiting.length, completed.length, skipped.length)
       : null;
-  // A past day's empty main pile is not a drop target, so a Completed-only
-  // day must not leave a dead 40px band above the dump.
-  const completedOnlyPastDay =
+  // A past day's empty main pile is not a drop target, so a dump-only day must
+  // not leave a dead 40px band above the dumps.
+  const dumpOnlyPastDay =
     isPast && rest.length === 0 && mainPilePlaceholder === null;
   const { setNodeRef, isOver } = useDroppable({
     id: dayElementId(day),
@@ -231,7 +194,7 @@ export function AgendaDay({
           >
             <button
               type="button"
-              onClick={() => setWaitingOpen((open) => !open)}
+              onClick={toggleWaiting}
               aria-expanded={waitingExpanded}
               aria-controls={waitingBodyId}
               className={cn(
@@ -255,7 +218,7 @@ export function AgendaDay({
               aria-hidden={!waitingExpanded}
               inert={!waitingExpanded}
               className={cn(
-                'grid transition-[grid-template-rows] [transition-duration:200ms] [transition-timing-function:ease-out] motion-reduce:transition-none',
+                'grid grid-cols-1 transition-[grid-template-rows] [transition-duration:200ms] [transition-timing-function:ease-out] motion-reduce:transition-none',
                 waitingExpanded ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]',
               )}
             >
@@ -317,7 +280,7 @@ export function AgendaDay({
           className={
             isOver
               ? 'min-h-10 rounded-lg bg-primary/5 px-1 py-2 ring-1 ring-primary/20 transition-colors'
-              : completedOnlyPastDay
+              : dumpOnlyPastDay
                 ? 'px-1 transition-colors'
                 : 'min-h-10 px-1 py-2 transition-colors'
           }
@@ -359,54 +322,105 @@ export function AgendaDay({
       </SortableContext>
 
       {completed.length > 0 && (
-        <section
-          className="px-1 pb-2"
-          aria-label={`Completed · ${agendaDateLabel(day, serverToday)}`}
-        >
-          <button
-            type="button"
-            onClick={() => setCompletedOpen((open) => !open)}
-            aria-expanded={completedExpanded}
-            aria-controls={completedBodyId}
-            className="mt-2 flex w-full items-center gap-1.5 rounded-lg px-1 py-1 text-left text-xs font-medium tracking-wide text-muted-foreground transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-          >
-            <ChevronDown
-              className={cn(
-                'h-3.5 w-3.5 shrink-0 transition-transform [transition-duration:200ms] motion-reduce:transition-none',
-                completedExpanded ? 'rotate-0' : '-rotate-90',
-              )}
-              aria-hidden
-            />
-            <span>{completedCountLabel}</span>
-          </button>
-          <div
-            id={completedBodyId}
-            aria-hidden={!completedExpanded}
-            inert={!completedExpanded}
-            className={cn(
-              'grid transition-[grid-template-rows] [transition-duration:200ms] [transition-timing-function:ease-out] motion-reduce:transition-none',
-              completedExpanded ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]',
-            )}
-          >
-            <div className="min-h-0 overflow-clip">
-              <div className="space-y-2 pt-2">
-                {completed.map((entry) => (
-                  <AgendaItemRow
-                    key={entry.id}
-                    item={entry}
-                    isDragging={false}
-                    showHandle={false}
-                    serverToday={serverToday}
-                    highlighted={highlightedItemId === entry.id}
-                    pending={handlers.pendingOf(entry.id)}
-                    {...handlers}
-                  />
-                ))}
-              </div>
-            </div>
-          </div>
-        </section>
+        <CollapsedDump
+          title="Completed"
+          day={day}
+          serverToday={serverToday}
+          countLabel={completedSectionLabel(completed.length)}
+          expanded={completedExpanded}
+          onToggle={toggleCompleted}
+          rows={completed}
+          handlers={handlers}
+          highlightedItemId={highlightedItemId}
+        />
       )}
+
+      {skipped.length > 0 && (
+        <CollapsedDump
+          title="Skipped"
+          day={day}
+          serverToday={serverToday}
+          countLabel={skippedSectionLabel(skipped.length)}
+          expanded={skippedExpanded}
+          onToggle={toggleSkipped}
+          rows={skipped}
+          handlers={handlers}
+          highlightedItemId={highlightedItemId}
+        />
+      )}
+    </section>
+  );
+}
+
+function CollapsedDump({
+  title,
+  day,
+  serverToday,
+  countLabel,
+  expanded,
+  onToggle,
+  rows,
+  handlers,
+  highlightedItemId,
+}: {
+  title: 'Completed' | 'Skipped';
+  day: string;
+  serverToday: string;
+  countLabel: string;
+  expanded: boolean;
+  onToggle: () => void;
+  rows: AgendaItemRecord[];
+  handlers: AgendaRowHandlers;
+  highlightedItemId: string | null;
+}) {
+  const bodyId = `${title.toLowerCase()}-body-${day}`;
+  return (
+    <section
+      className="px-1 pb-2"
+      aria-label={`${title} · ${agendaDateLabel(day, serverToday)}`}
+    >
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={expanded}
+        aria-controls={bodyId}
+        className="mt-2 flex w-full items-center gap-1.5 rounded-lg px-1 py-1 text-left text-xs font-medium tracking-wide text-muted-foreground transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+      >
+        <ChevronDown
+          className={cn(
+            'h-3.5 w-3.5 shrink-0 transition-transform [transition-duration:200ms] motion-reduce:transition-none',
+            expanded ? 'rotate-0' : '-rotate-90',
+          )}
+          aria-hidden
+        />
+        <span>{countLabel}</span>
+      </button>
+      <div
+        id={bodyId}
+        aria-hidden={!expanded}
+        inert={!expanded}
+        className={cn(
+          'grid grid-cols-1 transition-[grid-template-rows] [transition-duration:200ms] [transition-timing-function:ease-out] motion-reduce:transition-none',
+          expanded ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]',
+        )}
+      >
+        <div className="min-h-0 overflow-clip">
+          <div className="space-y-2 pt-2">
+            {rows.map((entry) => (
+              <AgendaItemRow
+                key={entry.id}
+                item={entry}
+                isDragging={false}
+                showHandle={false}
+                serverToday={serverToday}
+                highlighted={highlightedItemId === entry.id}
+                pending={handlers.pendingOf(entry.id)}
+                {...handlers}
+              />
+            ))}
+          </div>
+        </div>
+      </div>
     </section>
   );
 }

@@ -85,7 +85,9 @@ import {
   reschedulePresets,
   runAgendaWriteFlow,
   shouldShowWaitingSection,
+  skippedSectionLabel,
   splitBacklogSection,
+  splitSkippedRows,
   splitWaitingRows,
   streamBounds,
   streamItemsOf,
@@ -2733,6 +2735,72 @@ test('splitWaitingRows: empty input yields two empty piles; no mutation', () => 
   before.forEach((entry, i) => assert.equal(pile[i], entry));
 });
 
+test("splitSkippedRows: skipped occurrences leave the main pile", () => {
+  const skippedA = { ...occurrenceItem('a', 'skipped'), sort_order: 1 };
+  const pending = { ...occurrenceItem('b', 'pending'), sort_order: 2 };
+  const skippedB = { ...occurrenceItem('c', 'skipped'), sort_order: 3 };
+  const done = { ...occurrenceItem('d', 'done'), sort_order: 4 };
+  const waiting = taskItem('t1', 'WAITING');
+  const pile = [skippedA, pending, skippedB, done, waiting];
+  const { skipped, rest } = splitSkippedRows(pile);
+  assert.deepEqual(
+    skipped.map((entry) => entry.id),
+    ['a', 'c'],
+  );
+  // Input order is kept in both piles — the caller has already sorted them.
+  assert.deepEqual(
+    rest.map((entry) => entry.id),
+    ['b', 'd', 't1'],
+  );
+});
+
+test('splitSkippedRows: tasks and non-skipped occurrences never skip', () => {
+  const pile = [
+    occurrenceItem('o1', 'pending'),
+    occurrenceItem('o2', 'in_progress'),
+    occurrenceItem('o3', 'done'),
+    taskItem('t1', 'OPEN'),
+    taskItem('t2', 'WAITING'),
+    taskItem('t3', 'COMPLETED'),
+    item('orphan', 0),
+  ];
+  const { skipped, rest } = splitSkippedRows(pile);
+  assert.deepEqual(skipped, []);
+  assert.deepEqual(
+    rest.map((entry) => entry.id),
+    ['o1', 'o2', 'o3', 't1', 't2', 't3', 'orphan'],
+  );
+});
+
+test('splitSkippedRows: deleted-routine skipped history still parks', () => {
+  const deletedSkipped = occurrenceItem('o-del', 'skipped', {
+    routineDeleted: true,
+  });
+  const pending = occurrenceItem('o-pending', 'pending');
+  const { skipped, rest } = splitSkippedRows([deletedSkipped, pending]);
+  assert.deepEqual(
+    skipped.map((entry) => entry.id),
+    ['o-del'],
+  );
+  assert.deepEqual(
+    rest.map((entry) => entry.id),
+    ['o-pending'],
+  );
+});
+
+test('splitSkippedRows: empty input yields two empty piles; no mutation', () => {
+  const { skipped, rest } = splitSkippedRows([]);
+  assert.deepEqual(skipped, []);
+  assert.deepEqual(rest, []);
+  const pile = [
+    occurrenceItem('a', 'skipped'),
+    occurrenceItem('b', 'pending'),
+  ];
+  const before = [...pile];
+  splitSkippedRows(pile);
+  before.forEach((entry, i) => assert.equal(pile[i], entry));
+});
+
 test('waitingSectionLabel: collapsed copy pluralizes the count', () => {
   assert.equal(waitingSectionLabel(0), 'No tasks waiting');
   assert.equal(waitingSectionLabel(1), '1 task in Waiting');
@@ -2757,14 +2825,23 @@ test('completedSectionLabel: collapsed copy carries the count', () => {
   assert.equal(completedSectionLabel(5), '5 completed');
 });
 
-test('emptyMainPileLabel: a Completed dump alone is not "Nothing planned"', () => {
+test('skippedSectionLabel: collapsed copy carries the count', () => {
+  assert.equal(skippedSectionLabel(0), 'No skipped items');
+  assert.equal(skippedSectionLabel(1), '1 skipped');
+  assert.equal(skippedSectionLabel(5), '5 skipped');
+});
+
+test('emptyMainPileLabel: a Completed or Skipped dump alone is not "Nothing planned"', () => {
   // An empty day keeps the plain placeholder.
-  assert.equal(emptyMainPileLabel(0, 0), 'Nothing planned');
+  assert.equal(emptyMainPileLabel(0, 0, 0), 'Nothing planned');
   // Waiting rows above make the main pile "else".
-  assert.equal(emptyMainPileLabel(2, 0), 'Nothing else planned');
-  assert.equal(emptyMainPileLabel(2, 3), 'Nothing else planned');
-  // Completed rows below are the day's content: no placeholder at all.
-  assert.equal(emptyMainPileLabel(0, 3), null);
+  assert.equal(emptyMainPileLabel(2, 0, 0), 'Nothing else planned');
+  assert.equal(emptyMainPileLabel(2, 3, 0), 'Nothing else planned');
+  assert.equal(emptyMainPileLabel(2, 0, 3), 'Nothing else planned');
+  // Completed/Skipped rows below are the day's content: no placeholder at all.
+  assert.equal(emptyMainPileLabel(0, 3, 0), null);
+  assert.equal(emptyMainPileLabel(0, 0, 3), null);
+  assert.equal(emptyMainPileLabel(0, 3, 1), null);
 });
 
 // ── resolveAgendaDrop (ADR 0011 Waiting drag matrix) ───────────────────
