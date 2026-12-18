@@ -21,7 +21,8 @@ before(async () => {
   act = rtl.act;
   cleanup = rtl.cleanup;
   renderHook = rtl.renderHook;
-  useCollapsedSection = (await import('./useCollapsedSection')).useCollapsedSection;
+  useCollapsedSection = (await import('./useCollapsedSection'))
+    .useCollapsedSection;
 });
 
 afterEach(() => {
@@ -39,7 +40,10 @@ function setup(
   highlightedItemId: string | null = null,
 ) {
   return renderHook(
-    ({ rows: nextRows, highlighted }: {
+    ({
+      rows: nextRows,
+      highlighted,
+    }: {
       rows: AgendaItemRecord[];
       highlighted: string | null;
     }) => useCollapsedSection(nextRows, highlighted),

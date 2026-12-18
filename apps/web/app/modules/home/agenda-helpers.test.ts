@@ -2735,7 +2735,7 @@ test('splitWaitingRows: empty input yields two empty piles; no mutation', () => 
   before.forEach((entry, i) => assert.equal(pile[i], entry));
 });
 
-test("splitSkippedRows: skipped occurrences leave the main pile", () => {
+test('splitSkippedRows: skipped occurrences leave the main pile', () => {
   const skippedA = { ...occurrenceItem('a', 'skipped'), sort_order: 1 };
   const pending = { ...occurrenceItem('b', 'pending'), sort_order: 2 };
   const skippedB = { ...occurrenceItem('c', 'skipped'), sort_order: 3 };
@@ -2792,10 +2792,7 @@ test('splitSkippedRows: empty input yields two empty piles; no mutation', () => 
   const { skipped, rest } = splitSkippedRows([]);
   assert.deepEqual(skipped, []);
   assert.deepEqual(rest, []);
-  const pile = [
-    occurrenceItem('a', 'skipped'),
-    occurrenceItem('b', 'pending'),
-  ];
+  const pile = [occurrenceItem('a', 'skipped'), occurrenceItem('b', 'pending')];
   const before = [...pile];
   splitSkippedRows(pile);
   before.forEach((entry, i) => assert.equal(pile[i], entry));

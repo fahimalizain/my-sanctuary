@@ -1381,10 +1381,7 @@ export function splitSkippedRows(items: AgendaItemRecord[]): {
   const skipped: AgendaItemRecord[] = [];
   const rest: AgendaItemRecord[] = [];
   for (const entry of items) {
-    if (
-      entry.kind === 'occurrence' &&
-      entry.occurrence?.status === 'skipped'
-    ) {
+    if (entry.kind === 'occurrence' && entry.occurrence?.status === 'skipped') {
       skipped.push(entry);
     } else {
       rest.push(entry);

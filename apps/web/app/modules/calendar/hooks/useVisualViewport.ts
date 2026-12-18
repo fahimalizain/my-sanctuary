@@ -12,7 +12,8 @@ export function useVisualViewport(enabled = true): VisualViewportBox | null {
   const [box, setBox] = useState<VisualViewportBox | null>(null);
 
   useEffect(() => {
-    const vv = typeof window === 'undefined' ? undefined : window.visualViewport;
+    const vv =
+      typeof window === 'undefined' ? undefined : window.visualViewport;
     if (!enabled || !vv) {
       setBox(null);
       return;
