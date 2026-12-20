@@ -67,40 +67,42 @@ fn materialize_window_empty_or_invalid_tz_falls_back_to_utc() {
 
 #[test]
 fn should_materialize_accepts_default_and_from_gmail_confirmed_instances() {
-    assert!(should_materialize(&instance_json("inst-1")));
+    let owner = "me@example.com";
+    assert!(should_materialize(&instance_json("inst-1"), owner));
 
     let mut from_gmail = instance_json("inst-2");
     from_gmail["eventType"] = serde_json::json!("fromGmail");
-    assert!(should_materialize(&from_gmail));
+    assert!(should_materialize(&from_gmail, owner));
 
     let mut absent_type = instance_json("inst-3");
     absent_type.as_object_mut().unwrap().remove("eventType");
-    assert!(should_materialize(&absent_type));
+    assert!(should_materialize(&absent_type, owner));
 
     // All-day instances are included.
     let mut all_day = instance_json("inst-4");
     all_day["start"] = serde_json::json!({"date": "2026-08-24"});
     all_day["end"] = serde_json::json!({"date": "2026-08-25"});
-    assert!(should_materialize(&all_day));
+    assert!(should_materialize(&all_day, owner));
 }
 
 #[test]
 fn should_materialize_rejects_missing_recurring_id_or_not_confirmed() {
+    let owner = "me@example.com";
     let mut no_recurring = instance_json("inst-1");
     no_recurring.as_object_mut().unwrap().remove("recurringEventId");
-    assert!(!should_materialize(&no_recurring));
+    assert!(!should_materialize(&no_recurring, owner));
 
     let mut blank_recurring = instance_json("inst-1");
     blank_recurring["recurringEventId"] = serde_json::json!("   ");
-    assert!(!should_materialize(&blank_recurring));
+    assert!(!should_materialize(&blank_recurring, owner));
 
     let mut cancelled = instance_json("inst-1");
     cancelled["status"] = serde_json::json!("cancelled");
-    assert!(!should_materialize(&cancelled));
+    assert!(!should_materialize(&cancelled, owner));
 
     let mut tentative = instance_json("inst-1");
     tentative["status"] = serde_json::json!("tentative");
-    assert!(!should_materialize(&tentative));
+    assert!(!should_materialize(&tentative, owner));
 }
 
 #[test]
@@ -108,23 +110,43 @@ fn should_materialize_rejects_non_default_event_types() {
     for event_type in ["focusTime", "outOfOffice", "workingLocation"] {
         let mut item = instance_json("inst-1");
         item["eventType"] = serde_json::json!(event_type);
-        assert!(!should_materialize(&item), "{event_type} rejected");
+        assert!(!should_materialize(&item, "me@example.com"), "{event_type} rejected");
     }
 }
 
 #[test]
 fn should_materialize_creator_rules() {
+    let owner = "me@example.com";
+
     let mut non_self = instance_json("inst-1");
     non_self["creator"] = serde_json::json!({"self": false});
-    assert!(!should_materialize(&non_self));
+    assert!(!should_materialize(&non_self, owner));
 
     let mut absent_creator = instance_json("inst-1");
     absent_creator.as_object_mut().unwrap().remove("creator");
-    assert!(should_materialize(&absent_creator));
+    assert!(should_materialize(&absent_creator, owner));
 
     let mut self_creator = instance_json("inst-1");
     self_creator["creator"] = serde_json::json!({"self": true, "email": "a@example.com"});
-    assert!(should_materialize(&self_creator));
+    assert!(should_materialize(&self_creator, owner));
+
+    // Secondary-calendar instance: `self` is false/absent, creator email is the owner.
+    let mut secondary = instance_json("inst-1");
+    secondary["creator"] = serde_json::json!({"email": "Me@Example.com"});
+    assert!(should_materialize(&secondary, "me@example.com"));
+
+    let mut other_email = instance_json("inst-1");
+    other_email["creator"] = serde_json::json!({"email": "other@example.com"});
+    assert!(!should_materialize(&other_email, owner));
+
+    let mut empty_owner = instance_json("inst-1");
+    empty_owner["creator"] = serde_json::json!({"email": "me@example.com"});
+    assert!(!should_materialize(&empty_owner, ""));
+
+    let mut self_with_mismatch = instance_json("inst-1");
+    self_with_mismatch["creator"] =
+        serde_json::json!({"self": true, "email": "other@example.com"});
+    assert!(should_materialize(&self_with_mismatch, owner));
 }
 
 // ──────────────────────────────────────────
@@ -352,6 +374,86 @@ fn materialize_happy_path_copies_self_recurring_and_cancels_instance() {
     assert_eq!(
         query.get("timeMax").map(String::as_str),
         Some("2026-08-26T18:30:00Z")
+    );
+}
+
+#[test]
+fn materialize_secondary_calendar_matches_creator_email_against_primary_owner() {
+    let list = serde_json::json!({
+        "items": [{
+            "id": "inst-sec",
+            "recurringEventId": "master-sec",
+            "status": "confirmed",
+            "eventType": "default",
+            "creator": {"email": "me@example.com"},
+            "summary": "Gym",
+            "start": {"dateTime": "2026-08-24T07:00:00Z"},
+            "end": {"dateTime": "2026-08-24T08:00:00Z"}
+        }]
+    })
+    .to_string();
+    let empty = r#"{"items":[]}"#;
+    let http = FakeHttp::new(vec![
+        (
+            "/calendars/me%40example.com/events?singleEvents=true",
+            200,
+            empty,
+        ),
+        (
+            "/calendars/cat%40group.calendar.google.com/events?singleEvents=true",
+            200,
+            &list,
+        ),
+        (
+            "/calendars/cat%40group.calendar.google.com/events/inst-sec",
+            200,
+            r#"{"id":"inst-sec","etag":"e-inst","status":"confirmed"}"#,
+        ),
+        (
+            "/calendars/cat%40group.calendar.google.com/events",
+            200,
+            CREATED_JSON,
+        ),
+    ]);
+    let primary = calendar("cal-primary", "me@example.com", true);
+    let mut secondary = calendar("cal-secondary", "cat@group.calendar.google.com", true);
+    secondary.is_primary = false;
+    secondary.access_role = "writer".to_string();
+    let calendars = FakeCalendarRepo::with(vec![primary, secondary]);
+    let events = FakeEventRepo::new();
+    let ops = FakeOperationRepo::new();
+    let tokens = FakeTokenRepo::with(vec![fresh_token("u-1", "at-1")]);
+    let oauth = oauth_config();
+    let notify = RecordingNotify::new();
+
+    let report = pollster::block_on(run_materialize_recurring_cron(
+        &http, &calendars, &events, &ops, &tokens, &oauth, NOW_UNIX, &NO_TAXONOMY, &notify,
+    ));
+
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.calendars, 2);
+    assert_eq!(report.attempted, 1);
+    assert_eq!(report.materialized, 1);
+
+    let expected_id = deterministic_google_event_id("cat@group.calendar.google.com:inst-sec");
+    let posts = http.posts.lock().unwrap();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert!(
+        posts[0].0.contains("cat%40group.calendar.google.com/events"),
+        "insert on secondary calendar: {}",
+        posts[0].0
+    );
+    let body: serde_json::Value = serde_json::from_str(&posts[0].1).unwrap();
+    assert_eq!(body["id"], expected_id);
+
+    let patches = http.patches.lock().unwrap();
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    assert!(
+        patches[0]
+            .0
+            .contains("cat%40group.calendar.google.com/events/inst-sec"),
+        "cancel on secondary calendar: {}",
+        patches[0].0
     );
 }
 

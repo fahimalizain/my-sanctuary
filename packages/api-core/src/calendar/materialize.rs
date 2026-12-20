@@ -91,7 +91,7 @@ pub fn materialize_window(now_unix: i64, iana_tz: &str) -> (String, String) {
 
 /// Whether a `singleEvents=true` item is a self-owned confirmed recurring
 /// instance eligible for materialization.
-pub fn should_materialize(item: &serde_json::Value) -> bool {
+pub fn should_materialize(item: &serde_json::Value, owner_email: &str) -> bool {
     let has_recurring = item
         .get("recurringEventId")
         .and_then(serde_json::Value::as_str)
@@ -108,7 +108,17 @@ pub fn should_materialize(item: &serde_json::Value) -> bool {
     }
     match item.get("creator") {
         None | Some(serde_json::Value::Null) => true,
-        Some(creator) => creator.get("self").and_then(serde_json::Value::as_bool) == Some(true),
+        Some(creator) => {
+            if creator.get("self").and_then(serde_json::Value::as_bool) == Some(true) {
+                return true;
+            }
+            let owner = owner_email.trim();
+            !owner.is_empty()
+                && creator
+                    .get("email")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|email| email.trim().eq_ignore_ascii_case(owner))
+        }
     }
 }
 
@@ -216,17 +226,17 @@ pub async fn run_materialize_recurring_cron(
                 }
             };
 
-        let iana_tz = match calendars.list_by_user_id(user_id).await {
+        let (iana_tz, owner_email) = match calendars.list_by_user_id(user_id).await {
             Ok(cals) => cals
                 .into_iter()
                 .find(|c| c.is_primary)
-                .map(|c| c.time_zone)
+                .map(|c| (c.time_zone, c.google_calendar_id))
                 .unwrap_or_default(),
             Err(err) => {
                 report.errors.push(format!(
                     "list_by_user_id failed for user {user_id}: {err}"
                 ));
-                String::new()
+                (String::new(), String::new())
             }
         };
         let (time_min, time_max) = materialize_window(now_unix, &iana_tz);
@@ -281,7 +291,7 @@ pub async fn run_materialize_recurring_cron(
                         if report.attempted >= MAX_MATERIALIZE_PER_TICK {
                             break 'users;
                         }
-                        if !should_materialize(item) {
+                        if !should_materialize(item, &owner_email) {
                             continue;
                         }
                         let Some(instance_id) = item.get("id").and_then(serde_json::Value::as_str)
