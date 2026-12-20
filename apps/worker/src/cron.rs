@@ -10,9 +10,10 @@
 //!   publish — plus the agenda fill (issue #99, slice 4): materialize every
 //!   affected user's occurrence horizon (each routine's own `today … today +
 //!   lead_days`, capped at 6 days) and backfill their open tasks with no
-//!   agenda row. The fill needs no OAuth: a missing OAuth
-//!   config still runs it (and only it) on the 15-minute tick. Never on a pure
-//!   `*/2` tick.
+//!   agenda row; and materialize recurring Google instances (today + 2 days,
+//!   primary-calendar zone). The fill needs no OAuth: a missing OAuth
+//!   config still runs it (and only it) on the 15-minute tick, while the
+//!   materialization requires OAuth. Never on a pure `*/2` tick.
 //!
 //! The orchestration lives in `api_core::run_elongate_cron` /
 //! `api_core::run_fallback_cron` / `api_core::run_agenda_fill_cron` /
@@ -336,6 +337,32 @@ pub async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         for warning in &report.warnings {
             crate::sync_log::emit_operator_warning(warning);
         }
+
+        // Recurring-instance materialization (today + 2 days, primary-calendar
+        // zone) — needs OAuth, so only runs in this branch.
+        let materialized = api_core::run_materialize_recurring_cron(
+            &crate::http::WorkerHttp,
+            &calendars,
+            &events,
+            &operations,
+            &tokens,
+            &oauth,
+            now_unix,
+            &categories,
+            &notify,
+        )
+        .await;
+        for error in &materialized.errors {
+            console_log!("cron: {error}");
+        }
+        console_log!(
+            "cron: materialize users={} calendars={} attempted={} materialized={} errors={}",
+            materialized.users,
+            materialized.calendars,
+            materialized.attempted,
+            materialized.materialized,
+            materialized.errors.len()
+        );
 
         // The agenda fill (issue #99, slice 4): materialize each routine's own
         // horizon (today … today + its lead_days, capped at 6 days) for every
