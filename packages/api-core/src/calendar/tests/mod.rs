@@ -12,3 +12,4 @@ mod replica;
 mod repair;
 mod repair_action;
 mod apply;
+mod materialize;

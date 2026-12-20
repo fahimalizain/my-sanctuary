@@ -22,8 +22,9 @@
 //! `{"", "default", "fromGmail"}` (`""` is legacy/unknown and **included**).
 //!
 //! RRULEs are never expanded: with `singleEvents=false` the normal occurrences
-//! are absent from the cache until the user's weekly script materializes them.
-//! That is intentional.
+//! are absent from the cache. The 15-minute materialize cron
+//! (`calendar::materialize`) turns the next 3 days of self-owned recurring
+//! instances into standalone events, so those occurrences then appear.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;

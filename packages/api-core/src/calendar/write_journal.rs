@@ -590,8 +590,10 @@ pub(crate) async fn delete_event_with_journal(
         )
         .await?;
 
-    if let Err(err) = events.delete(&local_event_id, &now_rfc3339).await {
-        return Err(CalendarError::Repo(err));
+    if !local_event_id.is_empty() {
+        if let Err(err) = events.delete(&local_event_id, &now_rfc3339).await {
+            return Err(CalendarError::Repo(err));
+        }
     }
 
     operations

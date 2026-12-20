@@ -136,6 +136,41 @@ pub async fn create_event(
     .await
 }
 
+/// Journaled raw insert for callers that supply the full Google event
+/// payload and a fixed client event id. Thin wrapper around
+/// [`super::journal::insert_raw_event_with_journal`].
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_raw_event(
+    http: &dyn HttpClient,
+    calendars: &dyn CalendarRepo,
+    events: &dyn CalendarEventRepo,
+    operations: &dyn CalendarEventOperationRepo,
+    access: &GoogleAccess,
+    user_id: &str,
+    calendar_id: &str,
+    google_event_id: &str,
+    payload: serde_json::Value,
+    now_unix: i64,
+    category_repo: &dyn TaskCategoryRepo,
+    notify: &dyn crate::realtime::RealtimeNotify,
+) -> Result<CreateEventOutput, CalendarError> {
+    super::journal::insert_raw_event_with_journal(
+        http,
+        calendars,
+        events,
+        operations,
+        access,
+        user_id,
+        calendar_id,
+        google_event_id,
+        payload,
+        now_unix,
+        category_repo,
+        notify,
+    )
+    .await
+}
+
 /// Populates or refreshes a calendar's cached Google `eventLabels`.
 ///
 /// The HTTP create path resolves a matched category's hex to an

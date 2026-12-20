@@ -69,6 +69,8 @@ pub use calendar::{
     mint_run_id, operator_warning_record,
     parse_event_time_range, patch_event, patch_event_fields, persist_webhook_decision,
     renew_watch_if_needed, repair_inflight_operations, replica_due, request_calendar_repair,
+    build_copy_payload, materialize_window, run_materialize_recurring_cron, should_materialize,
+    MaterializeReport, MATERIALIZE_DAYS, MAX_MATERIALIZE_PER_TICK,
     run_fallback_cron, run_fallback_cron_with_clock, run_queue_sync, stop_watches_for_calendar,
     sync_calendar, sync_calendar_traced, tokens_match, update_event_for_user, CalendarError,
     CalendarEventsResponse, CalendarListOutput, ListSnapshot, CalendarRepairResponse, CalendarRepairStatus,
