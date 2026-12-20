@@ -2648,3 +2648,38 @@ fn create_echo_upsert_same_google_id_keeps_one_local_row() {
     assert_eq!(stored[0].google_event_id, google_id);
     assert_eq!(stored[0].google_etag, "e-echo");
 }
+
+#[test]
+fn delete_event_without_local_row_skips_empty_local_delete() {
+    let http = FakeHttp::new(vec![(
+        "/calendars/primary%40example.com/events/g-evt-1",
+        200,
+        r#"{"id":"g-evt-1","etag":"e-del","status":"confirmed"}"#,
+    )]);
+    let calendars = FakeCalendarRepo::with(vec![calendar("cal-1", "primary@example.com", true)]);
+    let events = FakeEventRepo::new();
+    let ops = FakeOperationRepo::new();
+
+    pollster::block_on(delete_event(
+        &http,
+        &calendars,
+        &events,
+        &ops,
+        &access(),
+        "cal-1",
+        "g-evt-1",
+        "",
+        NOW_UNIX,
+        noop_notify(),
+    ))
+    .unwrap();
+
+    assert!(
+        events.deleted.lock().unwrap().is_empty(),
+        "no local row id means no local delete call"
+    );
+    assert_eq!(http.patches.lock().unwrap().len(), 1);
+    let op = &ops.stored.lock().unwrap()[0];
+    assert_eq!(op.local_event_id, "");
+    assert_eq!(op.status, OP_STATUS_CACHE_APPLIED);
+}

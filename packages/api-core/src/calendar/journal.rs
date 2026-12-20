@@ -43,7 +43,6 @@ pub(crate) fn mint_google_event_id() -> String {
 }
 
 /// Stable Google client-supplied event id: `sancm` + first 32 lowercase hex chars of SHA-256(seed).
-#[allow(dead_code)]
 pub(crate) fn deterministic_google_event_id(seed: &str) -> String {
     let digest = Sha256::digest(seed.as_bytes());
     let mut id = String::with_capacity(37);

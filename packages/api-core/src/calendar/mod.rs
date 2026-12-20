@@ -81,6 +81,7 @@ pub(crate) mod watch;
 pub(crate) mod webhook;
 pub(crate) mod catalog;
 pub(crate) mod cron;
+pub mod materialize;
 pub(crate) mod queue;
 pub(crate) mod labels;
 
@@ -255,6 +256,10 @@ pub use diagnostics::{
     classify_operator_warning, mint_run_id, operator_warning_record, CheckpointResult,
     OperatorWarningLevel, OperatorWarningRecord, OperatorWarningThresholds, ReplicaApplyReport,
     ReplicaWalkDiagnostic, ReplicaWalkMeta, ReplicaWalkPhase, ReplicaWalkTrigger,
+};
+pub use materialize::{
+    build_copy_payload, materialize_window, run_materialize_recurring_cron, should_materialize,
+    MaterializeReport, MATERIALIZE_DAYS, MAX_MATERIALIZE_PER_TICK,
 };
 pub use repair::repair_inflight_operations;
 pub use repair_action::{
