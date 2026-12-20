@@ -236,7 +236,7 @@ pub use list::{
 };
 pub use write::{
     create_event, delete_event, delete_event_for_user, ensure_calendar_event_labels,
-    patch_event, patch_event_fields, patch_event_summary, update_event_for_user,
+    insert_raw_event, patch_event, patch_event_fields, patch_event_summary, update_event_for_user,
     CreateEventOutput,
 };
 pub use watch::{

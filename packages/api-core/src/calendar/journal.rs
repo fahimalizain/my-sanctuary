@@ -18,8 +18,8 @@ use super::write_journal::civil_date_from_patch_value;
 use super::{CalendarError, GOOGLE_EVENTS_BASE_URL};
 use crate::google_color::snap_to_event_label_hex;
 use crate::models::{
-    NewCalendarEventOperation, NewEventInput, OP_STATUS_CACHE_APPLIED, OP_STATUS_FAILED,
-    OP_STATUS_GOOGLE_COMMITTED, OP_STATUS_PENDING, OP_VERB_INSERT,
+    GoogleCalendar, NewCalendarEventOperation, NewEventInput, OP_STATUS_CACHE_APPLIED,
+    OP_STATUS_FAILED, OP_STATUS_GOOGLE_COMMITTED, OP_STATUS_PENDING, OP_VERB_INSERT,
 };
 use crate::calendar_color::load_classify_taxonomy;
 use crate::oauth::HttpClient;
@@ -39,6 +39,16 @@ pub(crate) fn mint_google_event_id() -> String {
     let mut id = String::with_capacity(4 + 32);
     id.push_str("sanc");
     id.push_str(&hex_encode(&bytes));
+    id
+}
+
+/// Stable Google client-supplied event id: `sancm` + first 32 lowercase hex chars of SHA-256(seed).
+#[allow(dead_code)]
+pub(crate) fn deterministic_google_event_id(seed: &str) -> String {
+    let digest = Sha256::digest(seed.as_bytes());
+    let mut id = String::with_capacity(37);
+    id.push_str("sancm");
+    id.push_str(&hex_encode(&digest)[..32]);
     id
 }
 
@@ -191,6 +201,119 @@ pub(crate) async fn create_event_with_journal(
         ),
     };
 
+    insert_with_journal(
+        http,
+        calendars,
+        events,
+        operations,
+        access,
+        &cal,
+        &minted_id,
+        &url,
+        payload,
+        &now_rfc3339,
+        category_repo,
+        notify,
+    )
+    .await
+}
+
+/// Journaled raw insert: caller supplies the full Google event payload and a
+/// fixed client event id; this forces the id and `sanctuary_event_id` into the
+/// body, preserving any other extended properties.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn insert_raw_event_with_journal(
+    http: &dyn HttpClient,
+    calendars: &dyn CalendarRepo,
+    events: &dyn CalendarEventRepo,
+    operations: &dyn CalendarEventOperationRepo,
+    access: &GoogleAccess,
+    user_id: &str,
+    calendar_id: &str,
+    google_event_id: &str,
+    mut payload: serde_json::Value,
+    now_unix: i64,
+    category_repo: &dyn TaskCategoryRepo,
+    notify: &dyn crate::realtime::RealtimeNotify,
+) -> Result<CreateEventOutput, CalendarError> {
+    let Some(cal) = calendars.get_by_id(calendar_id).await? else {
+        return Err(CalendarError::NotFound);
+    };
+    if cal.user_id != user_id {
+        return Err(CalendarError::NotFound);
+    }
+
+    force_raw_event_identity(&mut payload, google_event_id)?;
+    let now_rfc3339 = unix_secs_to_rfc3339(now_unix);
+    let url = format!(
+        "{GOOGLE_EVENTS_BASE_URL}/{}/events",
+        encode_path_segment(&cal.google_calendar_id)
+    );
+    insert_with_journal(
+        http,
+        calendars,
+        events,
+        operations,
+        access,
+        &cal,
+        google_event_id,
+        &url,
+        payload,
+        &now_rfc3339,
+        category_repo,
+        notify,
+    )
+    .await
+}
+
+fn force_raw_event_identity(
+    payload: &mut serde_json::Value,
+    google_event_id: &str,
+) -> Result<(), CalendarError> {
+    let Some(root) = payload.as_object_mut() else {
+        return Err(CalendarError::Invalid(
+            "event payload must be a JSON object".to_string(),
+        ));
+    };
+    root.insert("id".to_string(), serde_json::json!(google_event_id));
+    let ext = root
+        .entry("extendedProperties")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(ext_obj) = ext.as_object_mut() else {
+        return Err(CalendarError::Invalid(
+            "extendedProperties must be a JSON object".to_string(),
+        ));
+    };
+    let shared = ext_obj
+        .entry("shared")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(shared_obj) = shared.as_object_mut() else {
+        return Err(CalendarError::Invalid(
+            "extendedProperties.shared must be a JSON object".to_string(),
+        ));
+    };
+    shared_obj.insert(
+        "sanctuary_event_id".to_string(),
+        serde_json::json!(google_event_id),
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_with_journal(
+    http: &dyn HttpClient,
+    calendars: &dyn CalendarRepo,
+    events: &dyn CalendarEventRepo,
+    operations: &dyn CalendarEventOperationRepo,
+    access: &GoogleAccess,
+    cal: &GoogleCalendar,
+    minted_id: &str,
+    url: &str,
+    payload: serde_json::Value,
+    now_rfc3339: &str,
+    category_repo: &dyn TaskCategoryRepo,
+    notify: &dyn crate::realtime::RealtimeNotify,
+) -> Result<CreateEventOutput, CalendarError> {
     let body =
         serde_json::to_vec(&payload).map_err(|err| CalendarError::InvalidResponse(err.to_string()))?;
     let fingerprint = payload_fingerprint(&body);
@@ -204,18 +327,18 @@ pub(crate) async fn create_event_with_journal(
                 user_id: cal.user_id.clone(),
                 calendar_id: cal.id.clone(),
                 local_event_id: String::new(),
-                google_event_id: minted_id.clone(),
+                google_event_id: minted_id.to_string(),
                 verb: OP_VERB_INSERT.to_string(),
                 payload_fingerprint: fingerprint,
                 payload_json,
                 status: OP_STATUS_PENDING.to_string(),
                 google_etag: String::new(),
             },
-            &now_rfc3339,
+            now_rfc3339,
         )
         .await?;
 
-    let (status, response) = http.post_json(&url, &access.access_token, &body).await?;
+    let (status, response) = http.post_json(url, &access.access_token, &body).await?;
 
     let created = match status {
         s if (200..300).contains(&s) => parse_google_event(&response, "events.insert")?,
@@ -225,7 +348,7 @@ pub(crate) async fn create_event_with_journal(
             let get_url = format!(
                 "{GOOGLE_EVENTS_BASE_URL}/{}/events/{}",
                 encode_path_segment(&cal.google_calendar_id),
-                encode_path_segment(&minted_id)
+                encode_path_segment(minted_id)
             );
             let (get_status, get_body) = http
                 .get_bearer_raw(&get_url, &access.access_token)
@@ -235,7 +358,7 @@ pub(crate) async fn create_event_with_journal(
                     "google events.insert returned 409; GET returned {get_status}"
                 );
                 let _ = operations
-                    .update_status(&op_id, OP_STATUS_FAILED, &msg, &now_rfc3339)
+                    .update_status(&op_id, OP_STATUS_FAILED, &msg, now_rfc3339)
                     .await;
                 return Err(CalendarError::GoogleApi(msg));
             }
@@ -244,14 +367,14 @@ pub(crate) async fn create_event_with_journal(
         other => {
             let msg = format!("google events.insert returned {other}");
             let _ = operations
-                .update_status(&op_id, OP_STATUS_FAILED, &msg, &now_rfc3339)
+                .update_status(&op_id, OP_STATUS_FAILED, &msg, now_rfc3339)
                 .await;
             return Err(CalendarError::GoogleApi(msg));
         }
     };
 
     let google_id = if created.id.is_empty() {
-        minted_id.clone()
+        minted_id.to_string()
     } else {
         created.id.clone()
     };
@@ -266,7 +389,7 @@ pub(crate) async fn create_event_with_journal(
             &etag,
             "",
             false,
-            &now_rfc3339,
+            now_rfc3339,
         )
         .await?;
 
@@ -281,8 +404,8 @@ pub(crate) async fn create_event_with_journal(
         // A failed load must not blank a good stamp.
         None => EventClassifyCtx::preserve(),
     };
-    let new_event = map_cached_event(&created, &cal.id, &now_rfc3339, &ctx);
-    let local_id = match events.upsert(new_event.clone(), &now_rfc3339).await {
+    let new_event = map_cached_event(&created, &cal.id, now_rfc3339, &ctx);
+    let local_id = match events.upsert(new_event.clone(), now_rfc3339).await {
         Ok(id) => id,
         Err(err) => {
             // Leave status google_committed — repair (slice 4) will finish.
@@ -299,17 +422,17 @@ pub(crate) async fn create_event_with_journal(
             &etag,
             "",
             false,
-            &now_rfc3339,
+            now_rfc3339,
         )
         .await?;
 
     // Best-effort dirty bump — do not fail a successful create.
-    let _ = calendars.bump_dirty_requested(&cal.id, &now_rfc3339).await;
+    let _ = calendars.bump_dirty_requested(&cal.id, now_rfc3339).await;
 
     notify_after_cache_applied(notify, &cal.user_id, &cal.id).await;
 
     Ok(CreateEventOutput {
-        event: row_from_new_event(new_event, local_id, &now_rfc3339),
+        event: row_from_new_event(new_event, local_id, now_rfc3339),
         source: "google".to_string(),
         cache_error: None,
     })

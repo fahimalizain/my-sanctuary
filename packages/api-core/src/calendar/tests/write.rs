@@ -2,8 +2,8 @@ use super::support::*;
 use crate::calendar::apply::{map_google_event, GoogleEvent, GoogleEventTime};
 use crate::calendar::write::build_shared_properties;
 use crate::calendar::{
-    create_event, delete_event, delete_event_for_user, patch_event, patch_event_fields,
-    update_event_for_user, CalendarError,
+    create_event, delete_event, delete_event_for_user, insert_raw_event, patch_event,
+    patch_event_fields, update_event_for_user, CalendarError,
 };
 use crate::models::{
     GoogleCalendar, PatchEventFields, OP_STATUS_CACHE_APPLIED, OP_STATUS_CONFLICT,
@@ -1010,6 +1010,206 @@ fn create_with_task_priority_and_difficulty_snapshots_both_keys() {
     // The echo maps the carrier onto the cached row (snapshots are not
     // cached — no D1 columns for them).
     assert_eq!(output.event.task_id, "task-1");
+}
+
+// ──────────────────────────────────────────
+// deterministic id + raw insert
+// ──────────────────────────────────────────
+
+#[test]
+fn deterministic_google_event_id_is_stable_and_base32hex() {
+    use crate::calendar::journal::deterministic_google_event_id;
+
+    let a = deterministic_google_event_id("seed-1");
+    let b = deterministic_google_event_id("seed-1");
+    let c = deterministic_google_event_id("seed-2");
+    assert_eq!(a, b);
+    assert_ne!(a, c);
+    assert!(a.starts_with("sancm"), "{a}");
+    assert_eq!(a.len(), 37, "sancm + 32 hex: {a}");
+    assert!(
+        a.chars().all(|c| matches!(c, '0'..='9' | 'a'..='v')),
+        "only base32hex [0-9a-v]: {a}"
+    );
+}
+
+#[test]
+fn insert_raw_event_posts_payload_and_applies_cache() {
+    use crate::calendar::journal::deterministic_google_event_id;
+
+    let http = FakeHttp::new(vec![(
+        "/calendars/primary%40example.com/events",
+        200,
+        CREATED_JSON,
+    )]);
+    let calendars = FakeCalendarRepo::with(vec![calendar("cal-1", "primary@example.com", true)]);
+    let events = FakeEventRepo::new();
+    let ops = FakeOperationRepo::new();
+    let notify = RecordingNotify::new();
+
+    let google_id = deterministic_google_event_id("raw-seed");
+    let payload = serde_json::json!({
+        "id": "caller-supplied-ignored",
+        "summary": "Raw copy",
+        "location": "Room 4",
+        "attendees": [{"email": "a@example.com"}],
+        "reminders": {
+            "useDefault": false,
+            "overrides": [{"method": "popup", "minutes": 10}]
+        },
+        "start": {"dateTime": "2026-08-19T09:00:00Z"},
+        "end": {"dateTime": "2026-08-19T10:00:00Z"},
+        "extendedProperties": {
+            "private": {"k": "v"},
+            "shared": {"other": "kept"}
+        }
+    });
+
+    let output = pollster::block_on(insert_raw_event(
+        &http,
+        &calendars,
+        &events,
+        &ops,
+        &access(),
+        "u-1",
+        "cal-1",
+        &google_id,
+        payload,
+        NOW_UNIX,
+        &NO_TAXONOMY,
+        &notify,
+    ))
+    .unwrap();
+
+    assert_eq!(output.source, "google");
+    assert_eq!(output.event.id, "evt-1");
+    assert_eq!(output.event.google_event_id, google_id);
+
+    let (url, body) = http.posts.lock().unwrap().first().unwrap().clone();
+    assert!(url.contains("primary%40example.com"), "{url}");
+    assert!(!url.contains("eventLabelVersion"), "{url}");
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["id"], google_id);
+    assert_eq!(body["location"], "Room 4");
+    assert_eq!(body["attendees"], serde_json::json!([{"email": "a@example.com"}]));
+    assert_eq!(
+        body["reminders"],
+        serde_json::json!({
+            "useDefault": false,
+            "overrides": [{"method": "popup", "minutes": 10}]
+        })
+    );
+    assert_eq!(
+        body["extendedProperties"]["shared"]["sanctuary_event_id"],
+        google_id
+    );
+    assert_eq!(body["extendedProperties"]["shared"]["other"], "kept");
+    assert_eq!(body["extendedProperties"]["private"]["k"], "v");
+    assert_eq!(http.posts.lock().unwrap().len(), 1);
+
+    let stored = ops.stored.lock().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].verb, OP_VERB_INSERT);
+    assert_eq!(stored[0].status, OP_STATUS_CACHE_APPLIED);
+    assert_eq!(stored[0].google_event_id, google_id);
+    assert_eq!(stored[0].local_event_id, "evt-1");
+    drop(stored);
+
+    let rows = events.stored.lock().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].google_event_id, google_id);
+    assert_eq!(rows[0].calendar_id, "cal-1");
+}
+
+#[test]
+fn insert_raw_event_409_gets_same_id_and_applies_cache() {
+    use crate::calendar::journal::deterministic_google_event_id;
+
+    let google_id = deterministic_google_event_id("raw-409");
+    let get_route = format!("/events/{google_id}");
+    let http = FakeHttp::new(vec![
+        (
+            &get_route,
+            200,
+            r#"{
+                "id": "placeholder", "etag": "etag-from-get",
+                "updated": "2026-08-17T12:00:00.000Z",
+                "summary": "Raw copy",
+                "start": {"dateTime": "2026-08-19T09:00:00Z"},
+                "end": {"dateTime": "2026-08-19T10:00:00Z"}
+            }"#,
+        ),
+        (
+            "/calendars/primary%40example.com/events",
+            409,
+            r#"{"error":{"code":409,"message":"already exists"}}"#,
+        ),
+    ]);
+    let calendars = FakeCalendarRepo::with(vec![calendar("cal-1", "primary@example.com", true)]);
+    let events = FakeEventRepo::new();
+    let ops = FakeOperationRepo::new();
+
+    let output = pollster::block_on(insert_raw_event(
+        &http,
+        &calendars,
+        &events,
+        &ops,
+        &access(),
+        "u-1",
+        "cal-1",
+        &google_id,
+        serde_json::json!({"summary": "Raw copy"}),
+        NOW_UNIX,
+        &NO_TAXONOMY,
+        noop_notify(),
+    ))
+    .unwrap();
+
+    assert_eq!(output.event.google_event_id, google_id);
+    assert_eq!(http.posts.lock().unwrap().len(), 1, "no second POST");
+    let gets = http.gets.lock().unwrap().clone();
+    assert_eq!(gets.len(), 1);
+    assert!(gets[0].contains(&google_id), "{}", gets[0]);
+    let stored = ops.stored.lock().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].status, OP_STATUS_CACHE_APPLIED);
+    assert_eq!(stored[0].google_etag, "etag-from-get");
+    assert_eq!(stored[0].google_event_id, google_id);
+}
+
+#[test]
+fn insert_raw_event_wrong_owner_is_not_found() {
+    let http = FakeHttp::new(vec![]);
+    let calendars = FakeCalendarRepo::with(vec![calendar_for_user(
+        "other-user",
+        "cal-1",
+        "primary@example.com",
+        true,
+    )]);
+    let events = FakeEventRepo::new();
+    let ops = FakeOperationRepo::new();
+
+    let err = pollster::block_on(insert_raw_event(
+        &http,
+        &calendars,
+        &events,
+        &ops,
+        &access(),
+        "u-1",
+        "cal-1",
+        "sancm0123456789abcdef0123456789ab",
+        serde_json::json!({"summary": "Raw copy"}),
+        NOW_UNIX,
+        &NO_TAXONOMY,
+        noop_notify(),
+    ))
+    .unwrap_err();
+
+    assert!(matches!(err, CalendarError::NotFound), "got {err:?}");
+    assert!(http.posts.lock().unwrap().is_empty(), "no Google insert");
+    assert!(http.gets.lock().unwrap().is_empty(), "no Google GET");
+    assert!(ops.stored.lock().unwrap().is_empty(), "no journal row");
+    assert!(events.upserted_single.lock().unwrap().is_none());
 }
 
 /// Seed a living cache row so patch/delete send If-Match without a GET.
