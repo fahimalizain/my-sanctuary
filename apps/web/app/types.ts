@@ -423,9 +423,10 @@ export interface TaskRecord {
   // everywhere when the pointer is missing or dangling.
   focused: boolean;
   category: TaskCategorySummary;
-  // Present on GET /api/tasks (null = task has no agenda row); omitted from
-  // every other task response. Merges must preserve the previous value when
-  // an incoming record has `agenda` undefined.
+  // Present on GET /api/tasks, create and /move (null = task has no agenda
+  // row); omitted from other task responses and for terminal tasks. Merges
+  // must preserve the previous value when an incoming record has `agenda`
+  // undefined.
   agenda?: TaskAgenda | null;
 }
 

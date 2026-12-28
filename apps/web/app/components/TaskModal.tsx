@@ -145,6 +145,8 @@ export function TaskModal({
       // Parent closed the modal — reset the ad-hoc classify state.
       setClassifyTitle(null);
       setLockId(null);
+      setValidatedTitle(null);
+      setSettledClassify(null);
       lastClassifyRef.current = null;
       return;
     }
@@ -157,8 +159,10 @@ export function TaskModal({
     setDuration(String(task?.duration_minutes || 15));
     setFormError(null);
     if (task) {
+      const tracked = !task.category.is_untracked;
+      setValidatedTitle(tracked ? task.display_title : null);
       // A tracked edit locks to its computed category; untracked has no lock.
-      const lock = task.category.is_untracked ? null : task.category.id;
+      const lock = tracked ? task.category.id : null;
       setLockId(lock);
       // Edit-open identity (critical): the FIRST classify sends the stored
       // FULL `task.title`, not the hole — classifying the hole would fill it
@@ -168,6 +172,7 @@ export function TaskModal({
       lastClassifyRef.current = { input: task.display_title, lock };
       setClassifyTitle(task.title);
     } else {
+      setValidatedTitle(null);
       setLockId(null);
       lastClassifyRef.current = null;
       setClassifyTitle(null);
@@ -213,6 +218,10 @@ export function TaskModal({
   const lastClassifyRef = useRef<{ input: string; lock: string | null } | null>(
     null,
   );
+  const [validatedTitle, setValidatedTitle] = useState<string | null>(null);
+  const [settledClassify, setSettledClassify] = useState<ClassifyStatus | null>(
+    null,
+  );
 
   // Blur-preview of where the title will be filed (GET /api/tasks/classify).
   // Advisory only — the server stays the authority on Save. resetKey changes
@@ -227,6 +236,31 @@ export function TaskModal({
     active: open,
     resetKey: `${open}:${task?.id ?? 'new'}`,
   });
+
+  useEffect(() => {
+    if (!open) return;
+    if (classifyStatus.state === 'matched') {
+      setValidatedTitle(classifyStatus.displayTitle);
+    } else if (
+      classifyStatus.state === 'nomatch' ||
+      classifyStatus.state === 'conflict'
+    ) {
+      setValidatedTitle(null);
+    }
+  }, [open, classifyStatus]);
+
+  useEffect(() => {
+    if (classifyStatus.state !== 'loading') {
+      setSettledClassify(classifyStatus);
+    }
+  }, [classifyStatus]);
+
+  const displayClassify: ClassifyStatus =
+    classifyStatus.state === 'loading' && settledClassify
+      ? settledClassify
+      : classifyStatus;
+  const titleValidated =
+    validatedTitle !== null && validatedTitle.trim() === title.trim();
 
   // Snap-to-hole: after an unlocked classify match carries chrome, collapse
   // the input's full typed string down to the server's `display_title` (e.g.
@@ -252,6 +286,7 @@ export function TaskModal({
     const lock = classifyStatus.category.id;
     setTitle(snapped);
     setLockId(lock);
+    setValidatedTitle(snapped);
     lastClassifyRef.current = { input: snapped, lock };
   }, [classifyStatus, lockId, title]);
 
@@ -261,18 +296,18 @@ export function TaskModal({
   // `category_id` (only `lockId` is).
   const pickerSelectedId =
     lockId ??
-    (classifyStatus.state === 'matched' ? classifyStatus.category.id : null);
+    (displayClassify.state === 'matched' ? displayClassify.category.id : null);
 
   /** The chrome (prefix/suffix) around the hole from the latest classify.
    *  Loading/idle carry none; matched/nomatch/conflict all carry the affixes
    *  the server reported (a locked category previews them even on nomatch). */
   const chrome: { prefix: string; suffix: string } =
-    classifyStatus.state === 'matched'
-      ? classifyStatus
-      : classifyStatus.state === 'nomatch'
-        ? classifyStatus
-        : classifyStatus.state === 'conflict'
-          ? classifyStatus
+    displayClassify.state === 'matched'
+      ? displayClassify
+      : displayClassify.state === 'nomatch'
+        ? displayClassify
+        : displayClassify.state === 'conflict'
+          ? displayClassify
           : { prefix: '', suffix: '' };
 
   // The "Files to ● X" hint target: a lock always names its category; an
@@ -282,7 +317,7 @@ export function TaskModal({
     : null;
   const hintCategory =
     lockedCategory ??
-    (classifyStatus.state === 'matched' ? classifyStatus.category : null);
+    (displayClassify.state === 'matched' ? displayClassify.category : null);
   // A changed lock in edit mode reads as a refile (the target differs from
   // the stored one); otherwise it files into the target.
   const willRefile =
@@ -360,9 +395,11 @@ export function TaskModal({
   /** Picker change: the picked category becomes the lock and fires a classify
    *  of the CURRENT hole (empty input + lock is allowed). `null` unlocks. */
   const handleSelectCategory = (id: string | null) => {
+    if (id === lockId) return;
     lastClassifyRef.current = { input: title, lock: id };
     setClassifyTitle(title);
     setLockId(id);
+    setValidatedTitle(null);
   };
 
   // Track the input at blur so Save can tell a stale classify apart.
@@ -482,7 +519,10 @@ export function TaskModal({
                 <input
                   type="text"
                   value={title}
-                  onChange={(e) => setTitle(e.target.value)}
+                  onChange={(e) => {
+                    setTitle(e.target.value);
+                    setValidatedTitle(null);
+                  }}
                   onBlur={handleTitleBlur}
                   placeholder={
                     isEditing ? 'What needs to be done?' : `e.g. Review Q3`
@@ -500,74 +540,70 @@ export function TaskModal({
                 )}
               </div>
 
-              {/* Classification preview — fires on blur / lock change,
-                advisory only. The lock's target is shown even before the
-                first classify resolves. */}
-              {classifyStatus.state === 'loading' && (
-                <p className="text-xs text-muted-foreground flex items-center gap-1.5">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin inline text-muted-foreground" />
-                  Checking…
-                </p>
-              )}
-              {classifyStatus.state === 'matched' && hintCategory && (
-                <p
-                  className={cn(
-                    'text-xs flex items-center gap-1.5',
-                    willRefile ? 'text-foreground' : 'text-muted-foreground',
-                  )}
-                >
-                  <span
-                    className="inline-block h-2.5 w-2.5 rounded-full align-middle"
-                    style={{ backgroundColor: hintCategory.color }}
-                  />
-                  {willRefile
-                    ? `Will refile to ${hintCategory.title}`
-                    : `Files to ${hintCategory.title}`}
-                </p>
-              )}
-              {/* A lock always has a target — show it while the preview is
-                  idle (before the first classify settles). */}
-              {lockId !== null &&
-                lockedCategory !== null &&
-                classifyStatus.state === 'idle' && (
-                  <p className="text-xs text-muted-foreground flex items-center gap-1.5">
+              {/* Classification preview — fires on blur / lock change in the
+                background. The fixed-height row reserves its space so results
+                never shift the form below. */}
+              <div className="min-h-5 flex items-center text-xs">
+                {displayClassify.state === 'matched' && hintCategory && (
+                  <p
+                    className={cn(
+                      'flex items-center gap-1.5',
+                      willRefile ? 'text-foreground' : 'text-muted-foreground',
+                    )}
+                  >
                     <span
                       className="inline-block h-2.5 w-2.5 rounded-full align-middle"
-                      style={{ backgroundColor: lockedCategory.color }}
+                      style={{ backgroundColor: hintCategory.color }}
                     />
-                    {isEditing && lockedCategory.id !== task!.category.id
-                      ? `Will refile to ${lockedCategory.title}`
-                      : `Files to ${lockedCategory.title}`}
+                    {willRefile
+                      ? `Will refile to ${hintCategory.title}`
+                      : `Files to ${hintCategory.title}`}
                   </p>
                 )}
-              {classifyStatus.state === 'nomatch' && (
-                <p className="text-xs text-destructive">
-                  No category matches — Save will fail
-                </p>
-              )}
-              {classifyStatus.state === 'conflict' && (
-                <p className="text-xs text-destructive">
-                  Matches{' '}
-                  {classifyStatus.categories
-                    .map((entry) => entry.title)
-                    .join(', ')
-                    .replace(/, ([^,]*)$/, ' and $1')}{' '}
-                  — be more specific
-                </p>
-              )}
-              {classifyStatus.state === 'idle' && !isEditing && (
-                <p className="text-xs text-muted-foreground">
-                  Pick a category or type a title that matches one.
-                </p>
-              )}
-              {classifyStatus.state === 'idle' &&
-                isEditing &&
-                task!.category.is_untracked && (
-                  <p className="text-xs text-muted-foreground">
-                    Retitle to match a living category to save. Move and delete
-                    still work.
+                {/* A lock always has a target — show it while the preview is
+                    idle (before the first classify settles). */}
+                {lockId !== null &&
+                  lockedCategory !== null &&
+                  displayClassify.state === 'idle' && (
+                    <p className="text-muted-foreground flex items-center gap-1.5">
+                      <span
+                        className="inline-block h-2.5 w-2.5 rounded-full align-middle"
+                        style={{ backgroundColor: lockedCategory.color }}
+                      />
+                      {isEditing && lockedCategory.id !== task!.category.id
+                        ? `Will refile to ${lockedCategory.title}`
+                        : `Files to ${lockedCategory.title}`}
+                    </p>
+                  )}
+                {displayClassify.state === 'nomatch' && (
+                  <p className="text-destructive">
+                    No category matches — Save will fail
                   </p>
                 )}
+                {displayClassify.state === 'conflict' && (
+                  <p className="text-destructive">
+                    Matches{' '}
+                    {displayClassify.categories
+                      .map((entry) => entry.title)
+                      .join(', ')
+                      .replace(/, ([^,]*)$/, ' and $1')}{' '}
+                    — be more specific
+                  </p>
+                )}
+                {displayClassify.state === 'idle' && !isEditing && (
+                  <p className="text-muted-foreground">
+                    Pick a category or type a title that matches one.
+                  </p>
+                )}
+                {displayClassify.state === 'idle' &&
+                  isEditing &&
+                  task!.category.is_untracked && (
+                    <p className="text-muted-foreground">
+                      Retitle to match a living category to save. Move and
+                      delete still work.
+                    </p>
+                  )}
+              </div>
             </div>
 
             {/* Category — the lock picker sits after the title + its classify
@@ -889,12 +925,7 @@ export function TaskModal({
                   movingStatus ||
                   rescheduling ||
                   !title.trim() ||
-                  classifyStatus.state === 'loading' ||
-                  classifyStatus.state === 'nomatch' ||
-                  classifyStatus.state === 'conflict' ||
-                  (isEditing &&
-                    task!.category.is_untracked &&
-                    classifyStatus.state !== 'matched')
+                  !titleValidated
                 }
                 className="bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
               >

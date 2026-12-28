@@ -73,7 +73,10 @@ export function useTitleClassification({
   // re-fire of the exact same request. Negative (nomatch/conflict) results
   // re-fire on every trigger so a taxonomy change elsewhere can unblock the
   // user without forcing them to edit the title text.
-  const lastMatchedKey = useRef<string | null>(null);
+  const lastMatchedRef = useRef<{
+    key: string;
+    status: Extract<ClassifyStatus, { state: 'matched' }>;
+  } | null>(null);
   // Latest live title, read at request resolution so a response for a
   // classified snapshot never repaints a stale result after the user kept
   // typing (the seed is exempt — see the fire effect).
@@ -99,7 +102,7 @@ export function useTitleClassification({
     abortRef.current?.abort();
     abortRef.current = null;
     setStatus({ state: 'idle' });
-    lastMatchedKey.current = null;
+    lastMatchedRef.current = null;
   }, [resetKey]);
 
   // A lock CHANGE must always re-classify — even reverting to a title that
@@ -110,7 +113,7 @@ export function useTitleClassification({
   const prevCategoryRef = useRef(categoryId);
   useEffect(() => {
     if (prevCategoryRef.current !== categoryId) {
-      lastMatchedKey.current = null;
+      lastMatchedRef.current = null;
       prevCategoryRef.current = categoryId;
     }
   }, [categoryId]);
@@ -123,7 +126,13 @@ export function useTitleClassification({
     const trimmed = classifyTitle.trim();
     if (trimmed === '' && categoryId === null) return; // empty + no lock → idle
     const key = `${categoryId ?? ''}:${trimmed}`;
-    if (lastMatchedKey.current === key) return; // exact request already matched
+    const cachedMatch = lastMatchedRef.current;
+    if (cachedMatch && cachedMatch.key === key) {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      setStatus({ ...cachedMatch.status });
+      return;
+    }
 
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -164,15 +173,16 @@ export function useTitleClassification({
         }
         if (!mountedRef.current) return;
         if ('Matched' in data) {
-          lastMatchedKey.current = key;
-          setStatus({
+          const matched: Extract<ClassifyStatus, { state: 'matched' }> = {
             state: 'matched',
             category: data.Matched.category,
             prefix: data.Matched.prefix,
             suffix: data.Matched.suffix,
             persistTitle: data.Matched.persist_title,
             displayTitle: data.Matched.display_title,
-          });
+          };
+          lastMatchedRef.current = { key, status: matched };
+          setStatus(matched);
         } else if (data.Untracked.conflict) {
           setStatus({
             state: 'conflict',

@@ -163,8 +163,8 @@ use crate::categories::{
 };
 use crate::config::OAuthConfig;
 use crate::models::{
-    CalendarEvent, NewAgendaItem, NewEventInput, NewTask, NewTaskInput, NewTaskLog, Task,
-    TaskCategory, TaskCategoryPattern, UpdateTask,
+    AgendaItem, CalendarEvent, NewAgendaItem, NewEventInput, NewTask, NewTaskInput, NewTaskLog,
+    Task, TaskCategory, TaskCategoryPattern, UpdateTask,
 };
 use crate::oauth::HttpClient;
 use crate::pattern_gen::{emit_affixes, fill_regex, split_hole};
@@ -395,8 +395,8 @@ pub struct TaskView {
     /// the pointer is missing or dangling; reads never write the users row.
     pub focused: bool,
     pub category: TaskCategorySummary,
-    /// Set only by `GET /api/tasks` for non-terminal tasks; omitted for
-    /// COMPLETED/DISCARDED and from every other response embedding a `TaskView`.
+    /// Set by `GET /api/tasks`, create and `/move` for non-terminal tasks;
+    /// omitted for COMPLETED/DISCARDED and from every other response.
     #[serde(skip_serializing_if = "TaskAgenda::is_unloaded")]
     pub agenda: TaskAgenda,
 }
@@ -442,6 +442,52 @@ impl serde::Serialize for TaskAgenda {
             TaskAgenda::Loaded(value) => serde::Serialize::serialize(value, serializer),
         }
     }
+}
+
+fn agenda_view_for(row: &AgendaItem, horizon: &str) -> TaskAgendaView {
+    TaskAgendaView {
+        item_id: row.id.clone(),
+        local_date: row.local_date.clone(),
+        undated: row.local_date.as_str() >= horizon,
+    }
+}
+
+/// Best-effort agenda field for write responses: terminal tasks and any
+/// failed read degrade to `Unloaded` so the committed write never 500s.
+async fn agenda_for_task(
+    agenda_repo: &dyn AgendaItemRepo,
+    calendars: &dyn CalendarRepo,
+    user_id: &str,
+    task: &Task,
+    now_unix: i64,
+) -> TaskAgenda {
+    if is_terminal_status(&task.status) {
+        return TaskAgenda::Unloaded;
+    }
+    let (today, row) = futures::join!(
+        user_today(calendars, user_id, now_unix),
+        agenda_repo.get_by_ref(user_id, AGENDA_KIND_TASK, &task.id),
+    );
+    let (Ok((today, _time_zone)), Ok(row)) = (today, row) else {
+        return TaskAgenda::Unloaded;
+    };
+    let Ok(horizon) = planning_horizon_date(&today) else {
+        return TaskAgenda::Unloaded;
+    };
+    TaskAgenda::loaded(row.as_ref().map(|row| agenda_view_for(row, &horizon)))
+}
+
+async fn with_agenda(
+    view: TaskView,
+    task: &Task,
+    agenda_repo: &dyn AgendaItemRepo,
+    calendars: &dyn CalendarRepo,
+    user_id: &str,
+    now_unix: i64,
+) -> TaskView {
+    let mut view = view;
+    view.agenda = agenda_for_task(agenda_repo, calendars, user_id, task, now_unix).await;
+    view
 }
 
 /// Slimmer category attached to a [`TaskView`]: the fields the Lists page
@@ -575,17 +621,7 @@ pub async fn load_tasks_snapshot(
     }
     let agenda_by_task = row_by_ref
         .into_iter()
-        .map(|(task_id, row)| {
-            let undated = row.local_date.as_str() >= horizon.as_str();
-            (
-                task_id,
-                TaskAgendaView {
-                    item_id: row.id,
-                    local_date: row.local_date,
-                    undated,
-                },
-            )
-        })
+        .map(|(task_id, row)| (task_id, agenda_view_for(&row, &horizon)))
         .collect();
 
     Ok(TasksSnapshot {
@@ -1345,7 +1381,15 @@ pub async fn create_task(
         // — a stale row is the lesser evil.
     }
     Ok(TaskResponse {
-        task: to_view(&task, &taxonomy, None),
+        task: with_agenda(
+            to_view(&task, &taxonomy, None),
+            &task,
+            agenda_repo,
+            calendars,
+            user_id,
+            now_unix,
+        )
+        .await,
     })
 }
 
@@ -2932,7 +2976,15 @@ pub async fn move_task(
     if task.status == input.status && input.sort_order.is_none() {
         let taxonomy = load_taxonomy(category_repo, user_id).await?;
         return Ok(MoveTaskResponse {
-            task: to_view(&task, &taxonomy, focused_task_id.as_deref()),
+            task: with_agenda(
+                to_view(&task, &taxonomy, focused_task_id.as_deref()),
+                &task,
+                agenda_repo,
+                calendars,
+                user_id,
+                now_unix,
+            )
+            .await,
             event: None,
         });
     }
@@ -2948,7 +3000,15 @@ pub async fn move_task(
             .await?;
         let taxonomy = load_taxonomy(category_repo, user_id).await?;
         Ok(MoveTaskResponse {
-            task: to_view(&row, &taxonomy, focused_task_id.as_deref()),
+            task: with_agenda(
+                to_view(&row, &taxonomy, focused_task_id.as_deref()),
+                &row,
+                agenda_repo,
+                calendars,
+                user_id,
+                now_unix,
+            )
+            .await,
             event: None,
         })
     } else {
@@ -2982,7 +3042,15 @@ pub async fn move_task(
         let row = place_at(task_repo, user_id, task_id, &input.status, rank).await?;
         let taxonomy = load_taxonomy(category_repo, user_id).await?;
         Ok(MoveTaskResponse {
-            task: to_view(&row, &taxonomy, focused_task_id.as_deref()),
+            task: with_agenda(
+                to_view(&row, &taxonomy, focused_task_id.as_deref()),
+                &row,
+                agenda_repo,
+                calendars,
+                user_id,
+                now_unix,
+            )
+            .await,
             event,
         })
     }
@@ -5829,6 +5897,102 @@ mod tests {
             .find(|task| task["id"] == terminal.id.as_str())
             .unwrap();
         assert!(!terminal_json.as_object().unwrap().contains_key("agenda"));
+    }
+
+    #[test]
+    fn create_response_includes_agenda_row() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let response = pollster::block_on(create_task(
+            &lists, &categories, &tasks, "u-1", &input("Work"), &agenda, &calendars,
+            AGENDA_NOW_UNIX,
+        ))
+        .unwrap();
+        let row = agenda.rows("u-1")[0].clone();
+        assert_eq!(
+            response.task.agenda,
+            TaskAgenda::Loaded(Some(TaskAgendaView {
+                item_id: row.id.clone(),
+                local_date: AGENDA_BACKLOG.to_string(),
+                undated: true,
+            }))
+        );
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            json["task"]["agenda"],
+            serde_json::json!({
+                "item_id": row.id,
+                "local_date": AGENDA_BACKLOG,
+                "undated": true,
+            })
+        );
+    }
+
+    #[test]
+    fn move_open_to_planned_response_includes_agenda_row() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let created = pollster::block_on(create_task(
+            &lists, &categories, &tasks, "u-1", &input("Work"), &agenda, &calendars,
+            AGENDA_NOW_UNIX,
+        ))
+        .unwrap()
+        .task;
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        let response = agenda_move_to(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &created.id, TASK_STATUS_PLANNED, None,
+        )
+        .unwrap();
+        assert_eq!(response.task.status, TASK_STATUS_PLANNED);
+        let row = agenda.rows("u-1")[0].clone();
+        assert_eq!(
+            response.task.agenda,
+            TaskAgenda::Loaded(Some(TaskAgendaView {
+                item_id: row.id.clone(),
+                local_date: AGENDA_BACKLOG.to_string(),
+                undated: true,
+            }))
+        );
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            json["task"]["agenda"],
+            serde_json::json!({
+                "item_id": row.id,
+                "local_date": AGENDA_BACKLOG,
+                "undated": true,
+            })
+        );
+    }
+
+    #[test]
+    fn move_to_completed_response_omits_agenda_key() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let created = pollster::block_on(create_task(
+            &lists, &categories, &tasks, "u-1", &input("Work"), &agenda, &calendars,
+            AGENDA_NOW_UNIX,
+        ))
+        .unwrap()
+        .task;
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        let response = agenda_move_to(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &created.id, TASK_STATUS_COMPLETED, None,
+        )
+        .unwrap();
+        assert_eq!(response.task.status, TASK_STATUS_COMPLETED);
+        assert_eq!(response.task.agenda, TaskAgenda::Unloaded);
+        let json = serde_json::to_value(&response).unwrap();
+        assert!(
+            !json["task"].as_object().unwrap().contains_key("agenda"),
+            "terminal move response must omit the agenda key"
+        );
     }
 
     // ──────────────────────────────────────────
