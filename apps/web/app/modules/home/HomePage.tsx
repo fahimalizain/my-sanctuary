@@ -555,7 +555,10 @@ export function HomePage() {
     sortOrder?: number,
   ): Promise<MoveWriteResult> => {
     if (!targetDate || targetDate === item.local_date) return null;
-    if (!serverToday || targetDate < serverToday) return null;
+    if (!serverToday) return { error: 'Agenda not loaded yet' };
+    if (targetDate < serverToday) {
+      return { error: 'Cannot move to a past date' };
+    }
     // `in_progress` occurrences are reorder-only until they are paused; an
     // `IN_PROGRESS` task cannot change day at all (the API 400s — pause
     // first). A `WAITING` task CAN: the API keeps it waiting and only the row
@@ -685,7 +688,13 @@ export function HomePage() {
         },
         onSecondSuccess: (data) => {
           mergeRow(data.item.id, () => data.item);
-          setTasksCache((prev) => replaceCachedTask(prev, data.item.task));
+          setTasksCache((prev) =>
+            withTaskAgendaFromItem(
+              replaceCachedTask(prev, data.item.task),
+              data.item,
+              serverToday,
+            ),
+          );
           setActionNotice({
             message: `Handed off · ${agendaDateLabel(targetDate, serverToday)}`,
             itemId: data.item.id,
@@ -806,7 +815,13 @@ export function HomePage() {
         },
         onSecondSuccess: (data) => {
           mergeRow(data.item.id, () => data.item);
-          setTasksCache((prev) => replaceCachedTask(prev, data.item.task));
+          setTasksCache((prev) =>
+            withTaskAgendaFromItem(
+              replaceCachedTask(prev, data.item.task),
+              data.item,
+              serverToday,
+            ),
+          );
           setActionNotice({
             message:
               status === 'PLANNED' ? 'Moved to Planned' : 'Moved to Backlog',
@@ -933,7 +948,13 @@ export function HomePage() {
         },
         onSecondSuccess: (data) => {
           mergeRow(data.item.id, () => data.item);
-          setTasksCache((prev) => replaceCachedTask(prev, data.item.task));
+          setTasksCache((prev) =>
+            withTaskAgendaFromItem(
+              replaceCachedTask(prev, data.item.task),
+              data.item,
+              serverToday,
+            ),
+          );
           showMoveNotice(data.item);
         },
         onFirstFailure: (err) => {
@@ -2424,6 +2445,25 @@ export function HomePage() {
     useSensor(TouchSensor, { activationConstraint: { distance: 8 } }),
   );
 
+  const modalStreamRow = taskModal
+    ? [...items, ...backlogItems].find(
+        (entry) => entry.kind === 'task' && entry.task?.id === taskModal.id,
+      )
+    : undefined;
+  const modalTask = (() => {
+    if (!taskModal) return undefined;
+    const cached = tasksQuery.data?.tasks.find(
+      (entry) => entry.id === taskModal.id,
+    );
+    const base = cached ?? taskModal;
+    const agenda = modalStreamRow
+      ? taskAgendaFromItem(modalStreamRow, serverToday)
+      : cached?.agenda !== undefined
+        ? cached.agenda
+        : taskModal.agenda;
+    return agenda !== undefined ? { ...base, agenda } : base;
+  })();
+
   const handlers: AgendaRowHandlers = {
     onReschedule: (entry, date) =>
       void handleCrossDayMove(entry, date, 'calendar'),
@@ -2711,17 +2751,7 @@ export function HomePage() {
         onOpenChange={(open) => {
           if (!open) setTaskModal(null);
         }}
-        task={(() => {
-          if (!taskModal) return undefined;
-          const cached = tasksQuery.data?.tasks.find(
-            (entry) => entry.id === taskModal.id,
-          );
-          if (!cached) return taskModal;
-          if (cached.agenda !== undefined || taskModal.agenda === undefined) {
-            return cached;
-          }
-          return { ...cached, agenda: taskModal.agenda };
-        })()}
+        task={modalTask}
         onSubmit={handleTaskModalSubmit}
         onDelete={handleTaskModalDelete}
         onMove={handleTaskModalMove}
