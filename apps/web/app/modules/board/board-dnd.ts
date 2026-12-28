@@ -203,6 +203,9 @@ export function resolveFlatDropTarget({
           ? committedIndex
           : -1;
     if (destIndex === -1) return null;
+    if (destStatus === activeStatus && destIndex === committedIndex) {
+      return null;
+    }
     return { destStatus, destIndex, remainingShaped: true };
   }
   const destStatus =
@@ -215,6 +218,7 @@ export function resolveFlatDropTarget({
     const movedIndex = arrayMove(previewDest, activeIndex, overIndex).indexOf(
       activeId,
     );
+    if (destStatus === activeStatus && movedIndex === activeIndex) return null;
     // Same-column downward moves target the predecessor card's rank (the
     // sortable final slot is one past the remaining-array index).
     const destIndex =
@@ -226,6 +230,31 @@ export function resolveFlatDropTarget({
   const destIndex = committedItems[destStatus].indexOf(overId);
   if (destIndex === -1) return null;
   return { destStatus, destIndex, remainingShaped: false };
+}
+
+/** Same-column no-op guard for committed-index (non-remaining-shaped) drops
+ *  and drops on the current slot. Remaining-shaped targets already encode the
+ *  destination through arrayMove and are never a shown-index comparison. */
+export function isFlatDropNoop({
+  activeId,
+  activeStatus,
+  target,
+  committedItems,
+}: {
+  activeId: string;
+  activeStatus: TaskStatus;
+  target: FlatDropTarget;
+  committedItems: BoardColumnItems;
+}): boolean {
+  if (target.remainingShaped) return false;
+  if (target.destStatus !== activeStatus) return false;
+  const destIds = committedItems[target.destStatus];
+  const oldIndex = destIds.indexOf(activeId);
+  if (oldIndex === -1) return false;
+  const remainingLength = destIds.length - 1;
+  const slot =
+    target.destIndex >= remainingLength ? remainingLength : target.destIndex;
+  return slot === oldIndex;
 }
 
 // DnD activation constraints (ADR 0002 § DnD): the sensor constants live

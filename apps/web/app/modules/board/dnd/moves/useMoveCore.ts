@@ -28,6 +28,7 @@ import {
   restoreTaskPatchesWithMeta,
 } from '../optimistic-move';
 import type { PlannedRowPatch, TaskPatch } from '../optimistic-move';
+import { InFlightCounter } from './inflight';
 
 export type MoveTaskMutation = ReturnType<typeof useMoveTask>;
 export type MoveAgendaItemMutation = ReturnType<typeof useMoveAgendaItem>;
@@ -52,11 +53,11 @@ export function useMoveCore({
 }) {
   const [actionError, setActionError] = useState<string | null>(null);
   const plannedMovingRef = useRef<Set<string>>(new Set());
-  const movingRef = useRef<Set<string>>(new Set());
+  const inFlightRef = useRef(new InFlightCounter());
   const pendingReconcileRef = useRef({ tasks: false, planned: false });
 
   const flushReconcileIfIdle = () => {
-    if (movingRef.current.size > 0) return;
+    if (inFlightRef.current.total > 0) return;
     const pending = pendingReconcileRef.current;
     if (!pending.tasks && !pending.planned) return;
     pendingReconcileRef.current = { tasks: false, planned: false };
@@ -83,24 +84,27 @@ export function useMoveCore({
   };
 
   const addMoving = (taskId: string) => {
-    movingRef.current.add(taskId);
+    inFlightRef.current.add(taskId);
     setMovingIds((prev) => new Set(prev).add(taskId));
   };
 
   const removeMoving = (taskId: string) => {
-    movingRef.current.delete(taskId);
-    setMovingIds((prev) => {
-      const next = new Set(prev);
-      next.delete(taskId);
-      return next;
-    });
+    const remaining = inFlightRef.current.remove(taskId);
+    if (remaining === 0) {
+      setMovingIds((prev) => {
+        if (!prev.has(taskId)) return prev;
+        const next = new Set(prev);
+        next.delete(taskId);
+        return next;
+      });
+    }
     flushReconcileIfIdle();
   };
 
   const beginPlannedMove = (taskId: string): boolean => {
     if (plannedMovingRef.current.has(taskId)) return false;
     plannedMovingRef.current.add(taskId);
-    movingRef.current.add(taskId);
+    inFlightRef.current.add(taskId);
     setMovingIds((prev) => {
       if (prev.has(taskId)) return prev;
       const next = new Set(prev);
@@ -113,13 +117,15 @@ export function useMoveCore({
 
   const endPlannedMove = (taskId: string): void => {
     plannedMovingRef.current.delete(taskId);
-    movingRef.current.delete(taskId);
-    setMovingIds((prev) => {
-      if (!prev.has(taskId)) return prev;
-      const next = new Set(prev);
-      next.delete(taskId);
-      return next;
-    });
+    const remaining = inFlightRef.current.remove(taskId);
+    if (remaining === 0) {
+      setMovingIds((prev) => {
+        if (!prev.has(taskId)) return prev;
+        const next = new Set(prev);
+        next.delete(taskId);
+        return next;
+      });
+    }
     flushReconcileIfIdle();
   };
 

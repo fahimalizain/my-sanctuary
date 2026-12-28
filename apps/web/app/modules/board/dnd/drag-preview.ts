@@ -1,5 +1,5 @@
-import type { PlannedBoardRow, TaskRecord, TaskStatus } from '@/app/types';
-import { columnOf, previewBoardItems } from '../board-dnd';
+import type { PlannedBoardRow, TaskRecord } from '@/app/types';
+import { previewBoardItems } from '../board-dnd';
 import type { BoardColumnItems } from '../board-dnd';
 import {
   plannedGroupOfTask,
@@ -24,7 +24,6 @@ export interface BoardDragPreviewInput {
 export interface BoardDragPreview {
   previewItems: BoardColumnItems;
   plannedPreview: PlannedHoverPreview | null;
-  flatPreviewStatus: TaskStatus | null;
   isPlannedTarget: boolean;
 }
 
@@ -43,7 +42,6 @@ export function resolveBoardDragPreview({
     return {
       previewItems: itemsByColumn,
       plannedPreview: null,
-      flatPreviewStatus: null,
       isPlannedTarget: false,
     };
   }
@@ -83,18 +81,10 @@ export function resolveBoardDragPreview({
     hoverTarget,
     isPlannedTarget,
   );
-  const flatPreviewStatus =
-    activeTask &&
-    hoverTarget !== null &&
-    hoverTarget !== activeId &&
-    !isPlannedTarget
-      ? columnOf(previewItems, activeId)
-      : null;
 
   return {
     previewItems,
     plannedPreview,
-    flatPreviewStatus,
     isPlannedTarget,
   };
 }

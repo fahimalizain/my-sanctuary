@@ -10,6 +10,7 @@ import {
   columnOf,
   createBoardCollisionDetection,
   dropInsertIndex,
+  isFlatDropNoop,
   pickPointerHit,
   previewBoardItems,
   removeFromPreview,
@@ -20,6 +21,7 @@ import type { BoardColumnItems } from './board-dnd';
 import type { PlannedBoardRow, TaskRecord, TaskStatus } from '../../types';
 import { TERMINAL_COLUMN_CAP, applyOptimisticMove } from './board-model';
 import { resolveBoardDragPreview } from './dnd/drag-preview';
+import { InFlightCounter } from './dnd/moves/inflight';
 import {
   capturePlannedRowPatches,
   captureTaskPatches,
@@ -528,7 +530,6 @@ test('resolveBoardDragPreview: planned self target stays out of the grouped plac
   const preview = resolveBoardDragPreview(input);
   assert.equal(preview.isPlannedTarget, false);
   assert.equal(preview.plannedPreview, null);
-  assert.equal(preview.flatPreviewStatus, null);
   assert.equal(preview.previewItems.PLANNED.includes('p-1'), true);
 });
 
@@ -580,6 +581,91 @@ test('resolveFlatDropTarget: same-column card drop uses sortable arrayMove posit
     destIndex: 0,
     remainingShaped: true,
   });
+});
+
+test('flat drop guard: adjacent downward same-column move is not a no-op', () => {
+  const committed = board({ OPEN: ['a', 'b', 'c'] });
+  const target = resolveFlatDropTarget({
+    activeId: 'a',
+    activeStatus: 'OPEN',
+    overId: 'b',
+    committedItems: committed,
+    previewItems: committed,
+  });
+  assert.deepEqual(target, {
+    destStatus: 'OPEN',
+    destIndex: 0,
+    remainingShaped: true,
+  });
+  assert.equal(
+    isFlatDropNoop({
+      activeId: 'a',
+      activeStatus: 'OPEN',
+      target: target!,
+      committedItems: committed,
+    }),
+    false,
+  );
+});
+
+test('flat drop guard: adjacent upward same-column move is not a no-op', () => {
+  const committed = board({ OPEN: ['a', 'b', 'c'] });
+  const target = resolveFlatDropTarget({
+    activeId: 'b',
+    activeStatus: 'OPEN',
+    overId: 'a',
+    committedItems: committed,
+    previewItems: committed,
+  });
+  assert.deepEqual(target, {
+    destStatus: 'OPEN',
+    destIndex: 0,
+    remainingShaped: true,
+  });
+  assert.equal(
+    isFlatDropNoop({
+      activeId: 'b',
+      activeStatus: 'OPEN',
+      target: target!,
+      committedItems: committed,
+    }),
+    false,
+  );
+});
+
+test('flat drop guard: same-column self-over is a no-op; column append on self is not', () => {
+  const committed = board({ OPEN: ['a', 'b'] });
+  assert.equal(
+    resolveFlatDropTarget({
+      activeId: 'a',
+      activeStatus: 'OPEN',
+      overId: 'a',
+      committedItems: committed,
+      previewItems: committed,
+    }),
+    null,
+  );
+  const lastAppend = resolveFlatDropTarget({
+    activeId: 'b',
+    activeStatus: 'OPEN',
+    overId: 'column:OPEN',
+    committedItems: committed,
+    previewItems: committed,
+  });
+  assert.deepEqual(lastAppend, {
+    destStatus: 'OPEN',
+    destIndex: 2,
+    remainingShaped: false,
+  });
+  assert.equal(
+    isFlatDropNoop({
+      activeId: 'b',
+      activeStatus: 'OPEN',
+      target: lastAppend!,
+      committedItems: committed,
+    }),
+    true,
+  );
 });
 
 test('resolveFlatDropTarget: column body drop appends at the committed length', () => {
@@ -1221,4 +1307,34 @@ test('plannedHoverForDecision: joinUndated on the column body targets the end of
     groups,
   );
   assert.deepEqual(hover, { groupId: undated.id, index: 1 });
+});
+
+// ── In-flight move counting (shared flat + Planned flows) ────────────────
+
+test('InFlightCounter: concurrent writes on the same task hold the lock until both settle', () => {
+  const counter = new InFlightCounter();
+  counter.add('a');
+  counter.add('a');
+  assert.equal(counter.count('a'), 2);
+  assert.equal(counter.total, 2);
+
+  assert.equal(counter.remove('a'), 1);
+  assert.equal(counter.count('a'), 1);
+  assert.equal(counter.total, 1);
+
+  assert.equal(counter.remove('a'), 0);
+  assert.equal(counter.count('a'), 0);
+  assert.equal(counter.total, 0);
+});
+
+test('InFlightCounter: totals span distinct tasks and ignoring absent removals', () => {
+  const counter = new InFlightCounter();
+  counter.add('a');
+  counter.add('b');
+  assert.equal(counter.remove('a'), 0);
+  assert.equal(counter.total, 1);
+  assert.equal(counter.remove('ghost'), 0);
+  assert.equal(counter.total, 1);
+  assert.equal(counter.remove('b'), 0);
+  assert.equal(counter.total, 0);
 });

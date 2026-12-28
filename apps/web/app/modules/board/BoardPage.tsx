@@ -57,7 +57,11 @@ import {
 import { BoardColumnView } from './BoardColumn';
 import { BoardColumnTabs } from './BoardColumnTabs';
 import { BoardFilters } from './BoardFilters';
-import { dropInsertIndex, resolveFlatDropTarget } from './board-dnd';
+import {
+  dropInsertIndex,
+  isFlatDropNoop,
+  resolveFlatDropTarget,
+} from './board-dnd';
 import {
   categoryMatchesSelection,
   countActiveFilterGroups,
@@ -609,17 +613,20 @@ export function BoardPage() {
     });
     if (!target) return;
     const { destStatus, destIndex, remainingShaped } = target;
+    if (
+      isFlatDropNoop({
+        activeId,
+        activeStatus: activeTask.status,
+        target,
+        committedItems: itemsByColumn,
+      })
+    ) {
+      return;
+    }
 
     const destShown = tasksForColumn(destStatus);
     const remaining = destShown.filter((task) => task.id !== activeId);
     const oldIndex = destShown.findIndex((task) => task.id === activeId);
-
-    // Same column + same slot = no movement: never call the API.
-    if (destStatus === activeTask.status) {
-      const slot = destIndex >= remaining.length ? remaining.length : destIndex;
-      if (oldIndex !== -1 && slot === oldIndex) return;
-    }
-
     const insertIndex = dropInsertIndex(destIndex, oldIndex, remainingShaped);
     const destSortOrder = resolveSortOrder(remaining, insertIndex, destStatus);
     void performMove(activeId, destStatus, destSortOrder);
