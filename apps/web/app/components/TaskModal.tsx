@@ -19,6 +19,7 @@ import {
 import { AgendaDatePicker } from './AgendaDatePicker';
 import { CategoryPicker } from './CategoryPicker';
 import { browserCivilToday, taskScheduleOptions } from './task-schedule';
+import { isTitleValidated, persistTitleForSave } from './task-title-gate';
 import {
   useTitleClassification,
   type ClassifyStatus,
@@ -222,6 +223,7 @@ export function TaskModal({
   const [settledClassify, setSettledClassify] = useState<ClassifyStatus | null>(
     null,
   );
+  const [blurNonce, setBlurNonce] = useState(0);
 
   // Blur-preview of where the title will be filed (GET /api/tasks/classify).
   // Advisory only — the server stays the authority on Save. resetKey changes
@@ -235,6 +237,7 @@ export function TaskModal({
     initialTitle: isEditing ? task!.title : undefined,
     active: open,
     resetKey: `${open}:${task?.id ?? 'new'}`,
+    blurNonce,
   });
 
   useEffect(() => {
@@ -259,8 +262,7 @@ export function TaskModal({
     classifyStatus.state === 'loading' && settledClassify
       ? settledClassify
       : classifyStatus;
-  const titleValidated =
-    validatedTitle !== null && validatedTitle.trim() === title.trim();
+  const titleValidated = isTitleValidated(validatedTitle, title);
 
   // Snap-to-hole: after an unlocked classify match carries chrome, collapse
   // the input's full typed string down to the server's `display_title` (e.g.
@@ -336,18 +338,16 @@ export function TaskModal({
     // effect (after paint), so until it settles the cached result is stale
     // for the new lock — reusing it would persist the PREVIOUS lock's title
     // (e.g. "Work" instead of "Work | SpicyHome").
-    const last = lastClassifyRef.current;
-    const corresponds =
-      last !== null &&
-      last.lock === lockId &&
-      last.input.trim() === title.trim();
+    const decision = persistTitleForSave({
+      isEditing,
+      task,
+      title,
+      lockId,
+      classifyStatus,
+    });
     let persistTitle: string;
-    if (
-      classifyStatus.state === 'matched' &&
-      corresponds &&
-      (lockId === null || classifyStatus.category.id === lockId)
-    ) {
-      persistTitle = classifyStatus.persistTitle;
+    if (decision.kind !== 'classify') {
+      persistTitle = decision.title;
     } else {
       // The user typed (or changed the lock) since the last classify, or the
       // state is idle (create without a blur, or a degraded preview) — verify
@@ -406,6 +406,7 @@ export function TaskModal({
   const handleTitleBlur = () => {
     lastClassifyRef.current = { input: title, lock: lockId };
     setClassifyTitle(title);
+    setBlurNonce((n) => n + 1);
   };
 
   const handleDelete = async () => {
@@ -519,10 +520,7 @@ export function TaskModal({
                 <input
                   type="text"
                   value={title}
-                  onChange={(e) => {
-                    setTitle(e.target.value);
-                    setValidatedTitle(null);
-                  }}
+                  onChange={(e) => setTitle(e.target.value)}
                   onBlur={handleTitleBlur}
                   placeholder={
                     isEditing ? 'What needs to be done?' : `e.g. Review Q3`

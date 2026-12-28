@@ -57,6 +57,9 @@ export interface UseTitleClassificationArgs {
    *  a full reset (abort in-flight, clear cache, status→idle). The modal
    *  passes `${open}:${task?.id ?? 'new'}`. */
   resetKey: string;
+  /** Bumped on every title blur so a same-title blur still re-checks (or hits
+   *  the cached matched replay). */
+  blurNonce?: number;
 }
 
 export function useTitleClassification({
@@ -66,6 +69,7 @@ export function useTitleClassification({
   initialTitle,
   active,
   resetKey,
+  blurNonce = 0,
 }: UseTitleClassificationArgs): ClassifyStatus {
   const [status, setStatus] = useState<ClassifyStatus>({ state: 'idle' });
   const abortRef = useRef<AbortController | null>(null);
@@ -213,7 +217,7 @@ export function useTitleClassification({
     // NOTE: do NOT abort in the cleanup of this effect — the [resetKey]
     // effect is the single owner of abort-on-reset. Aborting here would
     // cancel the in-flight request on every re-render of the fire effect.
-  }, [classifyTitle, categoryId, active, initialTitle]);
+  }, [classifyTitle, categoryId, active, initialTitle, blurNonce]);
 
   return status;
 }
