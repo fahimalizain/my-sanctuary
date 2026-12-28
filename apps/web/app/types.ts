@@ -392,6 +392,12 @@ export type TaskStatus =
   | 'COMPLETED'
   | 'DISCARDED';
 
+export interface TaskAgenda {
+  item_id: string;
+  local_date: string;
+  undated: boolean;
+}
+
 export interface TaskRecord {
   id: string;
   user_id: string;
@@ -417,6 +423,10 @@ export interface TaskRecord {
   // everywhere when the pointer is missing or dangling.
   focused: boolean;
   category: TaskCategorySummary;
+  // Present on GET /api/tasks (null = task has no agenda row); omitted from
+  // every other task response. Merges must preserve the previous value when
+  // an incoming record has `agenda` undefined.
+  agenda?: TaskAgenda | null;
 }
 
 // The envelope returned by GET /api/tasks

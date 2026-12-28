@@ -395,6 +395,53 @@ pub struct TaskView {
     /// the pointer is missing or dangling; reads never write the users row.
     pub focused: bool,
     pub category: TaskCategorySummary,
+    /// Set only by `GET /api/tasks` for non-terminal tasks; omitted for
+    /// COMPLETED/DISCARDED and from every other response embedding a `TaskView`.
+    #[serde(skip_serializing_if = "TaskAgenda::is_unloaded")]
+    pub agenda: TaskAgenda,
+}
+
+fn is_terminal_status(status: &str) -> bool {
+    status == TASK_STATUS_COMPLETED || status == TASK_STATUS_DISCARDED
+}
+
+/// The task's single agenda row as painted on `GET /api/tasks`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TaskAgendaView {
+    pub item_id: String,
+    pub local_date: String,
+    /// `local_date >= planning_horizon_date(today)` (inclusive).
+    pub undated: bool,
+}
+
+/// An optionally-loaded [`TaskAgendaView`]: `Unloaded` serializes the key as
+/// absent, `Loaded(None)` as `null`, `Loaded(Some(_))` as the object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskAgenda {
+    Unloaded,
+    Loaded(Option<TaskAgendaView>),
+}
+
+impl TaskAgenda {
+    fn is_unloaded(&self) -> bool {
+        matches!(self, TaskAgenda::Unloaded)
+    }
+
+    pub fn loaded(agenda: Option<TaskAgendaView>) -> Self {
+        TaskAgenda::Loaded(agenda)
+    }
+}
+
+impl serde::Serialize for TaskAgenda {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            TaskAgenda::Unloaded => serializer.serialize_unit(),
+            TaskAgenda::Loaded(value) => serde::Serialize::serialize(value, serializer),
+        }
+    }
 }
 
 /// Slimmer category attached to a [`TaskView`]: the fields the Lists page
@@ -439,12 +486,23 @@ pub async fn list_tasks(
     list_repo: &dyn TaskListRepo,
     category_repo: &dyn TaskCategoryRepo,
     task_repo: &dyn TaskRepo,
+    agenda_repo: &dyn AgendaItemRepo,
+    calendars: &dyn CalendarRepo,
     user_id: &str,
+    now_unix: i64,
     focused_task_id: Option<&str>,
 ) -> Result<TasksResponse, TasksError> {
-    Ok(load_tasks_snapshot(list_repo, category_repo, task_repo, user_id)
-        .await?
-        .into_response(focused_task_id))
+    Ok(load_tasks_snapshot(
+        list_repo,
+        category_repo,
+        task_repo,
+        agenda_repo,
+        calendars,
+        user_id,
+        now_unix,
+    )
+    .await?
+    .into_response(focused_task_id))
 }
 
 /// Everything [`list_tasks`] reads, so a caller can run the independent
@@ -453,37 +511,87 @@ pub async fn list_tasks(
 pub struct TasksSnapshot {
     taxonomy: Taxonomy,
     tasks: Vec<Task>,
+    agenda_by_task: HashMap<String, TaskAgendaView>,
 }
 
 impl TasksSnapshot {
-    /// Paints every task (category summary, display title, focused flag).
-    /// Pure: the regexes were compiled once when the taxonomy loaded.
+    /// Paints every task (category summary, display title, focused flag,
+    /// agenda row). Pure: the regexes were compiled once when the taxonomy
+    /// loaded.
     pub fn into_response(self, focused_task_id: Option<&str>) -> TasksResponse {
         let views = self
             .tasks
             .iter()
-            .map(|task| to_view(task, &self.taxonomy, focused_task_id))
+            .map(|task| {
+                let mut view = to_view(task, &self.taxonomy, focused_task_id);
+                if !is_terminal_status(&task.status) {
+                    view.agenda = TaskAgenda::loaded(self.agenda_by_task.get(&task.id).cloned());
+                }
+                view
+            })
             .collect();
         TasksResponse { tasks: views }
     }
 }
 
-/// Loads the seeded taxonomy and the user's tasks concurrently (see
-/// [`list_tasks`] for the seeding rules). The tasks read does not depend on
-/// the taxonomy; a first-visit seed only ever coexists with zero tasks.
+/// Loads the seeded taxonomy, the user's tasks, and civil today concurrently
+/// (see [`list_tasks`] for the seeding rules), then batches every task's
+/// agenda row. The tasks read does not depend on the taxonomy; a first-visit
+/// seed only ever coexists with zero tasks.
 pub async fn load_tasks_snapshot(
     list_repo: &dyn TaskListRepo,
     category_repo: &dyn TaskCategoryRepo,
     task_repo: &dyn TaskRepo,
+    agenda_repo: &dyn AgendaItemRepo,
+    calendars: &dyn CalendarRepo,
     user_id: &str,
+    now_unix: i64,
 ) -> Result<TasksSnapshot, TasksError> {
-    let (taxonomy, tasks) = futures::join!(
+    let (taxonomy, tasks, today) = futures::join!(
         load_taxonomy_seeded(list_repo, category_repo, user_id),
         task_repo.list_by_user_id(user_id),
+        user_today(calendars, user_id, now_unix),
     );
+    let taxonomy = taxonomy?;
+    let tasks = tasks?;
+    let (today, _time_zone) = today.map_err(placement_error)?;
+    let horizon = planning_horizon_date(&today).map_err(placement_error)?;
+
+    // Terminal tasks pile up forever; skipping them keeps this to a few chunks.
+    let ref_ids: Vec<String> = tasks
+        .iter()
+        .filter(|task| !is_terminal_status(&task.status))
+        .map(|task| task.id.clone())
+        .collect();
+    let mut row_by_ref = HashMap::new();
+    for item in agenda_repo
+        .list_by_refs(user_id, AGENDA_KIND_TASK, &ref_ids)
+        .await?
+    {
+        if item.user_id != user_id || item.kind != AGENDA_KIND_TASK {
+            continue;
+        }
+        row_by_ref.entry(item.ref_id.clone()).or_insert(item);
+    }
+    let agenda_by_task = row_by_ref
+        .into_iter()
+        .map(|(task_id, row)| {
+            let undated = row.local_date.as_str() >= horizon.as_str();
+            (
+                task_id,
+                TaskAgendaView {
+                    item_id: row.id,
+                    local_date: row.local_date,
+                    undated,
+                },
+            )
+        })
+        .collect();
+
     Ok(TasksSnapshot {
-        taxonomy: taxonomy?,
-        tasks: tasks?,
+        taxonomy,
+        tasks,
+        agenda_by_task,
     })
 }
 
@@ -3427,6 +3535,7 @@ fn to_view(task: &Task, taxonomy: &Taxonomy, focused_task_id: Option<&str>) -> T
         updated_at: task.updated_at.clone(),
         focused,
         category,
+        agenda: TaskAgenda::Unloaded,
     }
 }
 
@@ -5318,7 +5427,10 @@ mod tests {
         ))
         .unwrap();
 
-        let response = pollster::block_on(list_tasks(&lists, &categories, &tasks, "u-1", None)).unwrap();
+        let response = pollster::block_on(list_tasks(
+            &lists, &categories, &tasks, &agenda, &calendars, "u-1", NOW_UNIX, None,
+        ))
+        .unwrap();
         assert_eq!(response.tasks.len(), 2);
         let by_title = |title: &str| response.tasks.iter().find(|t| t.title == title).unwrap();
         assert_eq!(by_title("Work").category.title, "Work");
@@ -5338,7 +5450,10 @@ mod tests {
         let ids = category_ids_by_slug(&categories);
         pollster::block_on(categories.replace_patterns(&ids["work"], vec![])).unwrap();
 
-        let response = pollster::block_on(list_tasks(&lists, &categories, &tasks, "u-1", None)).unwrap();
+        let response = pollster::block_on(list_tasks(
+            &lists, &categories, &tasks, &agenda, &calendars, "u-1", NOW_UNIX, None,
+        ))
+        .unwrap();
         assert_eq!(response.tasks.len(), 1, "read never drops tasks");
         assert!(response.tasks[0].category.is_untracked);
         assert_eq!(response.tasks[0].category.title, "Untracked");
@@ -5349,7 +5464,12 @@ mod tests {
         let lists = FakeTaskListRepo::new();
         let categories = FakeTaskCategoryRepo::new();
         let tasks = FakeTaskRepo::new();
-        let response = pollster::block_on(list_tasks(&lists, &categories, &tasks, "u-1", None)).unwrap();
+        let agenda = FakeAgendaItemRepo::new();
+        let calendars = FakeCalendarRepo::with(Vec::new());
+        let response = pollster::block_on(list_tasks(
+            &lists, &categories, &tasks, &agenda, &calendars, "u-1", NOW_UNIX, None,
+        ))
+        .unwrap();
         assert!(response.tasks.is_empty());
         assert_eq!(
             pollster::block_on(categories.count_by_user_id("u-1")).unwrap(),
@@ -5366,7 +5486,10 @@ mod tests {
             &agenda, &calendars, NOW_UNIX,
         ))
         .unwrap();
-        let response = pollster::block_on(list_tasks(&lists, &categories, &tasks, "u-2", None)).unwrap();
+        let response = pollster::block_on(list_tasks(
+            &lists, &categories, &tasks, &agenda, &calendars, "u-2", NOW_UNIX, None,
+        ))
+        .unwrap();
         assert!(response.tasks.is_empty());
     }
 
@@ -5378,7 +5501,10 @@ mod tests {
             &agenda, &calendars, NOW_UNIX,
         ))
         .unwrap();
-        let response = pollster::block_on(list_tasks(&lists, &categories, &tasks, "u-1", None)).unwrap();
+        let response = pollster::block_on(list_tasks(
+            &lists, &categories, &tasks, &agenda, &calendars, "u-1", NOW_UNIX, None,
+        ))
+        .unwrap();
         assert_eq!(response.tasks.len(), 1);
         assert!(
             response.tasks.iter().all(|t| !t.focused),
@@ -5399,7 +5525,10 @@ mod tests {
             &lists,
             &categories,
             &tasks,
+            &agenda,
+            &calendars,
             "u-1",
+            NOW_UNIX,
             Some(first.id.as_str()),
         ))
         .unwrap();
@@ -5420,7 +5549,10 @@ mod tests {
             &lists,
             &categories,
             &tasks,
+            &agenda,
+            &calendars,
             "u-1",
+            NOW_UNIX,
             Some(first.id.as_str()),
         ))
         .unwrap();
@@ -5433,13 +5565,16 @@ mod tests {
 
     #[test]
     fn list_tasks_loads_taxonomy_patterns_in_one_query() {
-        let (lists, categories, tasks, _agenda, _calendars) = seeded();
+        let (lists, categories, tasks, agenda, calendars) = seeded();
         // Seed path already queried; isolate the list_tasks call.
         *categories.list_by_user_id_calls.lock().unwrap() = 0;
         *categories.list_patterns_by_user_id_calls.lock().unwrap() = 0;
         *categories.list_patterns_by_category_id_calls.lock().unwrap() = 0;
 
-        pollster::block_on(list_tasks(&lists, &categories, &tasks, "u-1", None)).unwrap();
+        pollster::block_on(list_tasks(
+            &lists, &categories, &tasks, &agenda, &calendars, "u-1", NOW_UNIX, None,
+        ))
+        .unwrap();
 
         assert_eq!(*categories.list_patterns_by_user_id_calls.lock().unwrap(), 1);
         assert_eq!(
@@ -5451,11 +5586,14 @@ mod tests {
 
     #[test]
     fn list_tasks_reads_taxonomy_once_when_already_seeded() {
-        let (lists, categories, tasks, _agenda, _calendars) = seeded();
+        let (lists, categories, tasks, agenda, calendars) = seeded();
         *categories.list_by_user_id_calls.lock().unwrap() = 0;
         *categories.list_patterns_by_user_id_calls.lock().unwrap() = 0;
 
-        pollster::block_on(list_tasks(&lists, &categories, &tasks, "u-1", None)).unwrap();
+        pollster::block_on(list_tasks(
+            &lists, &categories, &tasks, &agenda, &calendars, "u-1", NOW_UNIX, None,
+        ))
+        .unwrap();
 
         // `ensure_taxonomy` inserted nothing, so there is no re-read.
         assert_eq!(*categories.list_by_user_id_calls.lock().unwrap(), 1);
@@ -5467,9 +5605,13 @@ mod tests {
         let lists = FakeTaskListRepo::new();
         let categories = FakeTaskCategoryRepo::new();
         let tasks = FakeTaskRepo::new();
+        let agenda = FakeAgendaItemRepo::new();
+        let calendars = FakeCalendarRepo::with(Vec::new());
 
-        let response =
-            pollster::block_on(list_tasks(&lists, &categories, &tasks, "u-1", None)).unwrap();
+        let response = pollster::block_on(list_tasks(
+            &lists, &categories, &tasks, &agenda, &calendars, "u-1", NOW_UNIX, None,
+        ))
+        .unwrap();
 
         assert!(response.tasks.is_empty());
         assert_eq!(
@@ -5479,7 +5621,10 @@ mod tests {
         );
         // The seed really happened: a second list needs no re-read.
         *categories.list_by_user_id_calls.lock().unwrap() = 0;
-        pollster::block_on(list_tasks(&lists, &categories, &tasks, "u-1", None)).unwrap();
+        pollster::block_on(list_tasks(
+            &lists, &categories, &tasks, &agenda, &calendars, "u-1", NOW_UNIX, None,
+        ))
+        .unwrap();
         assert_eq!(*categories.list_by_user_id_calls.lock().unwrap(), 1);
     }
 
@@ -5498,8 +5643,10 @@ mod tests {
             ))
                 .unwrap();
         }
-        let response =
-            pollster::block_on(list_tasks(&lists, &categories, &tasks, "u-1", None)).unwrap();
+        let response = pollster::block_on(list_tasks(
+            &lists, &categories, &tasks, &agenda, &calendars, "u-1", NOW_UNIX, None,
+        ))
+        .unwrap();
         assert_eq!(response.tasks.len(), 60);
         for view in &response.tasks {
             let expected = match view.title.split_once(" | ") {
@@ -5508,6 +5655,180 @@ mod tests {
             };
             assert_eq!(view.display_title, expected, "{}", view.title);
         }
+    }
+
+    fn rowless_task(tasks: &FakeTaskRepo) -> Task {
+        pollster::block_on(tasks.insert(NewTask {
+            user_id: "u-1".to_string(),
+            title: "Work".to_string(),
+            description: String::new(),
+            duration_minutes: 15,
+            priority: "medium".to_string(),
+            difficulty: "easy".to_string(),
+            sort_order: 0,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn list_serializes_agenda_as_null_when_task_has_no_row() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        rowless_task(&tasks);
+
+        let response = pollster::block_on(list_tasks(
+            &lists, &categories, &tasks, &agenda, &calendars, "u-1", AGENDA_NOW_UNIX, None,
+        ))
+        .unwrap();
+        assert_eq!(response.tasks[0].agenda, TaskAgenda::Loaded(None));
+        let json = serde_json::to_value(&response).unwrap();
+        let task = json["tasks"][0].as_object().unwrap();
+        assert!(task.contains_key("agenda"), "list key is always present");
+        assert!(task["agenda"].is_null());
+    }
+
+    #[test]
+    fn list_paints_dated_agenda_row() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let task = rowless_task(&tasks);
+        let row = pollster::block_on(agenda.insert(NewAgendaItem {
+            user_id: "u-1".to_string(),
+            local_date: AGENDA_FUTURE.to_string(),
+            kind: AGENDA_KIND_TASK.to_string(),
+            ref_id: task.id.clone(),
+            sort_order: 0,
+        }))
+        .unwrap();
+
+        let response = pollster::block_on(list_tasks(
+            &lists, &categories, &tasks, &agenda, &calendars, "u-1", AGENDA_NOW_UNIX, None,
+        ))
+        .unwrap();
+        assert_eq!(
+            response.tasks[0].agenda,
+            TaskAgenda::Loaded(Some(TaskAgendaView {
+                item_id: row.id.clone(),
+                local_date: AGENDA_FUTURE.to_string(),
+                undated: false,
+            }))
+        );
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            json["tasks"][0]["agenda"],
+            serde_json::json!({
+                "item_id": row.id,
+                "local_date": AGENDA_FUTURE,
+                "undated": false,
+            })
+        );
+    }
+
+    #[test]
+    fn list_marks_row_at_exact_horizon_undated() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let task = rowless_task(&tasks);
+        let horizon = "2036-08-23"; // AGENDA_TODAY + 10 years
+        assert_eq!(
+            horizon,
+            planning_horizon_date(AGENDA_TODAY).unwrap(),
+            "horizon fixture must match the service rule"
+        );
+        let row = pollster::block_on(agenda.insert(NewAgendaItem {
+            user_id: "u-1".to_string(),
+            local_date: horizon.to_string(),
+            kind: AGENDA_KIND_TASK.to_string(),
+            ref_id: task.id.clone(),
+            sort_order: 0,
+        }))
+        .unwrap();
+
+        let response = pollster::block_on(list_tasks(
+            &lists, &categories, &tasks, &agenda, &calendars, "u-1", AGENDA_NOW_UNIX, None,
+        ))
+        .unwrap();
+        assert_eq!(
+            response.tasks[0].agenda,
+            TaskAgenda::Loaded(Some(TaskAgendaView {
+                item_id: row.id,
+                local_date: horizon.to_string(),
+                undated: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn non_list_task_response_omits_agenda_key() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let created = pollster::block_on(create_task(
+            &lists, &categories, &tasks, "u-1", &input("Work"), &agenda, &calendars, NOW_UNIX,
+        ))
+        .unwrap();
+        let updated = pollster::block_on(update_task(
+            &categories,
+            &tasks,
+            "u-1",
+            &created.task.id,
+            &UpdateTask {
+                description: Some("note".to_string()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(updated.task.agenda, TaskAgenda::Unloaded);
+        let json = serde_json::to_value(&updated).unwrap();
+        assert!(
+            !json["task"].as_object().unwrap().contains_key("agenda"),
+            "non-list TaskView must omit the agenda key entirely"
+        );
+    }
+
+    #[test]
+    fn list_attaches_agenda_for_open_and_omits_it_for_terminal_tasks() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let open = pollster::block_on(create_task(
+            &lists, &categories, &tasks, "u-1", &input("Work"), &agenda, &calendars,
+            AGENDA_NOW_UNIX,
+        ))
+        .unwrap()
+        .task;
+        let terminal = pollster::block_on(create_task(
+            &lists, &categories, &tasks, "u-1", &input("Fitness"), &agenda, &calendars,
+            AGENDA_NOW_UNIX,
+        ))
+        .unwrap()
+        .task;
+        pollster::block_on(tasks.set_status(
+            &terminal.id,
+            TASK_STATUS_COMPLETED,
+            "2026-08-23T10:05:00Z",
+        ))
+        .unwrap();
+        let rows = agenda.rows("u-1");
+
+        let response = pollster::block_on(list_tasks(
+            &lists, &categories, &tasks, &agenda, &calendars, "u-1", AGENDA_NOW_UNIX, None,
+        ))
+        .unwrap();
+        assert_eq!(response.tasks.len(), 2);
+        let open_view = response.tasks.iter().find(|view| view.id == open.id).unwrap();
+        let open_row = rows.iter().find(|row| row.ref_id == open.id).unwrap();
+        assert_eq!(
+            open_view.agenda,
+            TaskAgenda::Loaded(Some(TaskAgendaView {
+                item_id: open_row.id.clone(),
+                local_date: AGENDA_BACKLOG.to_string(),
+                undated: true,
+            }))
+        );
+        let terminal_view = response.tasks.iter().find(|view| view.id == terminal.id).unwrap();
+        assert_eq!(terminal_view.agenda, TaskAgenda::Unloaded);
+        let json = serde_json::to_value(&response).unwrap();
+        let terminal_json = json["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["id"] == terminal.id.as_str())
+            .unwrap();
+        assert!(!terminal_json.as_object().unwrap().contains_key("agenda"));
     }
 
     // ──────────────────────────────────────────

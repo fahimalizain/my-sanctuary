@@ -181,7 +181,7 @@ export interface ReschedulePreset {
  *  duplicate a previous option (Next Monday can equal Tomorrow or In a week)
  *  are omitted. Invalid/missing today yields no presets. */
 export function reschedulePresets(
-  item: AgendaItemRecord,
+  item: { local_date: string },
   today: string,
 ): ReschedulePreset[] {
   if (!isCivilDateValid(today)) return [];
@@ -1185,6 +1185,14 @@ export function applyOpenTaskReorder(
  *  references) are untouched, and a `fresh` of `null`/`undefined` (the task has
  *  no row any more) or an id the list does not hold returns the SAME array, so
  *  React Query can skip the re-render. */
+export function preserveTaskAgenda(
+  previous: TaskRecord,
+  fresh: TaskRecord,
+): TaskRecord {
+  if (fresh.agenda !== undefined || previous.agenda === undefined) return fresh;
+  return { ...fresh, agenda: previous.agenda };
+}
+
 export function replaceCachedTask(
   tasks: TaskRecord[],
   fresh: TaskRecord | null | undefined,
@@ -1192,7 +1200,9 @@ export function replaceCachedTask(
   if (!fresh) return tasks;
   const id = fresh.id;
   if (!tasks.some((entry) => entry.id === id)) return tasks;
-  return tasks.map((entry) => (entry.id === id ? fresh : entry));
+  return tasks.map((entry) =>
+    entry.id === id ? preserveTaskAgenda(entry, fresh) : entry,
+  );
 }
 
 /** The absolute rank a cross-day drop should send when it lands OVER one of

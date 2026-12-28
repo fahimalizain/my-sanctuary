@@ -160,11 +160,22 @@ pub async fn list_tasks(
     };
     let users = users_d1(&ctx)?;
     let (lists, categories, tasks) = (lists_d1(&ctx)?, categories_d1(&ctx)?, d1(&ctx)?);
+    let agendas = agenda_d1(&ctx)?;
+    let calendars = calendars_d1(&ctx)?;
+    let now_unix = (worker::Date::now().as_millis() / 1000) as i64;
     // The user row (focus pointer) is independent of the taxonomy and tasks
     // reads, so all of them are in flight together (one round trip deep).
     let (user_row, snapshot) = futures::join!(
         users.get_by_id(&user.id),
-        api_core::load_tasks_snapshot(&lists, &categories, &tasks, &user.id),
+        api_core::load_tasks_snapshot(
+            &lists,
+            &categories,
+            &tasks,
+            &agendas,
+            &calendars,
+            &user.id,
+            now_unix,
+        ),
     );
     let focused_task_id = user_row.ok().flatten().and_then(|row| row.focused_task_id);
     match snapshot.map(|snapshot| snapshot.into_response(focused_task_id.as_deref())) {

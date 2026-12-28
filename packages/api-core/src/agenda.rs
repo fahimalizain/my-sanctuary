@@ -2541,6 +2541,7 @@ fn task_view(task: &Task, taxonomy: &Taxonomy, focused_task_id: Option<&str>) ->
         updated_at: task.updated_at.clone(),
         focused: task.status == "IN_PROGRESS" && Some(task.id.as_str()) == focused_task_id,
         category,
+        agenda: crate::tasks::TaskAgenda::Unloaded,
     }
 }
 

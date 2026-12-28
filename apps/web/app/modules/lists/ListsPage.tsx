@@ -42,14 +42,20 @@ import {
   useTasksQuery,
   useUpdateTask,
 } from '@/app/queries/tasks';
+import { useRescheduleAgendaItem } from '@/app/queries/agenda';
+import { queryKeys } from '@/app/queries/keys';
+import { queryClient } from '@/lib/queryClient';
 import { cn } from '@/lib/utils';
 // Lists is unlinked from the nav; one shared helper is fine to import across
 // modules — no new package.
 import { defaultMoveRank } from '../board/board-model';
+import { preserveTaskAgenda, replaceCachedTask } from '../home/agenda-helpers';
 import {
   TASK_PRIORITY_LABELS,
   type MoveTaskInput,
   type NewTaskInput,
+  type RescheduleAgendaItemInput,
+  type TaskAgenda,
   type TaskDifficulty,
   type TaskList,
   type TaskPriority,
@@ -143,6 +149,7 @@ export function ListsPage() {
   const updateTaskMutation = useUpdateTask();
   const deleteTaskMutation = useDeleteTask();
   const runTaskActionMutation = useRunTaskAction();
+  const rescheduleAgendaItemMutation = useRescheduleAgendaItem();
 
   // ──────────────────────────────────────────
   // Task timer actions (start/stop/pause/complete/discard)
@@ -311,19 +318,65 @@ export function ListsPage() {
         id: taskId,
         input: body,
       });
-      setTasks((prev) =>
-        prev.map((entry) => (entry.id === data.task.id ? data.task : entry)),
-      );
+      setTasks((prev) => replaceCachedTask(prev, data.task));
       // Keep the modal's `task` prop in sync so the selected pill follows
       // the server — the modal stays open after a status change.
       setTaskForm((prev) =>
         prev && prev.mode === 'edit' && prev.task?.id === data.task.id
-          ? { ...prev, task: data.task }
+          ? { ...prev, task: preserveTaskAgenda(prev.task, data.task) }
           : prev,
       );
       return null;
     } catch (err) {
       setTasks(snapshot);
+      const message = err instanceof Error ? err.message : 'Move failed';
+      setActionError(message);
+      return message;
+    }
+  };
+
+  const handleRescheduleTask = async (
+    task: TaskRecord,
+    input: RescheduleAgendaItemInput,
+  ): Promise<string | null> => {
+    const agenda = task.agenda;
+    if (!agenda) return 'Not on the agenda';
+    setActionError(null);
+    try {
+      const data = await rescheduleAgendaItemMutation.mutateAsync({
+        id: agenda.item_id,
+        input,
+      });
+      const nextAgenda: TaskAgenda = {
+        item_id: data.item.id,
+        local_date: data.item.local_date,
+        undated: Boolean(input.unschedule || input.backlog),
+      };
+      const fresh = data.item.task;
+      setTasks((prev) =>
+        prev.map((entry) =>
+          entry.id === task.id
+            ? { ...entry, ...(fresh ?? {}), agenda: nextAgenda }
+            : entry,
+        ),
+      );
+      setTaskForm((prev) =>
+        prev && prev.mode === 'edit' && prev.task?.id === task.id
+          ? {
+              ...prev,
+              task: { ...(fresh ?? prev.task), agenda: nextAgenda },
+            }
+          : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.agenda.current(),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.agenda.boardPlanned(),
+      });
+      return null;
+    } catch (err) {
       const message = err instanceof Error ? err.message : 'Move failed';
       setActionError(message);
       return message;
@@ -370,7 +423,7 @@ export function ListsPage() {
     setTasks((prev) =>
       taskForm.mode === 'create'
         ? [data.task, ...prev]
-        : prev.map((entry) => (entry.id === data.task.id ? data.task : entry)),
+        : replaceCachedTask(prev, data.task),
     );
     closeTaskForm();
     return null;
@@ -573,6 +626,7 @@ export function ListsPage() {
         onSubmit={handleTaskSubmit}
         onDelete={handleTaskDelete}
         onMove={handleMoveTask}
+        onReschedule={handleRescheduleTask}
       />
     </div>
   );

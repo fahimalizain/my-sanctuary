@@ -53,6 +53,7 @@ import {
   type NewTaskInput,
   type PlannedBoardRow,
   type RescheduleAgendaItemInput,
+  type TaskAgenda,
   type TaskDifficulty,
   type TaskPriority,
   type TaskRecord,
@@ -62,7 +63,11 @@ import {
 import { getPlannedBoard } from '@/lib/api';
 import { queryClient } from '@/lib/queryClient';
 import { queryKeys } from '@/app/queries/keys';
-import { agendaDateLabel, replaceCachedTask } from '../home/agenda-helpers';
+import {
+  agendaDateLabel,
+  preserveTaskAgenda,
+  replaceCachedTask,
+} from '../home/agenda-helpers';
 import { BoardColumnView } from './BoardColumn';
 import { BoardColumnTabs } from './BoardColumnTabs';
 import { BoardFilters } from './BoardFilters';
@@ -836,9 +841,7 @@ export function BoardPage() {
       { status: destStatus, sort_order: destSortOrder },
       snapshot,
       (data) => {
-        setTasks((prev) =>
-          prev.map((entry) => (entry.id === data.task.id ? data.task : entry)),
-        );
+        setTasks((prev) => replaceCachedTask(prev, data.task));
       },
     );
   };
@@ -968,17 +971,20 @@ export function BoardPage() {
     }
   };
 
+  type PlannedWriteResult = { item: AgendaItemRecord } | { error: string };
+
   /** A date-changing move inside Planned: one `/reschedule` with the target
    *  date (and rank when the drop landed on a card). */
   const moveToDate = async (
     taskId: string,
-    group: PlannedBoardGroup,
+    date: string,
     itemId: string,
     targetRank?: number,
-  ): Promise<void> => {
-    if (!beginPlannedMove(taskId)) return;
+  ): Promise<PlannedWriteResult> => {
+    if (!beginPlannedMove(taskId)) {
+      return { error: 'Another move is already in progress' };
+    }
     await cancelPlannedRead();
-    const date = group.date!;
     const rowsSnapshot = readPlannedBoardCache()?.rows;
     patchPlannedRows((rows) =>
       movePlannedRowToDate(rows, itemId, date, targetRank),
@@ -991,9 +997,12 @@ export function BoardPage() {
         input,
       });
       mergePlannedItem(data.item);
+      return { item: data.item };
     } catch (err) {
       if (rowsSnapshot) restorePlannedRows(rowsSnapshot);
-      setActionError(plannedMoveError(err));
+      const message = plannedMoveError(err);
+      setActionError(message);
+      return { error: message };
     } finally {
       endPlannedMove(taskId);
     }
@@ -1001,8 +1010,13 @@ export function BoardPage() {
 
   /** Dated → Undated / column body: `{ unschedule: true }` keeps the task
    *  PLANNED and parks its row in the warehouse. */
-  const unschedule = async (taskId: string, itemId: string): Promise<void> => {
-    if (!beginPlannedMove(taskId)) return;
+  const unschedule = async (
+    taskId: string,
+    itemId: string,
+  ): Promise<PlannedWriteResult> => {
+    if (!beginPlannedMove(taskId)) {
+      return { error: 'Another move is already in progress' };
+    }
     await cancelPlannedRead();
     const rowsSnapshot = readPlannedBoardCache()?.rows;
     patchPlannedRows((rows) => markPlannedRowUndated(rows, itemId));
@@ -1012,9 +1026,12 @@ export function BoardPage() {
         input: { unschedule: true },
       });
       mergePlannedItem(data.item, true);
+      return { item: data.item };
     } catch (err) {
       if (rowsSnapshot) restorePlannedRows(rowsSnapshot);
-      setActionError(plannedMoveError(err));
+      const message = plannedMoveError(err);
+      setActionError(message);
+      return { error: message };
     } finally {
       endPlannedMove(taskId);
     }
@@ -1235,7 +1252,7 @@ export function BoardPage() {
       case 'moveToDate':
         await moveToDate(
           taskId,
-          decision.group,
+          decision.group.date!,
           decision.itemId,
           decision.targetRank,
         );
@@ -1428,17 +1445,82 @@ export function BoardPage() {
     );
     setTasks((prev) => applyOptimisticMove(prev, taskId, status, destRank));
     return sendMoveRequest(taskId, { status }, snapshot, (data) => {
-      setTasks((prev) =>
-        prev.map((entry) => (entry.id === data.task.id ? data.task : entry)),
-      );
+      setTasks((prev) => replaceCachedTask(prev, data.task));
       // Keep the modal's `task` prop in sync so the selected pill follows
       // the server — the modal stays open after a status change.
       setTaskForm((prev) =>
         prev && prev.mode === 'edit' && prev.task?.id === data.task.id
-          ? { ...prev, task: data.task }
+          ? { ...prev, task: preserveTaskAgenda(prev.task, data.task) }
           : prev,
       );
     });
+  };
+
+  /** TaskModal's immediate agenda change. PLANNED date/unschedule reuse the
+   *  Planned column's optimistic flows; every other move is one mutation plus
+   *  the agenda/tasks invalidations. Always refreshes the tasks read so the
+   *  task's `agenda` field catches up. */
+  const handleRescheduleTask = async (
+    task: TaskRecord,
+    input: RescheduleAgendaItemInput,
+  ): Promise<string | null> => {
+    const agenda = task.agenda;
+    if (!agenda) return 'Not on the agenda';
+    setActionError(null);
+    let item: AgendaItemRecord | null = null;
+    let error: string | null = null;
+    if (task.status === 'PLANNED' && input.date) {
+      const result = await moveToDate(task.id, input.date, agenda.item_id);
+      if ('error' in result) error = result.error;
+      else item = result.item;
+    } else if (task.status === 'PLANNED' && input.unschedule) {
+      const result = await unschedule(task.id, agenda.item_id);
+      if ('error' in result) error = result.error;
+      else item = result.item;
+    } else {
+      try {
+        const data = await rescheduleAgendaItemMutation.mutateAsync({
+          id: agenda.item_id,
+          input,
+        });
+        item = data.item;
+        if (item.task) setTasks((prev) => replaceCachedTask(prev, item!.task));
+      } catch (err) {
+        error = plannedMoveError(err);
+        setActionError(error);
+      }
+    }
+    if (error) return error;
+    const freshTask = item?.task ?? null;
+    const nextAgenda: TaskAgenda = {
+      item_id: item?.id ?? agenda.item_id,
+      local_date: item?.local_date ?? input.date ?? agenda.local_date,
+      undated: Boolean(input.unschedule || input.backlog),
+    };
+    setTasks((prev) =>
+      prev.map((entry) =>
+        entry.id === task.id
+          ? { ...entry, ...(freshTask ?? {}), agenda: nextAgenda }
+          : entry,
+      ),
+    );
+    setTaskForm((prev) => {
+      if (!prev || prev.mode !== 'edit' || prev.task?.id !== task.id) {
+        return prev;
+      }
+      return {
+        ...prev,
+        task: { ...(freshTask ?? prev.task), agenda: nextAgenda },
+      };
+    });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.agenda.current(),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.agenda.boardPlanned(),
+    });
+    return null;
   };
 
   // ──────────────────────────────────────────
@@ -1454,18 +1536,22 @@ export function BoardPage() {
     const previousRow = data.previous;
     setTasks((prev) =>
       prev.map((entry) => {
-        if (focusedRow && entry.id === focusedRow.id) return focusedRow;
-        if (previousRow && entry.id === previousRow.id) return previousRow;
+        if (focusedRow && entry.id === focusedRow.id) {
+          return preserveTaskAgenda(entry, focusedRow);
+        }
+        if (previousRow && entry.id === previousRow.id) {
+          return preserveTaskAgenda(entry, previousRow);
+        }
         return entry;
       }),
     );
     setTaskForm((prev) => {
       if (!prev || prev.mode !== 'edit' || !prev.task) return prev;
       if (focusedRow && focusedRow.id === prev.task.id) {
-        return { ...prev, task: focusedRow };
+        return { ...prev, task: preserveTaskAgenda(prev.task, focusedRow) };
       }
       if (previousRow && previousRow.id === prev.task.id) {
-        return { ...prev, task: previousRow };
+        return { ...prev, task: preserveTaskAgenda(prev.task, previousRow) };
       }
       return prev;
     });
@@ -1588,9 +1674,7 @@ export function BoardPage() {
           id: taskForm.task!.id,
           input: body,
         });
-        setTasks((prev) =>
-          prev.map((entry) => (entry.id === data.task.id ? data.task : entry)),
-        );
+        setTasks((prev) => replaceCachedTask(prev, data.task));
         closeTaskForm();
         return null;
       } catch (err) {
@@ -1659,11 +1743,7 @@ export function BoardPage() {
       return null;
     }
     // Move success: merge the authoritative row.
-    setTasks((prev) =>
-      prev.map((entry) =>
-        entry.id === moveData.task.id ? moveData.task : entry,
-      ),
-    );
+    setTasks((prev) => replaceCachedTask(prev, moveData.task));
     closeTaskForm();
     return null;
   };
@@ -2036,6 +2116,8 @@ export function BoardPage() {
         onDelete={handleTaskDelete}
         onMove={handleMoveTask}
         onToggleFocus={handleToggleFocus}
+        onReschedule={handleRescheduleTask}
+        serverToday={plannedToday || undefined}
       />
     </div>
   );
