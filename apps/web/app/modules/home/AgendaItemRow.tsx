@@ -48,6 +48,9 @@ import type {
 import { TASK_PRIORITY_LABELS } from '../../types';
 import { cn } from '@/lib/utils';
 import { canReschedule } from './agenda-helpers';
+import { agendaItemTitle } from './dnd/agenda-item-title';
+import { useRowDropHint } from './dnd/AgendaDndUiContext';
+import { DropIndicator } from './dnd/DropIndicator';
 import { RescheduleControl } from './RescheduleControl';
 
 interface AgendaItemRowProps {
@@ -328,12 +331,13 @@ function DiscardCircle({
 /** The reorder grip — the FIRST control on a LIVING row (before the
  *  checkbox) and the only drag activator: the dnd-kit listeners live here
  *  and nowhere else, so row taps (checkbox, title, skip, play, pause,
- *  calendar) never start a drag. `touch-none` stops a grab from scrolling the
- *  page; the cursor flips to grabbing while the drag is live. Rows in the
- *  Completed dump and read-only history rows never render it
- *  (`showHandle={false}` in the rows below), so its props are optional here
- *  too. A busy row drops the listeners entirely — a drag must never start on
- *  top of an in-flight mutation — and the in-flight grip shows the spinner. */
+ *  calendar) never start a drag. `touch-pan-y` lets a swipe on the grip
+ *  scroll the stream until a hold (TouchSensor delay) lifts the row; the
+ *  cursor flips to grabbing while the drag is live. Rows in the Completed
+ *  dump and read-only history rows never render it (`showHandle={false}` in
+ *  the rows below), so its props are optional here too. A busy row drops the
+ *  listeners entirely — a drag must never start on top of an in-flight
+ *  mutation — and the in-flight grip shows the spinner. */
 function DragHandle({
   attributes,
   listeners,
@@ -357,7 +361,7 @@ function DragHandle({
       disabled={disabled}
       aria-busy={pending || undefined}
       className={cn(
-        'flex-shrink-0 touch-none rounded-md p-1 -ml-0.5 text-muted-foreground/50 hover:bg-muted hover:text-muted-foreground sm:ml-0 sm:p-1.5',
+        'flex-shrink-0 touch-pan-y rounded-md p-1 -ml-0.5 text-muted-foreground/50 hover:bg-muted hover:text-muted-foreground sm:ml-0 sm:p-1.5',
         isDragging ? 'cursor-grabbing' : 'cursor-grab',
       )}
       {...(!disabled && attributes ? attributes : {})}
@@ -850,16 +854,17 @@ export function AgendaItemRow(props: AgendaItemRowProps) {
  *  title. The activator props are handed to the row, which spreads them on
  *  the grip ONLY, so the rest of the row never starts a drag. */
 export function SortableAgendaItemRow({
-  disabled = false,
+  disabled,
   ...props
 }: Omit<AgendaItemRowProps, 'attributes' | 'listeners' | 'isDragging'> & {
-  /** Keep the row mounted but out of dnd-kit's droppable set. HomePage uses
-   *  this for the collapsed Waiting section: its rows are clipped to zero
-   *  height, so leaving them registered would make their hidden boxes win a
-   *  `closestCenter` drop meant for the pile underneath. */
-  disabled?: boolean;
+  /** Keep the row mounted but out of dnd-kit's draggable/droppable sets.
+   *  HomePage uses this for the collapsed Waiting section: its rows are
+   *  clipped to zero height, so leaving them registered as droppables would
+   *  let their hidden boxes win a drop meant for the pile underneath. */
+  disabled?: boolean | { draggable?: boolean; droppable?: boolean };
 }) {
   const { item } = props;
+  const hint = useRowDropHint(item.id);
   const {
     attributes,
     listeners,
@@ -867,14 +872,24 @@ export function SortableAgendaItemRow({
     transform,
     transition,
     isDragging,
-  } = useSortable({ id: item.id, disabled });
+  } = useSortable({
+    id: item.id,
+    disabled,
+    data: {
+      kind: 'row',
+      day: item.local_date,
+      title: agendaItemTitle(item),
+      label: agendaItemTitle(item),
+    },
+  });
 
   return (
     <div
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
-      className={cn(isDragging && 'opacity-40')}
+      className={cn('relative', isDragging && 'opacity-40')}
     >
+      {hint === 'before' && <DropIndicator className="-top-[5px]" />}
       <AgendaItemRow
         {...props}
         pending={props.pending ?? null}
@@ -882,6 +897,7 @@ export function SortableAgendaItemRow({
         listeners={listeners}
         isDragging={isDragging}
       />
+      {hint === 'after' && <DropIndicator className="-bottom-[5px]" />}
     </div>
   );
 }

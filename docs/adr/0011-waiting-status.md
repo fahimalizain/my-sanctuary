@@ -79,6 +79,10 @@ Placement stays **best-effort** after the status and log writes, as in ADR
 - An empty Waiting section is not permanent copy. While a task row is being
   dragged, today and future days show a dashed drop target so a hand-off
   still has a destination. Past days never show an empty target.
+- Waiting drop targets (the empty strip, a populated section and its rows) are
+  **pointer-only**: a drop aimed at the day pile just above its first row or in
+  its top padding stays a day drop, not a hand-off. On touch, the row grip lets
+  a swipe scroll the stream and lifts only after a ~250ms hold.
 - `WAITING` rows are day-bound: a dated row stays on its day, and only an
   undated or missing row is dated today (ADR 0013).
 

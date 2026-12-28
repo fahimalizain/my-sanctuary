@@ -34,6 +34,17 @@ export const PLANNED_DROPPABLE_ID = 'planned';
  *  today+10y−1). */
 export const BACKLOG_DAY_ID_PREFIX = 'backlog-day-';
 
+/** True for the ids dnd-kit uses for Home's container droppables (days,
+ *  Waiting sections, warehouses) — false for row item ids. */
+export function isAgendaDropContainerId(id: string): boolean {
+  return (
+    id.startsWith(DAY_ID_PREFIX) ||
+    id.startsWith(WAITING_DAY_ID_PREFIX) ||
+    id === BACKLOG_DROPPABLE_ID ||
+    id === PLANNED_DROPPABLE_ID
+  );
+}
+
 const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTH_SHORT = [
   'Jan',
@@ -1255,9 +1266,13 @@ export function withTaskAgendaFromItem(
 export function crossDaySortOrder(
   living: AgendaItemRecord[],
   overItemId: string | null,
+  placement: 'before' | 'after' = 'before',
 ): number | undefined {
   if (!overItemId) return undefined;
-  return living.find((entry) => entry.id === overItemId)?.sort_order;
+  const index = living.findIndex((entry) => entry.id === overItemId);
+  if (index < 0) return undefined;
+  if (placement === 'before') return living[index].sort_order;
+  return living[index + 1]?.sort_order;
 }
 
 /** Optimistic mirror of the server's `shift_sort_order` + `set_sort_order`:
@@ -1493,6 +1508,7 @@ export function emptyMainPileLabel(
  *  (page `items`) rather than the Backlog's dated stretch. */
 export type AgendaDropDecision =
   | { kind: 'none' }
+  | { kind: 'rejected'; reason: string }
   | { kind: 'sameDay'; target: number }
   | { kind: 'crossDay'; date: string; sortOrder?: number }
   | {
@@ -1518,6 +1534,10 @@ export interface ResolveAgendaDropInput {
    *  is NOT in a Waiting section even when its status is WAITING. */
   streamItemIds: ReadonlySet<string>;
   today: string;
+  /** Pointer side of the hovered row: cross-day drops append after the last
+   *  row (or insert after any hovered row) when the pointer is below its
+   *  midpoint. */
+  placement?: 'before' | 'after';
 }
 
 /** dnd-kit drop resolution, kept pure so `node:test` can cover the matrix
@@ -1541,6 +1561,7 @@ export function resolveAgendaDrop({
   items,
   streamItemIds,
   today,
+  placement = 'before',
 }: ResolveAgendaDropInput): AgendaDropDecision {
   if (!today) return { kind: 'none' };
   const livingOf = (date: string) =>
@@ -1548,6 +1569,10 @@ export function resolveAgendaDrop({
       .living;
   const waitingRowsOf = (date: string) =>
     splitWaitingRows(livingOf(date)).waiting;
+  const appendRankOnDay = (date: string) =>
+    items
+      .filter((entry) => entry.local_date === date)
+      .reduce((rank, entry) => Math.max(rank, entry.sort_order + 1), 0);
   const stream = (id: string) => streamItemIds.has(id);
   const draggedIsWaitingInSection =
     dragged.task?.status === 'WAITING' && stream(dragged.id);
@@ -1572,7 +1597,7 @@ export function resolveAgendaDrop({
       stream(dragged.id) && stream(overItemId)
         ? splitWaitingRows(living).rest
         : living;
-    return crossDaySortOrder(sortable, overItemId);
+    return crossDaySortOrder(sortable, overItemId, placement);
   };
 
   const draggedIsOpen = isOpenBacklogTask(dragged, today);
@@ -1597,14 +1622,22 @@ export function resolveAgendaDrop({
     const sameDayWaitingReorder =
       draggedIsWaitingInSection && waitingTargetDate === dragged.local_date;
     if (waitingTargetDate < today && !sameDayWaitingReorder) {
-      return { kind: 'none' };
+      return { kind: 'rejected', reason: 'Cannot move to a past date' };
     }
-    if (dragged.kind !== 'task' || !dragged.task) return { kind: 'none' };
+    if (dragged.kind !== 'task' || !dragged.task) {
+      return {
+        kind: 'rejected',
+        reason: "Occurrences can't be moved to Waiting",
+      };
+    }
     if (
       dragged.task.status === 'COMPLETED' ||
       dragged.task.status === 'DISCARDED'
     ) {
-      return { kind: 'none' };
+      return {
+        kind: 'rejected',
+        reason: 'This item cannot be moved to Waiting',
+      };
     }
     if (draggedIsWaitingInSection) {
       if (waitingTargetDate === dragged.local_date) {
@@ -1624,7 +1657,11 @@ export function resolveAgendaDrop({
         date: waitingTargetDate,
         sortOrder:
           overItem?.task?.status === 'WAITING'
-            ? crossDaySortOrder(waitingRowsOf(waitingTargetDate), overItem.id)
+            ? crossDaySortOrder(
+                waitingRowsOf(waitingTargetDate),
+                overItem.id,
+                placement,
+              )
             : undefined,
       };
     }
@@ -1636,7 +1673,11 @@ export function resolveAgendaDrop({
         date: waitingTargetDate,
         sortOrder:
           overItem?.task?.status === 'WAITING'
-            ? crossDaySortOrder(waitingRowsOf(waitingTargetDate), overItem.id)
+            ? crossDaySortOrder(
+                waitingRowsOf(waitingTargetDate),
+                overItem.id,
+                placement,
+              )
             : undefined,
       };
     }
@@ -1645,16 +1686,26 @@ export function resolveAgendaDrop({
 
   // 2. Planned warehouse.
   if (plannedTarget) {
-    if (dragged.kind !== 'task' || !dragged.task) return { kind: 'none' };
+    if (dragged.kind !== 'task' || !dragged.task) {
+      return {
+        kind: 'rejected',
+        reason: "Occurrences can't be moved to Planned",
+      };
+    }
     if (dragged.task.status === 'WAITING') {
       return { kind: 'waitingToWarehouse', status: 'PLANNED' };
     }
+    if (dragged.task.status === 'IN_PROGRESS') {
+      return { kind: 'rejected', reason: 'Pause the task to reschedule' };
+    }
     if (
-      dragged.task.status === 'IN_PROGRESS' ||
       dragged.task.status === 'COMPLETED' ||
       dragged.task.status === 'DISCARDED'
     ) {
-      return { kind: 'none' };
+      return {
+        kind: 'rejected',
+        reason: 'Finished tasks cannot be moved to Planned',
+      };
     }
     if (draggedIsPlanned) {
       const planned = warehouseRowsOf('PLANNED');
@@ -1677,21 +1728,32 @@ export function resolveAgendaDrop({
 
   // 3. Backlog.
   if (openTarget) {
-    if (dragged.kind !== 'task' || !dragged.task) return { kind: 'none' };
+    if (dragged.kind !== 'task' || !dragged.task) {
+      return {
+        kind: 'rejected',
+        reason: "Occurrences can't be moved to Backlog",
+      };
+    }
     if (dragged.task.status === 'WAITING') {
       return { kind: 'waitingToWarehouse', status: 'OPEN' };
     }
+    if (dragged.task.status === 'IN_PROGRESS') {
+      return { kind: 'rejected', reason: 'Pause the task to reschedule' };
+    }
     if (
-      dragged.task.status === 'IN_PROGRESS' ||
       dragged.task.status === 'COMPLETED' ||
       dragged.task.status === 'DISCARDED'
     ) {
-      return { kind: 'none' };
+      return {
+        kind: 'rejected',
+        reason: 'Finished tasks cannot be moved to Backlog',
+      };
     }
     if (draggedIsOpen) {
-      if (!overItem) return { kind: 'none' };
       const open = warehouseRowsOf('OPEN');
-      const toIndex = open.findIndex((entry) => entry.id === overItem.id);
+      const toIndex = overItem
+        ? open.findIndex((entry) => entry.id === overItem.id)
+        : open.length - 1;
       const target = openTaskMoveTargetAt(
         open,
         open.findIndex((entry) => entry.id === dragged.id),
@@ -1712,9 +1774,13 @@ export function resolveAgendaDrop({
   //    PLANNED row — including one that was living in the dated Backlog.
   if (overId.startsWith(DAY_ID_PREFIX)) {
     const day = overId.slice(DAY_ID_PREFIX.length);
-    if (day < today) return { kind: 'none' };
+    if (day < today) {
+      return { kind: 'rejected', reason: 'Cannot move to a past date' };
+    }
     if (dragged.task?.status === 'WAITING') {
-      return { kind: 'waitingToDate', date: day };
+      return day === dragged.local_date
+        ? { kind: 'waitingToDate', date: day, sortOrder: appendRankOnDay(day) }
+        : { kind: 'waitingToDate', date: day };
     }
     if (day === dragged.local_date) {
       const sortable = sortableSameDay();
@@ -1725,7 +1791,15 @@ export function resolveAgendaDrop({
       );
       return target === null ? { kind: 'none' } : { kind: 'sameDay', target };
     }
-    if (dragged.task?.status === 'IN_PROGRESS') return { kind: 'none' };
+    if (dragged.task?.status === 'IN_PROGRESS') {
+      return { kind: 'rejected', reason: 'Pause the task to reschedule' };
+    }
+    if (dragged.occurrence?.status === 'in_progress') {
+      return {
+        kind: 'rejected',
+        reason: 'Pause the occurrence to reschedule',
+      };
+    }
     return { kind: 'crossDay', date: day };
   }
 
@@ -1739,11 +1813,21 @@ export function resolveAgendaDrop({
     dragged.task?.status === 'WAITING' &&
     (draggedIsWaitingInSection || stream(overItem.id))
   ) {
-    if (overItem.local_date < today) return { kind: 'none' };
+    if (overItem.local_date < today) {
+      return { kind: 'rejected', reason: 'Cannot move to a past date' };
+    }
+    const sortOrder = crossDaySortOrder(
+      livingOf(overItem.local_date),
+      overId,
+      placement,
+    );
     return {
       kind: 'waitingToDate',
       date: overItem.local_date,
-      sortOrder: crossDaySortOrder(livingOf(overItem.local_date), overId),
+      sortOrder:
+        sortOrder === undefined && overItem.local_date === dragged.local_date
+          ? appendRankOnDay(overItem.local_date)
+          : sortOrder,
     };
   }
   if (overItem.local_date === dragged.local_date) {
@@ -1755,8 +1839,15 @@ export function resolveAgendaDrop({
     );
     return target === null ? { kind: 'none' } : { kind: 'sameDay', target };
   }
-  if (overItem.local_date < today) return { kind: 'none' };
-  if (dragged.task?.status === 'IN_PROGRESS') return { kind: 'none' };
+  if (overItem.local_date < today) {
+    return { kind: 'rejected', reason: 'Cannot move to a past date' };
+  }
+  if (dragged.task?.status === 'IN_PROGRESS') {
+    return { kind: 'rejected', reason: 'Pause the task to reschedule' };
+  }
+  if (dragged.occurrence?.status === 'in_progress') {
+    return { kind: 'rejected', reason: 'Pause the occurrence to reschedule' };
+  }
   return {
     kind: 'crossDay',
     date: overItem.local_date,
