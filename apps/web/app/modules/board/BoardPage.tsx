@@ -532,11 +532,7 @@ export function BoardPage() {
     rescheduleAgendaItemMutation,
   });
 
-  const {
-    previewItems: displayItems,
-    plannedPreview,
-    flatPreviewStatus,
-  } = useBoardDragPreview({
+  const { previewItems: displayItems, plannedPreview } = useBoardDragPreview({
     activeId: drag.activeId,
     activeTask: drag.activeTask,
     hoverTarget: drag.hoverTarget,
@@ -612,7 +608,7 @@ export function BoardPage() {
       previewItems: preview,
     });
     if (!target) return;
-    const { destStatus, destIndex, overIsSelf: selfTarget } = target;
+    const { destStatus, destIndex, remainingShaped } = target;
 
     const destShown = tasksForColumn(destStatus);
     const remaining = destShown.filter((task) => task.id !== activeId);
@@ -624,7 +620,7 @@ export function BoardPage() {
       if (oldIndex !== -1 && slot === oldIndex) return;
     }
 
-    const insertIndex = dropInsertIndex(destIndex, oldIndex, selfTarget);
+    const insertIndex = dropInsertIndex(destIndex, oldIndex, remainingShaped);
     const destSortOrder = resolveSortOrder(remaining, insertIndex, destStatus);
     void performMove(activeId, destStatus, destSortOrder);
   };
@@ -1214,11 +1210,6 @@ export function BoardPage() {
                   plannedReady={plannedReady}
                   draggingTaskId={drag.activeId}
                   draggingTask={drag.activeTask}
-                  activeMovedToFlat={
-                    column.status === 'PLANNED'
-                      ? flatPreviewStatus !== null
-                      : false
-                  }
                 />
               ))}
             </div>

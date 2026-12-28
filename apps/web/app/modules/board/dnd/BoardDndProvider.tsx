@@ -58,7 +58,9 @@ export function BoardDndProvider({
           scrollerRef.current?.getBoundingClientRect() ?? null,
         isBlockedPoint: (x, y) => {
           if (typeof document === 'undefined') return false;
-          return Boolean(document.elementFromPoint(x, y)?.closest('nav'));
+          return Boolean(
+            document.elementFromPoint(x, y)?.closest('[data-board-dnd-block]'),
+          );
         },
       }),
     [scrollerRef],

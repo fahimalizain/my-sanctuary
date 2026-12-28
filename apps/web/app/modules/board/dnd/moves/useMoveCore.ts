@@ -14,6 +14,7 @@ import type {
   AgendaItemRecord,
   PlannedBoardRow,
   TaskRecord,
+  TasksResponse,
 } from '@/app/types';
 import {
   replaceCachedTask,
@@ -23,7 +24,8 @@ import { plannedRowFromItem, upsertPlannedRow } from '../../planned-board';
 import {
   capturePlannedRowPatches,
   captureTaskPatches,
-  restorePlannedRowPatches,
+  restorePlannedRowPatchesWithMeta,
+  restoreTaskPatchesWithMeta,
 } from '../optimistic-move';
 import type { PlannedRowPatch, TaskPatch } from '../optimistic-move';
 
@@ -50,22 +52,55 @@ export function useMoveCore({
 }) {
   const [actionError, setActionError] = useState<string | null>(null);
   const plannedMovingRef = useRef<Set<string>>(new Set());
+  const movingRef = useRef<Set<string>>(new Set());
+  const pendingReconcileRef = useRef({ tasks: false, planned: false });
+
+  const flushReconcileIfIdle = () => {
+    if (movingRef.current.size > 0) return;
+    const pending = pendingReconcileRef.current;
+    if (!pending.tasks && !pending.planned) return;
+    pendingReconcileRef.current = { tasks: false, planned: false };
+    if (pending.tasks) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
+    }
+    if (pending.planned) {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.agenda.boardPlanned(),
+      });
+    }
+  };
+
+  const reconcileAfterSkipped = ({
+    tasks = false,
+    planned = false,
+  }: {
+    tasks?: boolean;
+    planned?: boolean;
+  }) => {
+    if (tasks) pendingReconcileRef.current.tasks = true;
+    if (planned) pendingReconcileRef.current.planned = true;
+    flushReconcileIfIdle();
+  };
 
   const addMoving = (taskId: string) => {
+    movingRef.current.add(taskId);
     setMovingIds((prev) => new Set(prev).add(taskId));
   };
 
   const removeMoving = (taskId: string) => {
+    movingRef.current.delete(taskId);
     setMovingIds((prev) => {
       const next = new Set(prev);
       next.delete(taskId);
       return next;
     });
+    flushReconcileIfIdle();
   };
 
   const beginPlannedMove = (taskId: string): boolean => {
     if (plannedMovingRef.current.has(taskId)) return false;
     plannedMovingRef.current.add(taskId);
+    movingRef.current.add(taskId);
     setMovingIds((prev) => {
       if (prev.has(taskId)) return prev;
       const next = new Set(prev);
@@ -78,27 +113,38 @@ export function useMoveCore({
 
   const endPlannedMove = (taskId: string): void => {
     plannedMovingRef.current.delete(taskId);
+    movingRef.current.delete(taskId);
     setMovingIds((prev) => {
       if (!prev.has(taskId)) return prev;
       const next = new Set(prev);
       next.delete(taskId);
       return next;
     });
+    flushReconcileIfIdle();
   };
 
   const moveErrorMessage = (err: unknown): string =>
     err instanceof Error ? err.message : 'Move failed';
 
+  const readTasksCache = (): TaskRecord[] =>
+    queryClient.getQueryData<TasksResponse>(queryKeys.tasks.all)?.tasks ?? [];
+
   const applyTaskUpdate = (
     updater: (prev: TaskRecord[]) => TaskRecord[],
   ): TaskPatch[] => {
-    let patches: TaskPatch[] = [];
-    setTasks((prev) => {
-      const next = updater(prev);
-      patches = captureTaskPatches(prev, next);
-      return next;
-    });
+    const before = readTasksCache();
+    const after = updater(before);
+    const patches = captureTaskPatches(before, after);
+    setTasks(after);
     return patches;
+  };
+
+  const rollbackTasks = (patches: TaskPatch[]): boolean => {
+    if (patches.length === 0) return false;
+    const current = readTasksCache();
+    const result = restoreTaskPatchesWithMeta(current, patches);
+    if (result.items !== current) setTasks(result.items);
+    return result.skipped;
   };
 
   const patchPlannedRows = (
@@ -120,9 +166,13 @@ export function useMoveCore({
     return patches;
   };
 
-  const rollbackPlannedRows = (patches: PlannedRowPatch[]): void => {
-    if (patches.length === 0) return;
-    patchPlannedRows((rows) => restorePlannedRowPatches(rows, patches));
+  const rollbackPlannedRows = (patches: PlannedRowPatch[]): boolean => {
+    if (patches.length === 0) return false;
+    const current = readPlannedBoardCache()?.rows;
+    if (!current) return false;
+    const result = restorePlannedRowPatchesWithMeta(current, patches);
+    if (result.items !== current) patchPlannedRows(() => result.items);
+    return result.skipped;
   };
 
   const mergePlannedItem = (
@@ -161,10 +211,12 @@ export function useMoveCore({
     setActionError,
     addMoving,
     removeMoving,
+    reconcileAfterSkipped,
     beginPlannedMove,
     endPlannedMove,
     moveErrorMessage,
     applyTaskUpdate,
+    rollbackTasks,
     patchPlannedRows,
     applyOptimisticPlannedRows,
     rollbackPlannedRows,

@@ -94,7 +94,6 @@ export function BoardColumnView({
   plannedReady,
   draggingTaskId,
   draggingTask,
-  activeMovedToFlat,
 }: {
   column: BoardColumn;
   tasks: TaskRecord[];
@@ -124,8 +123,6 @@ export function BoardColumnView({
   /** The card currently lifted by dnd-kit. */
   draggingTaskId?: string | null;
   draggingTask?: TaskRecord | null;
-  /** The lifted Planned card is currently previewed in a flat column. */
-  activeMovedToFlat?: boolean;
 }) {
   const groupedPlanned =
     column.status === 'PLANNED' && plannedGroups !== undefined;
@@ -178,14 +175,6 @@ export function BoardColumnView({
             plannedPreview && plannedPreview.groupId === group.id
               ? plannedPreview.index
               : null;
-          const isSourceGroup =
-            draggingTask?.status === 'PLANNED' &&
-            typeof draggingTaskId === 'string' &&
-            group.taskIds.includes(draggingTaskId);
-          const sourceMovedAway =
-            isSourceGroup &&
-            previewHere === null &&
-            (plannedPreview !== null || activeMovedToFlat === true);
           return (
             <PlannedGroupSection
               key={group.id}
@@ -195,7 +184,6 @@ export function BoardColumnView({
                 .filter((task): task is TaskRecord => task !== undefined)}
               today={plannedToday ?? ''}
               previewIndex={previewHere}
-              sourceMovedAway={sourceMovedAway}
               draggingTaskId={draggingTaskId ?? null}
               draggingTask={draggingTask ?? null}
               movingIds={movingIds}

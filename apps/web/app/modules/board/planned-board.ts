@@ -194,20 +194,19 @@ export type PlannedGroupSlot =
   | { kind: 'ghost'; taskId: string }
   | { kind: 'placeholder' };
 
-/** Slot plan for one Planned group while a drag is live. A lifted card whose
- *  source group has not moved keeps a same-height ghost in place (or, when
- *  hovering its own group, a same-height dashed placeholder at the target
- *  slot), so the group height never collapses under the pointer. */
+/** Slot plan for one Planned group while a drag is live. A lifted card keeps
+ *  a same-height ghost in its source slot while another group/column is
+ *  previewed (only placeholder insertion moves layout); hovering its own
+ *  group replaces that ghost with a same-height dashed placeholder at the
+ *  target slot. */
 export function planPlannedGroupSlots({
   group,
   draggingTaskId,
   previewIndex,
-  sourceMovedAway = false,
 }: {
   group: PlannedBoardGroup;
   draggingTaskId: string | null;
   previewIndex: number | null;
-  sourceMovedAway?: boolean;
 }): PlannedGroupSlot[] {
   const inGroup =
     draggingTaskId !== null && group.taskIds.includes(draggingTaskId);
@@ -215,14 +214,6 @@ export function planPlannedGroupSlots({
 
   if (!inGroup) {
     for (const taskId of group.taskIds) slots.push({ kind: 'task', taskId });
-    if (previewIndex !== null) insertPlaceholder(slots, previewIndex);
-    return slots;
-  }
-
-  if (sourceMovedAway) {
-    for (const taskId of group.taskIds) {
-      if (taskId !== draggingTaskId) slots.push({ kind: 'task', taskId });
-    }
     if (previewIndex !== null) insertPlaceholder(slots, previewIndex);
     return slots;
   }

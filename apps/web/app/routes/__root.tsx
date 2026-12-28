@@ -157,6 +157,7 @@ function Navigation() {
 
   return (
     <nav
+      data-board-dnd-block
       aria-hidden={navHidden || undefined}
       inert={navHidden}
       className={cn(

@@ -20,7 +20,7 @@ import {
   movePlannedRowToDate,
 } from '../../planned-board';
 import type { PlannedBoardGroup } from '../../planned-board';
-import { restoreTaskPatches } from '../optimistic-move';
+import type { PlannedRowPatch, TaskPatch } from '../optimistic-move';
 import type {
   MoveAgendaItemMutation,
   MoveCore,
@@ -52,10 +52,25 @@ export function usePlannedMoves({
   const {
     applyOptimisticPlannedRows,
     rollbackPlannedRows,
+    rollbackTasks,
     mergePlannedItem,
     cancelPlannedRead,
     refreshPlannedBoard,
   } = core;
+
+  const rollback = (
+    rowPatches: PlannedRowPatch[] = [],
+    taskPatches: TaskPatch[] = [],
+  ): void => {
+    const planSkipped = rollbackPlannedRows(rowPatches);
+    const taskSkipped = rollbackTasks(taskPatches);
+    if (planSkipped || taskSkipped) {
+      core.reconcileAfterSkipped({
+        planned: planSkipped,
+        tasks: taskSkipped,
+      });
+    }
+  };
 
   const reorderDated = async (
     taskId: string,
@@ -79,7 +94,7 @@ export function usePlannedMoves({
         queryKey: queryKeys.agenda.current(),
       });
     } catch (err) {
-      rollbackPlannedRows(patches);
+      rollback(patches);
       core.setActionError(core.moveErrorMessage(err));
     } finally {
       core.endPlannedMove(taskId);
@@ -109,7 +124,7 @@ export function usePlannedMoves({
       mergePlannedItem(data.item);
       return { item: data.item };
     } catch (err) {
-      rollbackPlannedRows(patches);
+      rollback(patches);
       const message = core.moveErrorMessage(err);
       core.setActionError(message);
       return { error: message };
@@ -137,7 +152,7 @@ export function usePlannedMoves({
       mergePlannedItem(data.item, true);
       return { item: data.item };
     } catch (err) {
-      rollbackPlannedRows(patches);
+      rollback(patches);
       const message = core.moveErrorMessage(err);
       core.setActionError(message);
       return { error: message };
@@ -172,8 +187,7 @@ export function usePlannedMoves({
         ),
       );
     } catch (err) {
-      rollbackPlannedRows(rowPatches);
-      setTasks((prev) => restoreTaskPatches(prev, taskPatches));
+      rollback(rowPatches, taskPatches);
       core.setActionError(core.moveErrorMessage(err));
     } finally {
       core.endPlannedMove(taskId);
@@ -234,7 +248,7 @@ export function usePlannedMoves({
           });
           mergePlannedItem(data.item);
         } catch (err) {
-          rollbackPlannedRows(patches);
+          rollback(patches);
           core.setActionError(core.moveErrorMessage(err));
         }
       }

@@ -31,21 +31,33 @@ function captureOptimisticPatches<T extends object>(
   return patches;
 }
 
+export interface RestorePatchResult<T> {
+  items: T[];
+  /** True when a field was left alone because another write repainted it. */
+  skipped: boolean;
+}
+
 function restoreOptimisticPatches<T extends object>(
   current: T[],
   idOf: (record: T) => string,
   patches: readonly OptimisticPatch<T>[],
-): T[] {
-  if (patches.length === 0) return current;
+): RestorePatchResult<T> {
+  if (patches.length === 0) return { items: current, skipped: false };
   const patchesById = new Map(patches.map((patch) => [patch.id, patch]));
   let changed = false;
+  let skipped = false;
 
   const next = current.map((record) => {
     const patch = patchesById.get(idOf(record));
     if (!patch) return record;
-    const reverts = patch.fields.filter((field) =>
-      Object.is(record[field], patch.painted[field]),
-    );
+    const reverts: Array<keyof T> = [];
+    for (const field of patch.fields) {
+      if (Object.is(record[field], patch.painted[field])) {
+        reverts.push(field);
+      } else {
+        skipped = true;
+      }
+    }
     if (reverts.length === 0) return record;
     changed = true;
     const restored = { ...record } as T;
@@ -55,7 +67,7 @@ function restoreOptimisticPatches<T extends object>(
     }
     return restored;
   });
-  return changed ? next : current;
+  return { items: changed ? next : current, skipped };
 }
 
 export type TaskPatch = OptimisticPatch<TaskRecord>;
@@ -75,11 +87,18 @@ export function captureTaskPatches(
   return captureOptimisticPatches((task) => task.id, before, after);
 }
 
+export function restoreTaskPatchesWithMeta(
+  current: TaskRecord[],
+  patches: readonly TaskPatch[],
+): RestorePatchResult<TaskRecord> {
+  return restoreOptimisticPatches(current, (task) => task.id, patches);
+}
+
 export function restoreTaskPatches(
   current: TaskRecord[],
   patches: readonly TaskPatch[],
 ): TaskRecord[] {
-  return restoreOptimisticPatches(current, (task) => task.id, patches);
+  return restoreTaskPatchesWithMeta(current, patches).items;
 }
 
 export function capturePlannedRowPatches(
@@ -89,9 +108,16 @@ export function capturePlannedRowPatches(
   return captureOptimisticPatches((row) => row.task_id, before, after);
 }
 
+export function restorePlannedRowPatchesWithMeta(
+  current: PlannedBoardRow[],
+  patches: readonly PlannedRowPatch[],
+): RestorePatchResult<PlannedBoardRow> {
+  return restoreOptimisticPatches(current, (row) => row.task_id, patches);
+}
+
 export function restorePlannedRowPatches(
   current: PlannedBoardRow[],
   patches: readonly PlannedRowPatch[],
 ): PlannedBoardRow[] {
-  return restoreOptimisticPatches(current, (row) => row.task_id, patches);
+  return restorePlannedRowPatchesWithMeta(current, patches).items;
 }

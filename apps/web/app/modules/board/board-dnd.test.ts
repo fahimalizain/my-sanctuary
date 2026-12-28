@@ -24,7 +24,9 @@ import {
   capturePlannedRowPatches,
   captureTaskPatches,
   restorePlannedRowPatches,
+  restorePlannedRowPatchesWithMeta,
   restoreTaskPatches,
+  restoreTaskPatchesWithMeta,
   snapshotTask,
 } from './dnd/optimistic-move';
 import {
@@ -387,7 +389,7 @@ test('resolveFlatColumnGapTarget: below the last card is append', () => {
   );
 });
 
-test('resolveFlatColumnGapTarget: a gap keeps the last card target', () => {
+test('resolveFlatColumnGapTarget: a gap keeps a bordering last card target', () => {
   const cards = [
     { id: 'a', top: 0, bottom: 60 },
     { id: 'b', top: 68, bottom: 128 },
@@ -400,6 +402,43 @@ test('resolveFlatColumnGapTarget: a gap keeps the last card target', () => {
       lastCardId: 'a',
     }),
     'a',
+  );
+});
+
+test('resolveFlatColumnGapTarget: honors the lower bordering card too', () => {
+  const cards = [
+    { id: 'a', top: 0, bottom: 20 },
+    { id: 'b', top: 28, bottom: 40 },
+    { id: 'c', top: 56, bottom: 68 },
+  ];
+  // y 44 is in the b/c gap; c is the sticky last card even though b is nearer.
+  assert.equal(
+    resolveFlatColumnGapTarget({
+      columnId: 'column:OPEN',
+      cards,
+      pointerY: 44,
+      lastCardId: 'c',
+    }),
+    'c',
+  );
+});
+
+test('resolveFlatColumnGapTarget: ignores a far sticky card and takes nearest', () => {
+  const cards = [
+    { id: 'a', top: 0, bottom: 20 },
+    { id: 'b', top: 28, bottom: 40 },
+    { id: 'c', top: 56, bottom: 68 },
+    { id: 'd', top: 76, bottom: 88 },
+  ];
+  // y 52 is in the b/c gap (nearest c); stale sticky a is not bordering it.
+  assert.equal(
+    resolveFlatColumnGapTarget({
+      columnId: 'column:OPEN',
+      cards,
+      pointerY: 52,
+      lastCardId: 'a',
+    }),
+    'c',
   );
 });
 
@@ -493,7 +532,7 @@ test('resolveBoardDragPreview: planned self target stays out of the grouped plac
   assert.equal(preview.previewItems.PLANNED.includes('p-1'), true);
 });
 
-test('resolveFlatDropTarget: cross-column card drop inserts before the hovered card', () => {
+test('resolveFlatDropTarget: cross-column card drop lands after hovered card as dnd-kit renders', () => {
   const committed = board({ OPEN: ['o-1'], PLANNED: ['p-1', 'p-2'] });
   const preview = previewBoardItems(committed, 'o-1', 'p-1', false);
   assert.deepEqual(preview.PLANNED, ['o-1', 'p-1', 'p-2']);
@@ -504,10 +543,42 @@ test('resolveFlatDropTarget: cross-column card drop inserts before the hovered c
     committedItems: committed,
     previewItems: preview,
   });
+  // Preview puts o-1 before p-1; over=p-1 slides p-1 up and o-1 down.
   assert.deepEqual(target, {
     destStatus: 'PLANNED',
+    destIndex: 1,
+    remainingShaped: true,
+  });
+});
+
+test('resolveFlatDropTarget: same-column card drop uses sortable arrayMove position', () => {
+  const committed = board({ OPEN: ['o-1', 'o-2', 'o-3'] });
+  const down = resolveFlatDropTarget({
+    activeId: 'o-1',
+    activeStatus: 'OPEN',
+    overId: 'o-3',
+    committedItems: committed,
+    previewItems: committed,
+  });
+  // o-1 lands after o-3 visually; same-column downward moves target the
+  // predecessor card's rank in `remaining` (o-3 at remaining index 1).
+  assert.deepEqual(down, {
+    destStatus: 'OPEN',
+    destIndex: 1,
+    remainingShaped: true,
+  });
+  const up = resolveFlatDropTarget({
+    activeId: 'o-3',
+    activeStatus: 'OPEN',
+    overId: 'o-1',
+    committedItems: committed,
+    previewItems: committed,
+  });
+  // Moving up targets the hovered card itself: final index 0.
+  assert.deepEqual(up, {
+    destStatus: 'OPEN',
     destIndex: 0,
-    overIsSelf: false,
+    remainingShaped: true,
   });
 });
 
@@ -524,7 +595,7 @@ test('resolveFlatDropTarget: column body drop appends at the committed length', 
   assert.deepEqual(target, {
     destStatus: 'PLANNED',
     destIndex: 2,
-    overIsSelf: false,
+    remainingShaped: false,
   });
 });
 
@@ -541,7 +612,7 @@ test('resolveFlatDropTarget: self-over resolves through the preview slot', () =>
   assert.deepEqual(target, {
     destStatus: 'PLANNED',
     destIndex: 0,
-    overIsSelf: true,
+    remainingShaped: true,
   });
 });
 
@@ -610,6 +681,191 @@ test('createBoardCollisionDetection: outside the viewport or blocked nav returns
     isBlockedPoint: () => true,
   });
   assert.deepEqual(blocked(args), []);
+});
+
+function collisionRect(
+  left: number,
+  top: number,
+  width: number,
+  height: number,
+) {
+  return {
+    left,
+    top,
+    width,
+    height,
+    right: left + width,
+    bottom: top + height,
+  };
+}
+
+function collisionContainer(id: string, current: Record<string, unknown>) {
+  return {
+    id,
+    key: id,
+    disabled: false,
+    node: { current: null },
+    rect: { current: null },
+    data: { current },
+  };
+}
+
+function runCollision(
+  detector: ReturnType<typeof createBoardCollisionDetection>,
+  activeId: string,
+  pointer: { x: number; y: number },
+  containers: ReturnType<typeof collisionContainer>[],
+  rects: Map<string, ReturnType<typeof collisionRect>>,
+) {
+  const args = {
+    active: { id: activeId },
+    collisionRect: collisionRect(0, 0, 10, 10),
+    droppableRects: rects,
+    droppableContainers: containers,
+    pointerCoordinates: pointer,
+  } as never;
+  return detector(args);
+}
+
+function flatHarness() {
+  const column = collisionContainer('column:OPEN', {
+    type: 'column',
+    status: 'OPEN',
+    flat: true,
+  });
+  const waitingColumn = collisionContainer('column:WAITING', {
+    type: 'column',
+    status: 'WAITING',
+    flat: true,
+  });
+  const cards = (
+    [
+      ['a', 10, 10],
+      ['b', 28, 12],
+      ['c', 56, 12],
+      ['d', 76, 12],
+    ] as Array<[string, number, number]>
+  ).map(([id]) => collisionContainer(id, { type: 'task', status: 'OPEN' }));
+  const waitingCard = collisionContainer('w1', {
+    type: 'task',
+    status: 'WAITING',
+  });
+  const containers = [column, waitingColumn, ...cards, waitingCard];
+  const rects = new Map<string, ReturnType<typeof collisionRect>>([
+    ['column:OPEN', collisionRect(0, 0, 200, 300)],
+    ['column:WAITING', collisionRect(300, 0, 200, 300)],
+    ['a', collisionRect(0, 10, 100, 10)],
+    ['b', collisionRect(0, 28, 100, 12)],
+    ['c', collisionRect(0, 56, 100, 12)],
+    ['d', collisionRect(0, 76, 100, 12)],
+    ['w1', collisionRect(300, 100, 100, 20)],
+  ]);
+  return { containers, rects };
+}
+
+const collisionViewport = { left: 0, top: 0, right: 1000, bottom: 1000 };
+
+test('createBoardCollisionDetection: synthetic gap collision resolves to nearest card', () => {
+  const { containers, rects } = flatHarness();
+  const detector = createBoardCollisionDetection({
+    getViewportRect: () => collisionViewport,
+  });
+  const hits = runCollision(
+    detector,
+    'active',
+    { x: 50, y: 52 },
+    containers,
+    rects,
+  );
+  assert.equal(hits[0]?.id, 'c');
+});
+
+test('createBoardCollisionDetection: sticky gap target works, resets across columns and on reset', () => {
+  const { containers, rects } = flatHarness();
+  const detector = createBoardCollisionDetection({
+    getViewportRect: () => collisionViewport,
+  });
+  // Hover c, then move into the b/c gap where b is nearer: sticky c wins.
+  assert.equal(
+    runCollision(detector, 'active', { x: 50, y: 60 }, containers, rects)[0]
+      ?.id,
+    'c',
+  );
+  assert.equal(
+    runCollision(detector, 'active', { x: 50, y: 44 }, containers, rects)[0]
+      ?.id,
+    'c',
+  );
+
+  // Moving to another column clears the OPEN sticky target.
+  assert.equal(
+    runCollision(detector, 'active', { x: 350, y: 250 }, containers, rects)[0]
+      ?.id,
+    'column:WAITING',
+  );
+  assert.equal(
+    runCollision(detector, 'active', { x: 50, y: 44 }, containers, rects)[0]
+      ?.id,
+    'b',
+  );
+
+  // Same for an explicit reset.
+  runCollision(detector, 'active', { x: 50, y: 60 }, containers, rects);
+  detector.reset();
+  assert.equal(
+    runCollision(detector, 'active', { x: 50, y: 44 }, containers, rects)[0]
+      ?.id,
+    'b',
+  );
+});
+
+test('createBoardCollisionDetection: flat:false Planned column skips gap-to-card', () => {
+  const plannedColumn = collisionContainer('column:PLANNED', {
+    type: 'column',
+    status: 'PLANNED',
+    flat: false,
+  });
+  const card = collisionContainer('p1', {
+    type: 'task',
+    status: 'PLANNED',
+  });
+  const containers = [plannedColumn, card];
+  const rects = new Map<string, ReturnType<typeof collisionRect>>([
+    ['column:PLANNED', collisionRect(0, 0, 200, 300)],
+    ['p1', collisionRect(0, 10, 100, 20)],
+  ]);
+  const detector = createBoardCollisionDetection({
+    getViewportRect: () => collisionViewport,
+  });
+  const hits = runCollision(
+    detector,
+    'active',
+    { x: 50, y: 60 },
+    containers,
+    rects,
+  );
+  assert.equal(hits[0]?.id, 'column:PLANNED');
+});
+
+test('createBoardCollisionDetection: gap resolution excludes the active card', () => {
+  const column = collisionContainer('column:OPEN', {
+    type: 'column',
+    status: 'OPEN',
+    flat: true,
+  });
+  const a = collisionContainer('a', { type: 'task', status: 'OPEN' });
+  const b = collisionContainer('b', { type: 'task', status: 'OPEN' });
+  const containers = [column, a, b];
+  const rects = new Map<string, ReturnType<typeof collisionRect>>([
+    ['column:OPEN', collisionRect(0, 0, 200, 300)],
+    ['a', collisionRect(0, 0, 100, 60)],
+    ['b', collisionRect(0, 68, 100, 60)],
+  ]);
+  const detector = createBoardCollisionDetection({
+    getViewportRect: () => collisionViewport,
+  });
+  const hits = runCollision(detector, 'a', { x: 50, y: 63 }, containers, rects);
+  assert.equal(hits[0]?.id, 'b');
 });
 
 test('BOARD_AUTO_SCROLL: narrow bands, moderate interval, no layout-shift jump', () => {
@@ -707,6 +963,11 @@ test('restoreTaskPatches: restores mover and sibling ranks, keeping later values
       ['c', 9],
     ],
   );
+  const meta = restoreTaskPatchesWithMeta(painted, patches);
+  assert.equal(meta.skipped, false);
+  const skippedMeta = restoreTaskPatchesWithMeta(later, patches);
+  assert.equal(skippedMeta.skipped, true);
+  assert.deepEqual(skippedMeta.items, restored);
 });
 
 test('restoreTaskPatches: restores the mover status and dest sibling ranks', () => {
@@ -794,6 +1055,13 @@ test('restorePlannedRowPatches: restores sibling agenda ranks after failed dated
       ['c', 9],
     ],
   );
+  assert.equal(
+    restorePlannedRowPatchesWithMeta(painted, patches).skipped,
+    false,
+  );
+  const skippedMeta = restorePlannedRowPatchesWithMeta(later, patches);
+  assert.equal(skippedMeta.skipped, true);
+  assert.deepEqual(skippedMeta.items, partlyRestored);
 });
 
 test('restorePlannedRowPatches: restores sibling board ranks after failed undated reorder', () => {
@@ -890,15 +1158,15 @@ test('planPlannedGroupSlots: same-group preview replaces the ghost with one plac
   assert.equal(slots.length, 3);
 });
 
-test('planPlannedGroupSlots: source collapses only after preview moves away', () => {
+test('planPlannedGroupSlots: source keeps its ghost when preview is in another group', () => {
   const group = plannedGroupFixture(['a', 'b', 'c']);
   const slots = planPlannedGroupSlots({
     group,
     draggingTaskId: 'a',
     previewIndex: null,
-    sourceMovedAway: true,
   });
   assert.deepEqual(slots, [
+    { kind: 'ghost', taskId: 'a' },
     { kind: 'task', taskId: 'b' },
     { kind: 'task', taskId: 'c' },
   ]);

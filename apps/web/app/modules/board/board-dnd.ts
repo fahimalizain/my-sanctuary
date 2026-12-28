@@ -4,6 +4,7 @@ import type {
   Collision,
   CollisionDetection,
 } from '@dnd-kit/core';
+import { arrayMove } from '@dnd-kit/sortable';
 import type { TaskStatus } from '@/app/types';
 // No cycle: board-model never imports this file.
 import {
@@ -159,12 +160,16 @@ export function previewBoardItems(
 
 export interface FlatDropTarget {
   destStatus: TaskStatus;
-  /** View index in the committed dest column (or preview-shaped for self-over). */
+  /** View index in the committed dest column, or a remaining-shaped index
+   *  when `remainingShaped` is true (skip `destIndexInRemaining`). */
   destIndex: number;
-  overIsSelf: boolean;
+  remainingShaped: boolean;
 }
 
-/** Resolves the flat drop target from the preview shown during the drag. */
+/** Resolves the flat drop target from the preview shown during the drag.
+ *  Card drops follow dnd-kit's vertical sortable render: the active card is
+ *  already in the preview list, and hovering a sibling places it where
+ *  `arrayMove(previewDest, idx(active), idx(over))` puts it. */
 export function resolveFlatDropTarget({
   activeId,
   activeStatus,
@@ -184,7 +189,7 @@ export function resolveFlatDropTarget({
     return {
       destStatus: status,
       destIndex: committedItems[status].length,
-      overIsSelf: false,
+      remainingShaped: false,
     };
   }
   if (overId === activeId) {
@@ -198,14 +203,29 @@ export function resolveFlatDropTarget({
           ? committedIndex
           : -1;
     if (destIndex === -1) return null;
-    return { destStatus, destIndex, overIsSelf: true };
+    return { destStatus, destIndex, remainingShaped: true };
   }
   const destStatus =
     columnOf(previewItems, overId) ?? columnOf(committedItems, overId);
   if (destStatus === null) return null;
+  const previewDest = previewItems[destStatus];
+  const activeIndex = previewDest.indexOf(activeId);
+  const overIndex = previewDest.indexOf(overId);
+  if (activeIndex !== -1 && overIndex !== -1 && activeIndex !== overIndex) {
+    const movedIndex = arrayMove(previewDest, activeIndex, overIndex).indexOf(
+      activeId,
+    );
+    // Same-column downward moves target the predecessor card's rank (the
+    // sortable final slot is one past the remaining-array index).
+    const destIndex =
+      destStatus === activeStatus && activeIndex < overIndex
+        ? movedIndex - 1
+        : movedIndex;
+    return { destStatus, destIndex, remainingShaped: true };
+  }
   const destIndex = committedItems[destStatus].indexOf(overId);
   if (destIndex === -1) return null;
-  return { destStatus, destIndex, overIsSelf: false };
+  return { destStatus, destIndex, remainingShaped: false };
 }
 
 // DnD activation constraints (ADR 0002 § DnD): the sensor constants live
@@ -254,9 +274,9 @@ export interface ColumnCardRect {
 }
 
 /** Inside a non-empty flat column, a pointer in a gap resolves to a card:
- *  keep the last hovered card while the pointer stays in that column, else
- *  the nearest card by pointer Y. Only empty space below the last card
- *  returns the column id (append). */
+ *  honour the last hovered card only when it borders the gap (the nearest
+ *  card above or below pointerY), else take the nearest card by pointer Y.
+ *  Only empty space below the last card returns the column id (append). */
 export function resolveFlatColumnGapTarget({
   columnId,
   cards,
@@ -273,9 +293,17 @@ export function resolveFlatColumnGapTarget({
   const last = sorted[sorted.length - 1];
   if (pointerY > last.bottom) return columnId;
 
-  if (lastCardId !== null) {
-    const sticky = sorted.find((card) => card.id === lastCardId);
-    if (sticky) return sticky.id;
+  const containing = sorted.find(
+    (card) => card.top <= pointerY && pointerY <= card.bottom,
+  );
+  if (containing) {
+    if (lastCardId === containing.id) return containing.id;
+  } else if (lastCardId !== null) {
+    const above = [...sorted].reverse().find((card) => card.bottom <= pointerY);
+    const below = sorted.find((card) => card.top >= pointerY);
+    if (above?.id === lastCardId || below?.id === lastCardId) {
+      return lastCardId;
+    }
   }
 
   let nearest = sorted[0];

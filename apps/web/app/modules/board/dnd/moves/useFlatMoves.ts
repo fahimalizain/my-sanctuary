@@ -6,7 +6,7 @@ import type {
 } from '@/app/types';
 import { replaceCachedTask } from '../../../home/agenda-helpers';
 import { applyOptimisticMove, defaultMoveRank } from '../../board-model';
-import { restoreTaskPatches, snapshotTask } from '../optimistic-move';
+import { snapshotTask } from '../optimistic-move';
 import type { TaskPatch } from '../optimistic-move';
 import type { MoveCore, MoveTaskMutation } from './useMoveCore';
 
@@ -41,9 +41,10 @@ export function useFlatMoves({
       onSuccess(data);
       return null;
     } catch (err) {
-      setTasks((prev) => restoreTaskPatches(prev, patches));
+      const skipped = core.rollbackTasks(patches);
       const message = core.moveErrorMessage(err);
       core.setActionError(message);
+      if (skipped) core.reconcileAfterSkipped({ tasks: true });
       return message;
     } finally {
       core.removeMoving(taskId);

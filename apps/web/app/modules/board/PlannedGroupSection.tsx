@@ -29,7 +29,6 @@ export function PlannedGroupSection({
   tasks,
   today,
   previewIndex,
-  sourceMovedAway,
   draggingTaskId,
   draggingTask,
   movingIds,
@@ -44,8 +43,6 @@ export function PlannedGroupSection({
   today: string;
   /** The page's placeholder index when the dragover targets THIS group. */
   previewIndex: number | null;
-  /** The lifted source card is previewed in another group or flat column. */
-  sourceMovedAway: boolean;
   draggingTaskId: string | null;
   draggingTask: TaskRecord | null;
   movingIds: Set<string>;
@@ -61,7 +58,6 @@ export function PlannedGroupSection({
     group,
     draggingTaskId,
     previewIndex,
-    sourceMovedAway,
   });
   const visibleTaskIds = slots
     .filter((slot) => slot.kind === 'task')
