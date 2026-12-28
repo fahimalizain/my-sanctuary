@@ -92,6 +92,7 @@ import {
   useDeleteTask,
   useMoveTask,
   useRunTaskAction,
+  useTasksQuery,
   useUpdateTask,
 } from '@/app/queries/tasks';
 import { queryClient } from '@/lib/queryClient';
@@ -143,9 +144,11 @@ import {
   runAgendaWriteFlow,
   splitBacklogSection,
   streamItemsOf,
+  taskAgendaFromItem,
   unscheduleItem,
   updateStreamItem,
   visibleAgendaDays,
+  withTaskAgendaFromItem,
 } from './agenda-helpers';
 import type {
   AgendaItemRecord,
@@ -153,7 +156,6 @@ import type {
   MoveTaskInput,
   OccurrenceStatus,
   RescheduleAgendaItemInput,
-  TaskAgenda,
   TaskDifficulty,
   TaskPriority,
   TaskRecord,
@@ -294,6 +296,7 @@ export function HomePage() {
   }, [flashItemId]);
 
   const [taskModal, setTaskModal] = useState<TaskRecord | null>(null);
+  const tasksQuery = useTasksQuery({ enabled: false });
   // The renamed occurrence's whole agenda row: the item id is what the
   // optimistic merge needs (an occurrence id alone cannot address a row).
   const [renaming, setRenaming] = useState<AgendaItemRecord | null>(null);
@@ -543,28 +546,29 @@ export function HomePage() {
    *  appends the task to the Planned column, so the shared `['tasks']` cache
    *  takes its fresh row (status AND Board rank) — the same patch a backlog
    *  drop sends. */
+  type MoveWriteResult = { item: AgendaItemRecord } | { error: string } | null;
+
   const handleCrossDayMove = async (
     item: AgendaItemRecord,
     targetDate: string,
     slot: 'calendar' | 'grip',
     sortOrder?: number,
-  ): Promise<string | null> => {
+  ): Promise<MoveWriteResult> => {
     if (!targetDate || targetDate === item.local_date) return null;
-    if (!serverToday || targetDate < serverToday) {
-      return 'Cannot move to a past date';
-    }
+    if (!serverToday || targetDate < serverToday) return null;
     // `in_progress` occurrences are reorder-only until they are paused; an
     // `IN_PROGRESS` task cannot change day at all (the API 400s — pause
     // first). A `WAITING` task CAN: the API keeps it waiting and only the row
     // travels (ADR 0011).
     if (item.occurrence?.status === 'in_progress') {
-      return 'Pause the occurrence to reschedule';
+      return { error: 'Pause the occurrence to reschedule' };
     }
     if (item.task?.status === 'IN_PROGRESS') {
-      return 'Pause the task to reschedule';
+      return { error: 'Pause the task to reschedule' };
     }
-    if (!beginRowAction(item.id, slot))
-      return 'Another change to this task is in progress';
+    if (!beginRowAction(item.id, slot)) {
+      return { error: 'Another change to this task is in progress' };
+    }
     try {
       const snapshot = readStream();
       const input: RescheduleAgendaItemInput =
@@ -587,17 +591,21 @@ export function HomePage() {
           input,
         });
         mergeRow(data.item.id, () => data.item);
-        // Patch the shared tasks cache so Board/Lists see the flipped status
-        // and the new Planned rank.
-        setTasksCache((prev) => replaceCachedTask(prev, data.item.task));
+        setTasksCache((prev) =>
+          withTaskAgendaFromItem(
+            replaceCachedTask(prev, data.item.task),
+            data.item,
+            serverToday,
+          ),
+        );
         showMoveNotice(data.item);
-        return null;
+        return { item: data.item };
       } catch (err) {
         patchStream(() => snapshot);
         setActionNotice(null);
         const message = err instanceof Error ? err.message : 'Move failed';
         setActionError(message);
-        return message;
+        return { error: message };
       }
     } finally {
       endRowAction(item.id);
@@ -974,11 +982,14 @@ export function HomePage() {
   const handleBacklogDrop = async (
     item: AgendaItemRecord,
     slot: 'calendar' | 'grip',
-  ): Promise<string | null> => {
+  ): Promise<MoveWriteResult> => {
     const task = item.task;
-    if (!task || !serverToday) return 'Cannot move this task to the backlog';
-    if (!beginRowAction(item.id, slot))
-      return 'Another change to this task is in progress';
+    if (!task || !serverToday) {
+      return { error: 'Cannot move this task to the backlog' };
+    }
+    if (!beginRowAction(item.id, slot)) {
+      return { error: 'Another change to this task is in progress' };
+    }
     try {
       const snapshot = readStream();
       patchStream((current) =>
@@ -991,21 +1002,25 @@ export function HomePage() {
           input: { backlog: true },
         });
         mergeRow(data.item.id, () => data.item);
-        // Patch the shared tasks cache so Board/Lists see the flipped status
-        // and the appended Open rank.
-        setTasksCache((prev) => replaceCachedTask(prev, data.item.task));
+        setTasksCache((prev) =>
+          withTaskAgendaFromItem(
+            replaceCachedTask(prev, data.item.task),
+            data.item,
+            serverToday,
+          ),
+        );
         setActionNotice({
           message: 'Moved to Backlog',
           itemId: data.item.id,
           section: 'backlog',
         });
-        return null;
+        return { item: data.item };
       } catch (err) {
         patchStream(() => snapshot);
         setActionNotice(null);
         const message = err instanceof Error ? err.message : 'Move failed';
         setActionError(message);
-        return message;
+        return { error: message };
       }
     } finally {
       endRowAction(item.id);
@@ -1063,12 +1078,13 @@ export function HomePage() {
   const handleUnschedule = async (
     item: AgendaItemRecord,
     slot: 'calendar' | 'grip',
-  ): Promise<string | null> => {
+  ): Promise<MoveWriteResult> => {
     if (!canUnschedule(item, serverToday)) {
-      return 'Cannot unschedule this task';
+      return { error: 'Cannot unschedule this task' };
     }
-    if (!beginRowAction(item.id, slot))
-      return 'Another change to this task is in progress';
+    if (!beginRowAction(item.id, slot)) {
+      return { error: 'Another change to this task is in progress' };
+    }
     try {
       const snapshot = readStream();
       patchStream((current) =>
@@ -1086,19 +1102,25 @@ export function HomePage() {
           input: { unschedule: true },
         });
         mergeRow(data.item.id, () => data.item);
-        setTasksCache((prev) => replaceCachedTask(prev, data.item.task));
+        setTasksCache((prev) =>
+          withTaskAgendaFromItem(
+            replaceCachedTask(prev, data.item.task),
+            data.item,
+            serverToday,
+          ),
+        );
         setActionNotice({
           message: 'Moved to Planned',
           itemId: data.item.id,
           section: 'planned',
         });
-        return null;
+        return { item: data.item };
       } catch (err) {
         patchStream(() => snapshot);
         setActionNotice(null);
         const message = err instanceof Error ? err.message : 'Move failed';
         setActionError(message);
-        return message;
+        return { error: message };
       }
     } finally {
       endRowAction(item.id);
@@ -1725,17 +1747,16 @@ export function HomePage() {
       (entry) => entry.id === agenda.item_id,
     );
     setActionError(null);
-    let movedItem: AgendaItemRecord | null = null;
-    let error: string | null = null;
+    let result: MoveWriteResult = null;
     if (row) {
       if (input.unschedule) {
-        error = await handleUnschedule(row, 'calendar');
+        result = await handleUnschedule(row, 'calendar');
       } else if (input.backlog) {
-        error = await handleBacklogDrop(row, 'calendar');
+        result = await handleBacklogDrop(row, 'calendar');
       } else if (input.date) {
-        error = await handleCrossDayMove(row, input.date, 'calendar');
+        result = await handleCrossDayMove(row, input.date, 'calendar');
       } else {
-        error = 'Nothing to change';
+        return 'Nothing to change';
       }
     } else {
       try {
@@ -1743,50 +1764,32 @@ export function HomePage() {
           id: agenda.item_id,
           input,
         });
-        movedItem = data.item;
-        if (movedItem.task) {
-          mergeTask(movedItem.task);
-          setTasksCache((prev) => replaceCachedTask(prev, movedItem!.task));
-        }
+        if (data.item.task) mergeTask(data.item.task);
+        setTasksCache((prev) =>
+          withTaskAgendaFromItem(
+            replaceCachedTask(prev, data.item.task),
+            data.item,
+            serverToday,
+          ),
+        );
+        result = { item: data.item };
       } catch (err) {
-        error = err instanceof Error ? err.message : 'Move failed';
-        setActionError(error);
+        const message = err instanceof Error ? err.message : 'Move failed';
+        setActionError(message);
+        return message;
       }
     }
-    if (error) return error;
-    const nextAgenda: TaskAgenda = {
-      item_id: movedItem?.id ?? agenda.item_id,
-      local_date:
-        movedItem?.local_date ?? input.date ?? addMonthsClamp(serverToday, 600),
-      undated: Boolean(input.unschedule || input.backlog),
-    };
-    setTasksCache((prev) =>
-      prev.map((entry) =>
-        entry.id === task.id ? { ...entry, agenda: nextAgenda } : entry,
-      ),
-    );
+    if (!result) return null;
+    if ('error' in result) return result.error;
+    const item = result.item;
     setTaskModal((prev) => {
       if (!prev || prev.id !== task.id) return prev;
-      const fresh = movedItem?.task ?? null;
-      const nextStatus = fresh
-        ? fresh.status
-        : input.unschedule
-          ? prev.status
-          : input.backlog
-            ? prev.status === 'PLANNED'
-              ? 'OPEN'
-              : prev.status
-            : input.date && prev.status === 'OPEN'
-              ? 'PLANNED'
-              : prev.status;
       return {
         ...prev,
-        ...(fresh ?? {}),
-        status: nextStatus,
-        agenda: nextAgenda,
+        ...(item.task ?? {}),
+        agenda: taskAgendaFromItem(item, serverToday),
       };
     });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
     void queryClient.invalidateQueries({
       queryKey: queryKeys.agenda.current(),
     });
@@ -1808,14 +1811,7 @@ export function HomePage() {
       setTaskModal(task);
       return;
     }
-    setTaskModal({
-      ...task,
-      agenda: {
-        item_id: row.id,
-        local_date: row.local_date,
-        undated: row.local_date >= addMonthsClamp(serverToday, 120),
-      },
-    });
+    setTaskModal({ ...task, agenda: taskAgendaFromItem(row, serverToday) });
   };
 
   // ──────────────────────────────────────────
@@ -2715,7 +2711,17 @@ export function HomePage() {
         onOpenChange={(open) => {
           if (!open) setTaskModal(null);
         }}
-        task={taskModal ?? undefined}
+        task={(() => {
+          if (!taskModal) return undefined;
+          const cached = tasksQuery.data?.tasks.find(
+            (entry) => entry.id === taskModal.id,
+          );
+          if (!cached) return taskModal;
+          if (cached.agenda !== undefined || taskModal.agenda === undefined) {
+            return cached;
+          }
+          return { ...cached, agenda: taskModal.agenda };
+        })()}
         onSubmit={handleTaskModalSubmit}
         onDelete={handleTaskModalDelete}
         onMove={handleTaskModalMove}

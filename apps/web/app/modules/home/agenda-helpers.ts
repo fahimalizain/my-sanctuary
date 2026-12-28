@@ -11,6 +11,7 @@ import type { InfiniteData } from '@tanstack/react-query';
 import type {
   AgendaItemRecord,
   AgendaResponse,
+  TaskAgenda,
   TaskRecord,
   TaskStatus,
 } from '../../types';
@@ -1179,20 +1180,28 @@ export function applyOpenTaskReorder(
   });
 }
 
+/** Keeps cached `agenda` when omitted, except an undated row moving to today
+ *  (IN_PROGRESS/WAITING) drops it. A present `null`/object always wins. */
+export function preserveTaskAgenda(
+  previous: TaskRecord,
+  fresh: TaskRecord,
+): TaskRecord {
+  if (fresh.agenda !== undefined || previous.agenda === undefined) return fresh;
+  if (
+    previous.agenda?.undated === true &&
+    (fresh.status === 'IN_PROGRESS' || fresh.status === 'WAITING')
+  ) {
+    return fresh;
+  }
+  return { ...fresh, agenda: previous.agenda };
+}
+
 /** Replaces one task inside the shared `['tasks']` cache by its id with the
  *  server's own row — status AND `sort_order`, so Board/Lists follow a write
  *  that moved the task to another column. Rows of other ids (and their object
  *  references) are untouched, and a `fresh` of `null`/`undefined` (the task has
  *  no row any more) or an id the list does not hold returns the SAME array, so
  *  React Query can skip the re-render. */
-export function preserveTaskAgenda(
-  previous: TaskRecord,
-  fresh: TaskRecord,
-): TaskRecord {
-  if (fresh.agenda !== undefined || previous.agenda === undefined) return fresh;
-  return { ...fresh, agenda: previous.agenda };
-}
-
 export function replaceCachedTask(
   tasks: TaskRecord[],
   fresh: TaskRecord | null | undefined,
@@ -1203,6 +1212,35 @@ export function replaceCachedTask(
   return tasks.map((entry) =>
     entry.id === id ? preserveTaskAgenda(entry, fresh) : entry,
   );
+}
+
+export function taskAgendaFromItem(
+  item: AgendaItemRecord,
+  today: string,
+): TaskAgenda {
+  const horizon =
+    today && isCivilDateValid(today) ? addMonthsClamp(today, 120) : '';
+  return {
+    item_id: item.id,
+    local_date: item.local_date,
+    undated: horizon !== '' && item.local_date >= horizon,
+  };
+}
+
+/** Patches one task's cached `agenda` from an authoritative agenda item.
+ *  Non-task items and unknown task ids return the SAME array. */
+export function withTaskAgendaFromItem(
+  tasks: TaskRecord[],
+  item: AgendaItemRecord,
+  today: string,
+): TaskRecord[] {
+  if (item.kind !== 'task') return tasks;
+  const index = tasks.findIndex((entry) => entry.id === item.ref_id);
+  if (index === -1) return tasks;
+  const agenda = taskAgendaFromItem(item, today);
+  const next = tasks.slice();
+  next[index] = { ...tasks[index], agenda };
+  return next;
 }
 
 /** The absolute rank a cross-day drop should send when it lands OVER one of

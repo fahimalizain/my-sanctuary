@@ -49,13 +49,18 @@ import { cn } from '@/lib/utils';
 // Lists is unlinked from the nav; one shared helper is fine to import across
 // modules — no new package.
 import { defaultMoveRank } from '../board/board-model';
-import { preserveTaskAgenda, replaceCachedTask } from '../home/agenda-helpers';
+import {
+  preserveTaskAgenda,
+  replaceCachedTask,
+  taskAgendaFromItem,
+  withTaskAgendaFromItem,
+} from '../home/agenda-helpers';
+import { browserCivilToday } from '@/app/components/task-schedule';
 import {
   TASK_PRIORITY_LABELS,
   type MoveTaskInput,
   type NewTaskInput,
   type RescheduleAgendaItemInput,
-  type TaskAgenda,
   type TaskDifficulty,
   type TaskList,
   type TaskPriority,
@@ -347,17 +352,14 @@ export function ListsPage() {
         id: agenda.item_id,
         input,
       });
-      const nextAgenda: TaskAgenda = {
-        item_id: data.item.id,
-        local_date: data.item.local_date,
-        undated: Boolean(input.unschedule || input.backlog),
-      };
+      const today = browserCivilToday();
+      const nextAgenda = taskAgendaFromItem(data.item, today);
       const fresh = data.item.task;
       setTasks((prev) =>
-        prev.map((entry) =>
-          entry.id === task.id
-            ? { ...entry, ...(fresh ?? {}), agenda: nextAgenda }
-            : entry,
+        withTaskAgendaFromItem(
+          replaceCachedTask(prev, fresh),
+          data.item,
+          today,
         ),
       );
       setTaskForm((prev) =>
@@ -368,7 +370,6 @@ export function ListsPage() {
             }
           : prev,
       );
-      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
       void queryClient.invalidateQueries({
         queryKey: queryKeys.agenda.current(),
       });
@@ -440,6 +441,21 @@ export function ListsPage() {
     closeTaskForm();
     return null;
   };
+
+  const modalTask =
+    taskForm?.mode === 'edit' && taskForm.task
+      ? (() => {
+          const cached = tasks.find((entry) => entry.id === taskForm.task!.id);
+          if (!cached) return taskForm.task;
+          if (
+            cached.agenda !== undefined ||
+            taskForm.task.agenda === undefined
+          ) {
+            return cached;
+          }
+          return { ...cached, agenda: taskForm.task.agenda };
+        })()
+      : undefined;
 
   return (
     <div className="min-h-screen bg-cream">
@@ -622,7 +638,7 @@ export function ListsPage() {
       <TaskModal
         open={taskForm !== null}
         onOpenChange={(open) => !open && closeTaskForm()}
-        task={taskForm?.mode === 'edit' ? taskForm.task : undefined}
+        task={modalTask}
         onSubmit={handleTaskSubmit}
         onDelete={handleTaskDelete}
         onMove={handleMoveTask}

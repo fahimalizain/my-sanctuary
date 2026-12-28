@@ -53,7 +53,6 @@ import {
   type NewTaskInput,
   type PlannedBoardRow,
   type RescheduleAgendaItemInput,
-  type TaskAgenda,
   type TaskDifficulty,
   type TaskPriority,
   type TaskRecord,
@@ -67,6 +66,8 @@ import {
   agendaDateLabel,
   preserveTaskAgenda,
   replaceCachedTask,
+  taskAgendaFromItem,
+  withTaskAgendaFromItem,
 } from '../home/agenda-helpers';
 import { BoardColumnView } from './BoardColumn';
 import { BoardColumnTabs } from './BoardColumnTabs';
@@ -885,9 +886,10 @@ export function BoardPage() {
           }
         : plannedRowFromItem(item);
     patchPlannedRows((rows) => upsertPlannedRow(rows, row));
-    if (item.task) {
-      setTasks((prev) => replaceCachedTask(prev, item.task));
-    }
+    const today = readPlannedBoardCache()?.today ?? plannedToday;
+    setTasks((prev) =>
+      withTaskAgendaFromItem(replaceCachedTask(prev, item.task), item, today),
+    );
   };
 
   /** Synchronous in-flight lock for every Planned drop handler: a second drop
@@ -1491,18 +1493,12 @@ export function BoardPage() {
       }
     }
     if (error) return error;
-    const freshTask = item?.task ?? null;
-    const nextAgenda: TaskAgenda = {
-      item_id: item?.id ?? agenda.item_id,
-      local_date: item?.local_date ?? input.date ?? agenda.local_date,
-      undated: Boolean(input.unschedule || input.backlog),
-    };
+    if (!item) return 'Move failed';
+    const freshTask = item.task ?? null;
+    const today = readPlannedBoardCache()?.today ?? plannedToday;
+    const nextAgenda = taskAgendaFromItem(item, today);
     setTasks((prev) =>
-      prev.map((entry) =>
-        entry.id === task.id
-          ? { ...entry, ...(freshTask ?? {}), agenda: nextAgenda }
-          : entry,
-      ),
+      withTaskAgendaFromItem(replaceCachedTask(prev, freshTask), item, today),
     );
     setTaskForm((prev) => {
       if (!prev || prev.mode !== 'edit' || prev.task?.id !== task.id) {
@@ -1513,7 +1509,6 @@ export function BoardPage() {
         task: { ...(freshTask ?? prev.task), agenda: nextAgenda },
       };
     });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
     void queryClient.invalidateQueries({
       queryKey: queryKeys.agenda.current(),
     });
@@ -1759,6 +1754,21 @@ export function BoardPage() {
     closeTaskForm();
     return null;
   };
+
+  const editModalTask =
+    taskForm?.mode === 'edit' && taskForm.task
+      ? (() => {
+          const cached = tasks.find((entry) => entry.id === taskForm.task!.id);
+          if (!cached) return taskForm.task;
+          if (
+            cached.agenda !== undefined ||
+            taskForm.task.agenda === undefined
+          ) {
+            return cached;
+          }
+          return { ...cached, agenda: taskForm.task.agenda };
+        })()
+      : undefined;
 
   // Viewport-locked page (same height idiom as CalendarPage): the root is a
   // fixed 100dvh flex column that never grows with column content, so the
@@ -2108,7 +2118,7 @@ export function BoardPage() {
       <TaskModal
         open={taskForm !== null}
         onOpenChange={(open) => !open && closeTaskForm()}
-        task={taskForm?.mode === 'edit' ? taskForm.task : undefined}
+        task={editModalTask}
         createStatus={
           taskForm?.mode === 'create' ? taskForm.createStatus : undefined
         }
