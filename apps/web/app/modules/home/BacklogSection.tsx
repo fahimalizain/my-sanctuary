@@ -38,7 +38,10 @@ export function BacklogSection({
   handlers: AgendaRowHandlers;
   highlightedItemId: string | null;
 }) {
-  const { setNodeRef, isOver } = useDroppable({ id: BACKLOG_DROPPABLE_ID });
+  const { setNodeRef, isOver } = useDroppable({
+    id: BACKLOG_DROPPABLE_ID,
+    data: { kind: 'warehouse', label: 'Backlog' },
+  });
   // Server order already puts the dated stretch first; grouping in encounter
   // order keeps each day's rows in `sort_order`, and never alphabetizes.
   const datedGroups = useMemo(() => groupItemsByDate(dated), [dated]);

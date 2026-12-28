@@ -2493,6 +2493,17 @@ test('crossDaySortOrder: the day container and a missing row mean "append"', () 
   assert.equal(crossDaySortOrder([], 'a'), undefined);
 });
 
+test('crossDaySortOrder: after a row targets the next rank or appends at the end', () => {
+  const living = [
+    item('a', 2, '2026-08-25'),
+    item('b', 5, '2026-08-25'),
+    item('c', 9, '2026-08-25'),
+  ];
+  assert.equal(crossDaySortOrder(living, 'a', 'after'), 5);
+  assert.equal(crossDaySortOrder(living, 'b', 'after'), 9);
+  assert.equal(crossDaySortOrder(living, 'c', 'after'), undefined);
+});
+
 // ── applyAgendaMove ──────────────────────────────────────────────────────
 
 test('applyAgendaMove: down shifts peers at/after the target up (server mirror)', () => {
@@ -3004,13 +3015,13 @@ test('resolveAgendaDrop: a normal row dropped on a Waiting section hands off', (
     }),
     { kind: 'handOffToWaiting', date: '2026-08-25' },
   );
-  // A past Waiting section is disabled and never a drop target.
+  // A past Waiting section is refused with a reason.
   assert.deepEqual(
     resolveAgendaDrop({
       ...base,
       overId: `${WAITING_DAY_ID_PREFIX}2026-08-22`,
     }),
-    { kind: 'none' },
+    { kind: 'rejected', reason: 'Cannot move to a past date' },
   );
 });
 
@@ -3049,22 +3060,31 @@ test('resolveAgendaDrop: WAITING in the dated Backlog is not a hand-off target',
   );
 });
 
-test('resolveAgendaDrop: occurrences and terminal cards never hand off', () => {
+test('resolveAgendaDrop: occurrences and terminal cards are rejected by Waiting', () => {
   const occurrence = occurrenceItem('o', 'pending');
   const terminal = taskItemAt('t', 'COMPLETED', TODAY, 0);
-  for (const dragged of [occurrence, terminal]) {
-    assert.deepEqual(
-      resolveAgendaDrop({
-        dragged,
-        overId: `${WAITING_DAY_ID_PREFIX}${TODAY}`,
-        overItem: null,
-        items: [dragged],
-        streamItemIds: new Set(),
-        today: TODAY,
-      }),
-      { kind: 'none' },
-    );
-  }
+  assert.deepEqual(
+    resolveAgendaDrop({
+      dragged: occurrence,
+      overId: `${WAITING_DAY_ID_PREFIX}${TODAY}`,
+      overItem: null,
+      items: [occurrence],
+      streamItemIds: new Set(),
+      today: TODAY,
+    }),
+    { kind: 'rejected', reason: "Occurrences can't be moved to Waiting" },
+  );
+  assert.deepEqual(
+    resolveAgendaDrop({
+      dragged: terminal,
+      overId: `${WAITING_DAY_ID_PREFIX}${TODAY}`,
+      overItem: null,
+      items: [terminal],
+      streamItemIds: new Set(),
+      today: TODAY,
+    }),
+    { kind: 'rejected', reason: 'This item cannot be moved to Waiting' },
+  );
 });
 
 test('resolveAgendaDrop: a waiting row reorders against the whole-day ranks', () => {
@@ -3256,7 +3276,7 @@ test('resolveAgendaDrop: same-day reorder still works on a past day', () => {
     }),
     { kind: 'sameDay', target: 2 },
   );
-  // A cross-day move INTO the past is still refused.
+  // A cross-day move INTO the past is refused with a reason.
   assert.deepEqual(
     resolveAgendaDrop({
       dragged: taskItemAt('c', 'PLANNED', TODAY, 0),
@@ -3266,7 +3286,7 @@ test('resolveAgendaDrop: same-day reorder still works on a past day', () => {
       streamItemIds: streamIds(over),
       today: TODAY,
     }),
-    { kind: 'none' },
+    { kind: 'rejected', reason: 'Cannot move to a past date' },
   );
 });
 
@@ -3297,7 +3317,7 @@ test('resolveAgendaDrop: waiting in-section reorder still works on a past day', 
     }),
     { kind: 'sameDay', target: 2 },
   );
-  // A waiting row from another day still cannot drop INTO the past.
+  // A waiting row from another day is refused a past target with a reason.
   assert.deepEqual(
     resolveAgendaDrop({
       dragged: taskItemAt('c', 'WAITING', TODAY, 0),
@@ -3307,7 +3327,120 @@ test('resolveAgendaDrop: waiting in-section reorder still works on a past day', 
       streamItemIds: streamIds(over),
       today: TODAY,
     }),
-    { kind: 'none' },
+    { kind: 'rejected', reason: 'Cannot move to a past date' },
+  );
+});
+
+test('resolveAgendaDrop: dropping below a row inserts after it and appends at the end', () => {
+  const tomorrow = '2026-08-24';
+  const dragged = taskItemAt('a', 'PLANNED', TODAY, 0);
+  const first = taskItemAt('c', 'PLANNED', tomorrow, 1);
+  const last = taskItemAt('d', 'PLANNED', tomorrow, 4);
+  const base = {
+    dragged,
+    items: [dragged, first, last],
+    streamItemIds: streamIds(dragged, first, last),
+    today: TODAY,
+  };
+  assert.deepEqual(
+    resolveAgendaDrop({
+      ...base,
+      overId: first.id,
+      overItem: first,
+      placement: 'after',
+    }),
+    { kind: 'crossDay', date: tomorrow, sortOrder: 4 },
+  );
+  assert.deepEqual(
+    resolveAgendaDrop({
+      ...base,
+      overId: last.id,
+      overItem: last,
+      placement: 'after',
+    }),
+    { kind: 'crossDay', date: tomorrow, sortOrder: undefined },
+  );
+  assert.deepEqual(
+    resolveAgendaDrop({
+      ...base,
+      overId: last.id,
+      overItem: last,
+      placement: 'before',
+    }),
+    { kind: 'crossDay', date: tomorrow, sortOrder: 4 },
+  );
+});
+
+test('resolveAgendaDrop: an OPEN warehouse row dropped on its section appends', () => {
+  const today = TODAY;
+  const horizon = addMonthsClamp(today, 600);
+  const o1 = taskItemAt('o1', 'OPEN', horizon, 0);
+  const o2 = taskItemAt('o2', 'OPEN', horizon, 1);
+  const o3 = taskItemAt('o3', 'OPEN', horizon, 2);
+  const items = [o1, o2, o3];
+  assert.deepEqual(
+    resolveAgendaDrop({
+      dragged: o1,
+      overId: BACKLOG_DROPPABLE_ID,
+      overItem: null,
+      items,
+      streamItemIds: new Set(),
+      today,
+    }),
+    { kind: 'warehouseReorder', status: 'OPEN', toIndex: 2, target: 2 },
+  );
+});
+
+test('resolveAgendaDrop: occurrences and running rows are rejected with reasons', () => {
+  const occurrence = occurrenceItem('o', 'pending');
+  const running = occurrenceItem('r', 'in_progress');
+  const tomorrow = '2026-08-24';
+  const target = taskItemAt('t', 'PLANNED', tomorrow, 0);
+  const base = { today: TODAY };
+  assert.deepEqual(
+    resolveAgendaDrop({
+      ...base,
+      dragged: occurrence,
+      overId: PLANNED_DROPPABLE_ID,
+      overItem: null,
+      items: [occurrence],
+      streamItemIds: streamIds(occurrence),
+    }),
+    { kind: 'rejected', reason: "Occurrences can't be moved to Planned" },
+  );
+  assert.deepEqual(
+    resolveAgendaDrop({
+      ...base,
+      dragged: occurrence,
+      overId: BACKLOG_DROPPABLE_ID,
+      overItem: null,
+      items: [occurrence],
+      streamItemIds: streamIds(occurrence),
+    }),
+    { kind: 'rejected', reason: "Occurrences can't be moved to Backlog" },
+  );
+  assert.deepEqual(
+    resolveAgendaDrop({
+      ...base,
+      dragged: running,
+      overId: target.id,
+      overItem: target,
+      items: [running, target],
+      streamItemIds: streamIds(running, target),
+    }),
+    { kind: 'rejected', reason: 'Pause the occurrence to reschedule' },
+  );
+  const runningTask = taskItemAt('rt', 'IN_PROGRESS', TODAY, 0);
+  assert.deepEqual(
+    resolveAgendaDrop({
+      ...base,
+      dragged: runningTask,
+      overId: target.id,
+      overItem: target,
+      items: [runningTask, target],
+      streamItemIds: streamIds(runningTask, target),
+    }),
+    { kind: 'rejected', reason: 'Pause the task to reschedule' },
   );
 });
 

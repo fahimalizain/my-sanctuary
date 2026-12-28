@@ -1,0 +1,122 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import type { AgendaPages } from '../../../queries/agenda';
+import type { AgendaItemRecord } from '../../../types';
+import { diffAgendaPages, rollbackAgendaPages } from './optimistic-stream';
+
+function item(
+  id: string,
+  localDate: string,
+  sortOrder: number,
+): AgendaItemRecord {
+  return {
+    id,
+    user_id: 'u',
+    local_date: localDate,
+    kind: 'occurrence',
+    ref_id: id,
+    sort_order: sortOrder,
+    task: null,
+    occurrence: null,
+  };
+}
+
+function pages(
+  items: AgendaItemRecord[],
+  backlog: AgendaItemRecord[] = [],
+): AgendaPages {
+  return {
+    pages: [
+      {
+        items,
+        backlog,
+        from: '2026-08-23',
+        to: '2026-09-22',
+        today: '2026-08-23',
+        time_zone: 'UTC',
+        anchor_date: '2026-08-23',
+        earliest_date: '2026-08-23',
+      },
+    ],
+    pageParams: [{ from: '2026-08-23', to: '2026-09-22' }],
+  };
+}
+
+test('optimistic rollback: reverts only the touched items and keeps later moves', () => {
+  const a0 = item('a', '2026-08-23', 0);
+  const b0 = item('b', '2026-08-23', 1);
+  const before = pages([a0, b0]);
+  const a1 = { ...a0, sort_order: 2 };
+  const after = pages([b0, a1]);
+  const change = diffAgendaPages(before, after);
+
+  // Later B moved to tomorrow successfully; A's same-day move fails late.
+  const bTomorrow = { ...b0, local_date: '2026-08-24', sort_order: 0 };
+  const current = pages([a1], []);
+  const currentWithSecondPage: AgendaPages = {
+    pages: [
+      ...current.pages,
+      {
+        ...current.pages[0],
+        items: [bTomorrow],
+        from: '2026-08-24',
+        to: '2026-09-23',
+      },
+    ],
+    pageParams: current.pageParams,
+  };
+  const rolled = rollbackAgendaPages(currentWithSecondPage, change);
+  assert.ok(rolled);
+  const today = rolled.pages[0].items;
+  const tomorrow = rolled.pages[1].items;
+  assert.deepEqual(
+    today.map((entry) => entry.id),
+    ['a'],
+  );
+  assert.equal(today[0].sort_order, 0);
+  assert.deepEqual(
+    tomorrow.map((entry) => entry.id),
+    ['b'],
+  );
+  assert.equal(tomorrow[0].local_date, '2026-08-24');
+});
+
+test('optimistic rollback: restores peer ranks when nothing else touched them', () => {
+  const a0 = item('a', '2026-08-23', 0);
+  const b0 = item('b', '2026-08-23', 1);
+  const before = pages([a0, b0]);
+  const a1 = { ...a0, sort_order: 2 };
+  const after = pages([b0, a1]);
+  const change = diffAgendaPages(before, after);
+  const rolled = rollbackAgendaPages(after, change);
+  assert.ok(rolled);
+  const items = rolled.pages[0].items;
+  assert.deepEqual(
+    items.map((entry) => [entry.id, entry.sort_order]),
+    [
+      ['a', 0],
+      ['b', 1],
+    ],
+  );
+});
+
+test('optimistic rollback: cross-day move returns the row to its source page', () => {
+  const a0 = item('a', '2026-08-23', 0);
+  const c0 = item('c', '2026-08-24', 0);
+  const before = pages([a0, c0]);
+  const a1 = { ...a0, local_date: '2026-08-24', sort_order: 0 };
+  const c1 = { ...c0, sort_order: 1 };
+  const after = pages([c1, a1]);
+  const change = diffAgendaPages(before, after);
+  const rolled = rollbackAgendaPages(after, change);
+  assert.ok(rolled);
+  const restored = rolled.pages[0].items;
+  assert.equal(restored.length, 2);
+  const a = restored.find((entry) => entry.id === 'a');
+  const c = restored.find((entry) => entry.id === 'c');
+  assert.equal(a?.local_date, '2026-08-23');
+  assert.equal(a?.sort_order, 0);
+  assert.equal(c?.sort_order, 0);
+  assert.equal(restored[0].id, 'a');
+  assert.equal(restored[1].id, 'c');
+});

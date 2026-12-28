@@ -27,7 +27,10 @@ export function PlannedSection({
   handlers: AgendaRowHandlers;
   highlightedItemId: string | null;
 }) {
-  const { setNodeRef, isOver } = useDroppable({ id: PLANNED_DROPPABLE_ID });
+  const { setNodeRef, isOver } = useDroppable({
+    id: PLANNED_DROPPABLE_ID,
+    data: { kind: 'warehouse', label: 'Planned' },
+  });
 
   const renderRow = (entry: AgendaItemRecord) =>
     isAgendaRowDraggable(entry) ? (

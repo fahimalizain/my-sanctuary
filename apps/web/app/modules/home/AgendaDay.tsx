@@ -22,6 +22,8 @@ import {
 } from './agenda-helpers';
 import { dayElementId, waitingDayElementId } from './agenda-dom';
 import { canMoveToToday, type AgendaRowHandlers } from './agenda-row-contract';
+import { useDayDropHintEnd } from './dnd/AgendaDndUiContext';
+import { DropIndicator } from './dnd/DropIndicator';
 import { useCollapsedSection } from './useCollapsedSection';
 
 /** One day of the stream: sticky header (with the past-day catch-up), the
@@ -99,7 +101,7 @@ export function AgendaDay({
     isPast && rest.length === 0 && mainPilePlaceholder === null;
   const { setNodeRef, isOver } = useDroppable({
     id: dayElementId(day),
-    data: { day },
+    data: { kind: 'day', day, label: agendaDateLabel(day, serverToday) },
     // The API rejects a reschedule into the past — a past day never accepts
     // a drop.
     disabled: isPast,
@@ -107,14 +109,19 @@ export function AgendaDay({
   const { setNodeRef: setWaitingNodeRef, isOver: waitingIsOver } = useDroppable(
     {
       id: waitingDayElementId(day),
-      // `empty` lets Home's collision strategy keep the transient strip
-      // pointer-only: `closestCenter` must still prefer the day pile just
-      // below the header for drops aimed at the top of the pile.
-      data: { day, waiting: true, empty: waiting.length === 0 },
+      // Waiting targets are pointer-only in Home's collision strategy.
+      data: {
+        kind: 'waiting',
+        day,
+        waiting: true,
+        empty: waiting.length === 0,
+        label: `Waiting · ${agendaDateLabel(day, serverToday)}`,
+      },
       // A past section only accepts its OWN waiting rows' in-section reorder;
       // `resolveAgendaDrop` refuses every cross-day/date-changing drop there.
     },
   );
+  const showEndHint = useDayDropHintEnd(dayElementId(day));
   const empty = items.length === 0;
   // While the history row is above the stream, the day headers stick below
   // it (the row is 2rem tall) instead of sliding underneath it.
@@ -237,7 +244,11 @@ export function AgendaDay({
                           <SortableAgendaItemRow
                             key={entry.id}
                             item={entry}
-                            disabled={!waitingExpanded}
+                            disabled={
+                              waitingExpanded
+                                ? undefined
+                                : { draggable: true, droppable: true }
+                            }
                             serverToday={serverToday}
                             highlighted={highlightedItemId === entry.id}
                             pending={handlers.pendingOf(entry.id)}
@@ -279,10 +290,10 @@ export function AgendaDay({
           ref={setNodeRef}
           className={
             isOver
-              ? 'min-h-10 rounded-lg bg-primary/5 px-1 py-2 ring-1 ring-primary/20 transition-colors'
+              ? 'relative min-h-10 rounded-lg bg-primary/5 px-1 py-2 ring-1 ring-primary/20 transition-colors'
               : dumpOnlyPastDay
-                ? 'px-1 transition-colors'
-                : 'min-h-10 px-1 py-2 transition-colors'
+                ? 'relative px-1 transition-colors'
+                : 'relative min-h-10 px-1 py-2 transition-colors'
           }
         >
           {rest.length === 0 ? (
@@ -318,6 +329,7 @@ export function AgendaDay({
               )}
             </div>
           )}
+          {showEndHint && <DropIndicator className="bottom-0" />}
         </div>
       </SortableContext>
 

@@ -45,16 +45,6 @@ import {
   useState,
 } from 'react';
 import { Link } from '@tanstack/react-router';
-import {
-  DndContext,
-  DragOverlay,
-  MouseSensor,
-  TouchSensor,
-  useSensor,
-  useSensors,
-  type DragEndEvent,
-} from '@dnd-kit/core';
-import { arrayMove } from '@dnd-kit/sortable';
 import { Check, Loader2, Repeat, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
@@ -68,12 +58,10 @@ import { FocusTimer } from '@/app/components/FocusTimer';
 import { QuotesSection } from '@/app/components/QuotesSection';
 import { TaskModal } from '@/app/components/TaskModal';
 import { quotes } from '@/app/data/quotes';
-import { moveDayToToday } from '@/lib/api';
 import {
   readAgendaPages,
   useAgendaCurrent,
   useAgendaHistory,
-  useMoveAgendaItem,
   useRescheduleAgendaItem,
   writeAgendaPages,
   type AgendaPages,
@@ -96,29 +84,22 @@ import {
   useUpdateTask,
 } from '@/app/queries/tasks';
 import { queryClient } from '@/lib/queryClient';
-import { agendaCollisionDetection } from './agenda-collision';
 import { AgendaDay } from './AgendaDay';
 import { backlogDayElementId, dayElementId } from './agenda-dom';
 import {
-  canMoveToToday,
   type ActionNotice,
   type AgendaRowHandlers,
   type RowBusySlot,
 } from './agenda-row-contract';
+import { AgendaDndProvider } from './dnd/AgendaDndProvider';
+import type { MoveWriteResult } from './dnd/move-result';
+import { useAgendaDnd } from './dnd/useAgendaDnd';
 import { BacklogSection } from './BacklogSection';
 import { PlannedSection } from './PlannedSection';
 import {
-  addMonthsClamp,
-  agendaDateLabel,
-  agendaShortDateLabel,
   anchorLandingPlan,
-  appendRankOnStream,
-  applyAgendaMove,
-  applyOpenTaskReorder,
   BACKLOG_DROPPABLE_ID,
-  canUnschedule,
   dedupeAgendaItems,
-  backlogStretchesForRebuild,
   eachCivilDate,
   groupItemsByDate,
   historyPageZero,
@@ -126,26 +107,17 @@ import {
   type HistoryAutoLoad,
   type HistoryScrollIntentEvent,
   type HistoryScrollTarget,
-  isInDatedBacklog,
   isProgrammaticScroll,
   mayAutoLoadHistory,
-  moveItemToBacklog,
-  moveStreamItem,
   noteHistoryIntersection,
-  planOpenItem,
-  planWaitingToDateSecondWrite,
   PLANNED_DROPPABLE_ID,
   placeUndatedTaskOnToday,
   preserveTaskAgenda,
   recordHistoryAutoPage,
   replaceCachedTask,
-  resolveAgendaDrop,
-  restoreHandedOffRow,
-  runAgendaWriteFlow,
   splitBacklogSection,
   streamItemsOf,
   taskAgendaFromItem,
-  unscheduleItem,
   updateStreamItem,
   visibleAgendaDays,
   withTaskAgendaFromItem,
@@ -273,8 +245,6 @@ export function HomePage() {
   // The notice Show is currently resolving — consumed by the layout effect
   // below once the target row's Waiting section has expanded.
   const [pendingShow, setPendingShow] = useState<ActionNotice | null>(null);
-  // The row currently dragged — feeds the DragOverlay title chip.
-  const [activeDrag, setActiveDrag] = useState<AgendaItemRecord | null>(null);
   // Row actions in flight: the render-time map behind `AgendaItemRow`'s
   // spinner + disabled controls …
   const [rowBusy, setRowBusy] = useState<Record<string, RowBusySlot>>({});
@@ -373,934 +343,29 @@ export function HomePage() {
   );
 
   // ──────────────────────────────────────────
-  // Reorder / reschedule
+  // Stream scroller + drag-and-drop
   // ──────────────────────────────────────────
 
-  const moveAgendaItemMutation = useMoveAgendaItem();
-  const rescheduleAgendaItemMutation = useRescheduleAgendaItem();
+  const scrollRef = useRef<HTMLDivElement>(null);
+  // The press state behind Home's history scroll policy: see the scroll
+  // listener effect below for the whole rule.
+  const pointerHeldRef = useRef(false);
+  const clearPointerHold = useCallback(() => {
+    pointerHeldRef.current = false;
+  }, []);
 
-  /** One warehouse's rows as the cache holds them right now (server order,
-   *  which is that Board column's `tasks.sort_order` order). */
-  const warehouseRowsOf = (
-    data: AgendaPages | undefined,
-    status: 'OPEN' | 'PLANNED',
-  ) => {
-    const split = splitBacklogSection(
-      dedupeAgendaItems(
-        (data?.pages ?? []).flatMap((page) => page.backlog ?? []),
-      ),
-      serverToday,
-    );
-    return status === 'OPEN' ? split.open : split.planned;
-  };
-
-  /** dnd-kit drop resolution. Same-day → the old `/move` reorder; across days
-   *  → `/reschedule` with the target day's rank; the Waiting section → a
-   *  hand-off, a take-back (onto a date) or a waiting in-section reorder; the
-   *  Planned warehouse (its section or a Planned row) → plan / unschedule /
-   *  the Planned column's Board reorder; the Backlog (its section or an OPEN
-   *  row) → a backlog drop or the Open column's Board reorder. Past days are
-   *  never drop targets (the API 400s), an `in_progress` occurrence may only
-   *  reorder inside its own day, and terminal cards and occurrences never
-   *  enter a warehouse. */
-  const handleDragEnd = (event: DragEndEvent) => {
-    setActiveDrag(null);
-    const { active, over } = event;
-    if (!over || active.id === over.id) return;
-    const activeId = String(active.id);
-    const overId = String(over.id);
-    const dataNow = readStream();
-    const itemsNow = streamItemsOf(dataNow);
-    const dragged = itemsNow.find((entry) => entry.id === activeId);
-    if (!dragged) return;
-    // Rows in `page.items` are painted in the day stream; rows in
-    // `page.backlog` are the dated warehouse stretch (or a warehouse pile).
-    // The Waiting SECTION only owns the former.
-    const streamItemIds = new Set(
-      (dataNow?.pages ?? []).flatMap((page) =>
-        page.items.map((entry) => entry.id),
-      ),
-    );
-    const overItem = itemsNow.find((entry) => entry.id === overId) ?? null;
-    const decision = resolveAgendaDrop({
-      dragged,
-      overId,
-      overItem,
-      items: itemsNow,
-      streamItemIds,
-      today: serverToday,
-    });
-
-    switch (decision.kind) {
-      case 'none':
-        return;
-      case 'sameDay':
-        void handleSameDayMove(dragged, decision.target);
-        return;
-      case 'crossDay':
-        void handleCrossDayMove(
-          dragged,
-          decision.date,
-          'grip',
-          decision.sortOrder,
-        );
-        return;
-      case 'warehouseReorder':
-        void handleWarehouseReorder(
-          dragged,
-          decision.status,
-          warehouseRowsOf(readStream(), decision.status),
-          decision.toIndex,
-          decision.target,
-        );
-        return;
-      case 'plan':
-        void handlePlanDrop(dragged);
-        return;
-      case 'unschedule':
-        void handleUnschedule(dragged, 'grip');
-        return;
-      case 'backlogDrop':
-        void handleBacklogDrop(dragged, 'grip');
-        return;
-      case 'handOffToWaiting':
-        void handleHandOffToWaiting(dragged, decision.date);
-        return;
-      case 'waitingToWarehouse':
-        void handleWaitingToWarehouse(dragged, decision.status);
-        return;
-      case 'waitingToDate':
-        void handleWaitingToDate(dragged, decision.date, decision.sortOrder);
-        return;
-    }
-  };
-
-  /** Same-day reorder → `POST /api/agenda/items/:id/move { sort_order }`.
-   *  The optimistic paint is `applyAgendaMove` over the day's WHOLE pile
-   *  (parked ranks shift too, exactly like the server); a failure restores
-   *  the snapshot and banners. */
-  const handleSameDayMove = async (item: AgendaItemRecord, target: number) => {
-    const snapshot = readStream();
-    const day = item.local_date;
-    const dayItems = dayItemsOf(streamItemsOf(snapshot), day);
-    const moved = applyAgendaMove(dayItems, item.id, target);
-    // Rank gaps make `applyAgendaMove` a no-op when the row already holds the
-    // target rank — nothing to POST either.
-    if (moved === dayItems) return;
-    if (!beginRowAction(item.id, 'grip')) return;
-    try {
-      patchStream((current) =>
-        moved.reduce(
-          (acc, entry) => updateStreamItem(acc, entry.id, () => entry),
-          current,
-        ),
-      );
-      setActionError(null);
-      try {
-        const data = await moveAgendaItemMutation.mutateAsync({
-          id: item.id,
-          input: { sort_order: target },
-        });
-        // Merge the authoritative row (fresh embeds); ranks already match.
-        mergeRow(data.item.id, () => data.item);
-        // The Board's Planned read shows the same agenda rank. The mutation
-        // stays neutral so Home itself does not refetch after its own move.
-        void queryClient.invalidateQueries({
-          queryKey: queryKeys.agenda.boardPlanned(),
-        });
-      } catch (err) {
-        patchStream(() => snapshot);
-        setActionError(err instanceof Error ? err.message : 'Move failed');
-      }
-    } finally {
-      endRowAction(item.id);
-    }
-  };
-
-  /** Confirmation for a successful move. A target past the loaded stream's
-   *  last day lives in the Backlog's dated stretch; saying so prevents "it
-   *  disappeared" when the row leaves the main stream. `isInDatedBacklog` owns
-   *  both that rule and its unknown-stream-end answer. */
-  const showMoveNotice = (moved: AgendaItemRecord) => {
-    const date = moved.local_date;
-    const inDatedBacklog = isInDatedBacklog(date, streamEnd);
-    const relative = agendaDateLabel(date, serverToday);
-    const absolute = agendaShortDateLabel(date, serverToday);
-    const dateLabel =
-      relative === absolute ? absolute : `${relative} · ${absolute}`;
-    setActionNotice({
-      message: `Moved to ${dateLabel}${inDatedBacklog ? ' · Backlog' : ''}`,
-      itemId: moved.id,
-      date,
-    });
-  };
-
-  /** Move a row onto another day (drag across days, or the row's own
-   *  reschedule popover). `sortOrder` is the absolute rank the drop wants —
-   *  the target row's own `sort_order` (`crossDaySortOrder`); omitted — the
-   *  popover path, or a drop on the day container — appends at the pile's
-   *  end server-side (`max + 1`), exactly like a popover pick. A failure
-   *  restores the snapshot and banners. Landing a task that was still `OPEN`
-   *  plans it server-side — this is the ONLY move that does, so it is the one
-   *  caller that asks `moveStreamItem` to paint `PLANNED`. The server also
-   *  appends the task to the Planned column, so the shared `['tasks']` cache
-   *  takes its fresh row (status AND Board rank) — the same patch a backlog
-   *  drop sends. */
-  type MoveWriteResult = { item: AgendaItemRecord } | { error: string } | null;
-
-  const handleCrossDayMove = async (
-    item: AgendaItemRecord,
-    targetDate: string,
-    slot: 'calendar' | 'grip',
-    sortOrder?: number,
-  ): Promise<MoveWriteResult> => {
-    if (!targetDate || targetDate === item.local_date) return null;
-    if (!serverToday) return { error: 'Agenda not loaded yet' };
-    if (targetDate < serverToday) {
-      return { error: 'Cannot move to a past date' };
-    }
-    // `in_progress` occurrences are reorder-only until they are paused; an
-    // `IN_PROGRESS` task cannot change day at all (the API 400s — pause
-    // first). A `WAITING` task CAN: the API keeps it waiting and only the row
-    // travels (ADR 0011).
-    if (item.occurrence?.status === 'in_progress') {
-      return { error: 'Pause the occurrence to reschedule' };
-    }
-    if (item.task?.status === 'IN_PROGRESS') {
-      return { error: 'Pause the task to reschedule' };
-    }
-    if (!beginRowAction(item.id, slot)) {
-      return { error: 'Another change to this task is in progress' };
-    }
-    try {
-      const snapshot = readStream();
-      const input: RescheduleAgendaItemInput =
-        sortOrder === undefined
-          ? { date: targetDate }
-          : { date: targetDate, sort_order: sortOrder };
-      patchStream((current) =>
-        moveStreamItem(
-          current,
-          item.id,
-          targetDate,
-          sortOrder ?? appendRankOnStream(current, targetDate),
-          true,
-        ),
-      );
-      setActionError(null);
-      try {
-        const data = await rescheduleAgendaItemMutation.mutateAsync({
-          id: item.id,
-          input,
-        });
-        mergeRow(data.item.id, () => data.item);
-        setTasksCache((prev) =>
-          withTaskAgendaFromItem(
-            replaceCachedTask(prev, data.item.task),
-            data.item,
-            serverToday,
-          ),
-        );
-        showMoveNotice(data.item);
-        return { item: data.item };
-      } catch (err) {
-        patchStream(() => snapshot);
-        setActionNotice(null);
-        const message = err instanceof Error ? err.message : 'Move failed';
-        setActionError(message);
-        return { error: message };
-      }
-    } finally {
-      endRowAction(item.id);
-    }
-  };
-
-  /** Hand a living task off to WAITING by dropping it into a day's Waiting
-   *  section (ADR 0011 § Where the agenda row goes). A status-only transition
-   *  never moves a dated row: it preserves the day the task already sits on,
-   *  and only dates an undated row on civil today. A drop on another date is
-   *  therefore a second, reschedule write that preserves the section the user
-   *  aimed at. The optimistic paint goes straight to the FINAL day/status. A
-   *  first-write failure restores the snapshot; a second-write failure repaints
-   *  the state the server actually holds (`restoreHandedOffRow`: the dated row
-   *  stayed on its old day, an undated one landed on today) and banners. */
-  const handleHandOffToWaiting = async (
-    item: AgendaItemRecord,
-    targetDate: string,
-  ) => {
-    const task = item.task;
-    if (!task || !serverToday || !targetDate) return;
-    if (targetDate < serverToday) return;
-    if (task.status === 'WAITING') return;
-    if (task.status === 'COMPLETED' || task.status === 'DISCARDED') return;
-    if (!beginRowAction(item.id, 'grip')) return;
-    try {
-      const snapshot = readStream();
-      // Where the first write leaves the row: a dated row keeps its own day,
-      // an undated (or missing) row lands on today.
-      const sourceRow = streamItemsOf(snapshot).find(
-        (entry) => entry.id === item.id,
-      );
-      const horizon = addMonthsClamp(serverToday, 120);
-      const placedDate =
-        sourceRow && sourceRow.local_date < horizon
-          ? sourceRow.local_date
-          : serverToday;
-      patchStream((current) => {
-        const handed = placeUndatedTaskOnToday(
-          current,
-          item.id,
-          serverToday,
-          (entry) =>
-            entry.task
-              ? { ...entry, task: { ...entry.task, status: 'WAITING' } }
-              : entry,
-        );
-        const row = streamItemsOf(handed).find((entry) => entry.id === item.id);
-        if (!row || row.local_date === targetDate) return handed;
-        return moveStreamItem(
-          handed,
-          item.id,
-          targetDate,
-          appendRankOnStream(handed, targetDate),
-        );
-      });
-      setActionError(null);
-      const result = await runAgendaWriteFlow({
-        first: () =>
-          moveTaskMutation.mutateAsync({
-            id: task.id,
-            input: { status: 'WAITING' } satisfies MoveTaskInput,
-          }),
-        second:
-          targetDate === placedDate
-            ? undefined
-            : () =>
-                rescheduleAgendaItemMutation.mutateAsync({
-                  id: item.id,
-                  input: { date: targetDate },
-                }),
-        onFirstSuccess: (data) => {
-          mergeRow(item.id, (entry) =>
-            entry.task ? { ...entry, task: data.task } : entry,
-          );
-          setTasksCache((prev) => replaceCachedTask(prev, data.task));
-        },
-        onSecondSuccess: (data) => {
-          mergeRow(data.item.id, () => data.item);
-          setTasksCache((prev) =>
-            withTaskAgendaFromItem(
-              replaceCachedTask(prev, data.item.task),
-              data.item,
-              serverToday,
-            ),
-          );
-          setActionNotice({
-            message: `Handed off · ${agendaDateLabel(targetDate, serverToday)}`,
-            itemId: data.item.id,
-            date: targetDate,
-          });
-        },
-        onFirstFailure: (err) => {
-          patchStream(() => snapshot);
-          setActionNotice(null);
-          setActionError(
-            err instanceof Error ? err.message : 'Hand-off failed',
-          );
-        },
-        onSecondFailure: (err, first) => {
-          // The hand-off itself succeeded; only the date move failed.
-          // `restoreHandedOffRow` repaints the server's state — a dated row
-          // stayed on its old day, an undated one landed on today — before
-          // asking the stream to re-read.
-          patchStream(() =>
-            restoreHandedOffRow(snapshot, item.id, serverToday, first.task),
-          );
-          setActionNotice(null);
-          setActionError(
-            `Handed off, but could not move it to ${agendaShortDateLabel(
-              targetDate,
-              serverToday,
-            )}: ${err instanceof Error ? err.message : 'Move failed'}`,
-          );
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.agenda.all,
-          });
-        },
-      });
-      if (result === 'ok' && targetDate === placedDate) {
-        setActionNotice({
-          message:
-            targetDate === serverToday
-              ? 'Handed off · Waiting'
-              : `Handed off · ${agendaDateLabel(targetDate, serverToday)}`,
-          itemId: item.id,
-          date: targetDate,
-        });
-      }
-    } finally {
-      endRowAction(item.id);
-    }
-  };
-
-  /** Shelve a WAITING row into a warehouse (ADR 0013): `WAITING` →
-   *  `OPEN` / `PLANNED` through the Board's `/move`, then an explicit date
-   *  action parks the row in that warehouse — `{ backlog: true }` for OPEN and
-   *  `{ unschedule: true }` for PLANNED. The status move alone preserves a
-   *  dated row by design (status and date are decoupled), so the second write
-   *  is what actually shelves it. The optimistic paint goes straight to the
-   *  final SHELVED state with `moveItemToBacklog` / `unscheduleItem`, then
-   *  merges the authoritative row. A first-write failure restores the
-   *  snapshot; a second-write failure repaints the server's real state — the
-   *  status move succeeded, but the row kept its old date — with `first.task`
-   *  and banners. */
-  const handleWaitingToWarehouse = async (
-    item: AgendaItemRecord,
-    status: 'OPEN' | 'PLANNED',
-  ) => {
-    const task = item.task;
-    if (!task || task.status !== 'WAITING' || !serverToday) return;
-    if (!beginRowAction(item.id, 'grip')) return;
-    try {
-      const snapshot = readStream();
-      const sentinel = addMonthsClamp(serverToday, 600);
-      patchStream((current) => {
-        if (!current) return current;
-        if (status === 'OPEN') {
-          return moveItemToBacklog(current, item.id, sentinel);
-        }
-        // A WAITING → PLANNED transition appends the Planned column (ADR
-        // 0013); the explicit `{ unschedule: true }` write is what parks the
-        // row on the sentinel.
-        const appendRank = streamItemsOf(current)
-          .filter((entry) => entry.id !== item.id)
-          .flatMap((entry) =>
-            entry.task?.status === 'PLANNED' ? [entry.task.sort_order] : [],
-          )
-          .reduce((rank, value) => Math.max(rank, value + 1), 0);
-        const planned = updateStreamItem(current, item.id, (entry) =>
-          entry.task
-            ? {
-                ...entry,
-                task: {
-                  ...entry.task,
-                  status: 'PLANNED',
-                  sort_order: appendRank,
-                },
-              }
-            : entry,
-        );
-        return unscheduleItem(planned, item.id, sentinel, serverToday);
-      });
-      setActionError(null);
-      await runAgendaWriteFlow({
-        first: () =>
-          moveTaskMutation.mutateAsync({
-            id: task.id,
-            input: { status } satisfies MoveTaskInput,
-          }),
-        second: () =>
-          rescheduleAgendaItemMutation.mutateAsync({
-            id: item.id,
-            input:
-              status === 'OPEN'
-                ? ({ backlog: true } satisfies RescheduleAgendaItemInput)
-                : ({ unschedule: true } satisfies RescheduleAgendaItemInput),
-          }),
-        onFirstSuccess: (data) => {
-          mergeRow(item.id, (entry) =>
-            entry.task ? { ...entry, task: data.task } : entry,
-          );
-          setTasksCache((prev) => replaceCachedTask(prev, data.task));
-        },
-        onSecondSuccess: (data) => {
-          mergeRow(data.item.id, () => data.item);
-          setTasksCache((prev) =>
-            withTaskAgendaFromItem(
-              replaceCachedTask(prev, data.item.task),
-              data.item,
-              serverToday,
-            ),
-          );
-          setActionNotice({
-            message:
-              status === 'PLANNED' ? 'Moved to Planned' : 'Moved to Backlog',
-            itemId: data.item.id,
-            section: status === 'PLANNED' ? 'planned' : 'backlog',
-          });
-        },
-        onFirstFailure: (err) => {
-          patchStream(() => snapshot);
-          setActionNotice(null);
-          setActionError(err instanceof Error ? err.message : 'Move failed');
-        },
-        onSecondFailure: (err, first) => {
-          // The status move succeeded; only the shelving write failed, so the
-          // row kept its old date. Repaint the snapshot with the first write's
-          // task embed — never the sentinel — before asking the stream to
-          // re-read.
-          patchStream(() =>
-            updateStreamItem(snapshot, item.id, (entry) =>
-              entry.task ? { ...entry, task: first.task } : entry,
-            ),
-          );
-          setActionNotice(null);
-          setActionError(
-            `Changed status, but could not shelve the row: ${
-              err instanceof Error ? err.message : 'Move failed'
-            }`,
-          );
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.agenda.all,
-          });
-        },
-      });
-    } finally {
-      endRowAction(item.id);
-    }
-  };
-
-  /** Take a WAITING row out to a real day by dropping it on the normal pile
-   *  (ADR 0011). The destination says PLANNED, so the task leaves Waiting as a
-   *  `PLANNED` row. The status move preserves the row's date (ADR 0013), so a
-   *  CROSS-DAY drop needs a second `/reschedule`; a SAME-DAY drop with a rank
-   *  needs an agenda `/move` reorder (a same-date reschedule is a server no-op
-   *  that would drop the rank); a same-day drop without a rank needs no second
-   *  write. A first-write failure restores the snapshot; a second-write failure
-   *  repaints the server's real state — the PLANNED task on its old date and
-   *  rank — with `first.task` and banners. */
-  const handleWaitingToDate = async (
-    item: AgendaItemRecord,
-    targetDate: string,
-    sortOrder?: number,
-  ) => {
-    const task = item.task;
-    if (!task || task.status !== 'WAITING' || !serverToday) return;
-    if (!targetDate || targetDate < serverToday) return;
-    if (!beginRowAction(item.id, 'grip')) return;
-    try {
-      const snapshot = readStream();
-      // PLANNED preserves any existing row's date: a dated row keeps its day,
-      // an undated one stays undated. Fall back to the dragged row when the
-      // cache lookup somehow misses.
-      const sourceRow = streamItemsOf(snapshot).find(
-        (entry) => entry.id === item.id,
-      );
-      const placedDate = sourceRow?.local_date ?? item.local_date;
-      const secondWrite = planWaitingToDateSecondWrite(
-        placedDate,
-        targetDate,
-        sortOrder,
-      );
-      patchStream((current) => {
-        const planned = updateStreamItem(current, item.id, (entry) =>
-          entry.task
-            ? { ...entry, task: { ...entry.task, status: 'PLANNED' } }
-            : entry,
-        );
-        if (!planned || secondWrite.kind === 'none') return planned;
-        if (secondWrite.kind === 'reschedule') {
-          return moveStreamItem(
-            planned,
-            item.id,
-            targetDate,
-            secondWrite.input.sort_order ??
-              appendRankOnStream(planned, targetDate),
-          );
-        }
-        // Same-day drop with a rank: mirror the agenda `/move` reorder over the
-        // day's WHOLE pile (parked ranks shift too, like `handleSameDayMove`).
-        const dayItems = dayItemsOf(streamItemsOf(planned), targetDate);
-        const moved = applyAgendaMove(dayItems, item.id, secondWrite.sortOrder);
-        if (moved === dayItems) return planned;
-        return moved.reduce<AgendaPages | undefined>(
-          (acc, entry) => updateStreamItem(acc, entry.id, () => entry),
-          planned,
-        );
-      });
-      setActionError(null);
-      const second =
-        secondWrite.kind === 'none'
-          ? undefined
-          : secondWrite.kind === 'reorder'
-            ? () =>
-                moveAgendaItemMutation.mutateAsync({
-                  id: item.id,
-                  input: { sort_order: secondWrite.sortOrder },
-                })
-            : () =>
-                rescheduleAgendaItemMutation.mutateAsync({
-                  id: item.id,
-                  input: secondWrite.input,
-                });
-      await runAgendaWriteFlow({
-        first: () =>
-          moveTaskMutation.mutateAsync({
-            id: task.id,
-            input: { status: 'PLANNED' } satisfies MoveTaskInput,
-          }),
-        second,
-        onFirstSuccess: (data) => {
-          mergeRow(item.id, (entry) =>
-            entry.task ? { ...entry, task: data.task } : entry,
-          );
-          setTasksCache((prev) => replaceCachedTask(prev, data.task));
-        },
-        onSecondSuccess: (data) => {
-          mergeRow(data.item.id, () => data.item);
-          setTasksCache((prev) =>
-            withTaskAgendaFromItem(
-              replaceCachedTask(prev, data.item.task),
-              data.item,
-              serverToday,
-            ),
-          );
-          showMoveNotice(data.item);
-        },
-        onFirstFailure: (err) => {
-          patchStream(() => snapshot);
-          setActionNotice(null);
-          setActionError(err instanceof Error ? err.message : 'Move failed');
-        },
-        onSecondFailure: (err, first) => {
-          // The PLANNED transition succeeded; only the second write failed, so
-          // the row still sits on its old date and rank. Repaint that row with
-          // the first write's task embed — never a date or rank the server
-          // refused — before asking the stream to re-read.
-          patchStream(() =>
-            updateStreamItem(snapshot, item.id, (entry) =>
-              entry.task ? { ...entry, task: first.task } : entry,
-            ),
-          );
-          setActionNotice(null);
-          setActionError(
-            secondWrite.kind === 'reorder'
-              ? `Moved out of Waiting, but could not reorder it: ${
-                  err instanceof Error ? err.message : 'Move failed'
-                }`
-              : `Moved out of Waiting, but could not place it on ${agendaShortDateLabel(
-                  targetDate,
-                  serverToday,
-                )}: ${err instanceof Error ? err.message : 'Move failed'}`,
-          );
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.agenda.all,
-          });
-        },
-      });
-    } finally {
-      endRowAction(item.id);
-    }
-  };
-
-  /** Drop a row into the Backlog (ADR 0007): `{ backlog: true }` returns a
-   *  `PLANNED` task to `OPEN` (+ `unplanned` log), moves the row to today+50y
-   *  and appends it to the Board's Open column. Painted optimistically with
-   *  the SAME month clamp the server uses, then merged with the authoritative
-   *  row (the server's real backlog date and status). A failure restores the
-   *  snapshot and banners. The mutation invalidates the stream on settle —
-   *  never awaited, so the rollback cannot race it. */
-  const handleBacklogDrop = async (
-    item: AgendaItemRecord,
-    slot: 'calendar' | 'grip',
-  ): Promise<MoveWriteResult> => {
-    const task = item.task;
-    if (!task || !serverToday) {
-      return { error: 'Cannot move this task to the backlog' };
-    }
-    if (!beginRowAction(item.id, slot)) {
-      return { error: 'Another change to this task is in progress' };
-    }
-    try {
-      const snapshot = readStream();
-      patchStream((current) =>
-        moveItemToBacklog(current, item.id, addMonthsClamp(serverToday, 600)),
-      );
-      setActionError(null);
-      try {
-        const data = await rescheduleAgendaItemMutation.mutateAsync({
-          id: item.id,
-          input: { backlog: true },
-        });
-        mergeRow(data.item.id, () => data.item);
-        setTasksCache((prev) =>
-          withTaskAgendaFromItem(
-            replaceCachedTask(prev, data.item.task),
-            data.item,
-            serverToday,
-          ),
-        );
-        setActionNotice({
-          message: 'Moved to Backlog',
-          itemId: data.item.id,
-          section: 'backlog',
-        });
-        return { item: data.item };
-      } catch (err) {
-        patchStream(() => snapshot);
-        setActionNotice(null);
-        const message = err instanceof Error ? err.message : 'Move failed';
-        setActionError(message);
-        return { error: message };
-      }
-    } finally {
-      endRowAction(item.id);
-    }
-  };
-
-  /** Drop a row into the Planned warehouse (ADR 0010): the Board's
-   *  `POST /api/tasks/:id/move { status: 'PLANNED' }` with **no rank** — the
-   *  plan appends the task to the Planned column server-side and updates only
-   *  the task's status: a dated agenda row keeps its day, an undated row keeps
-   *  its sentinel. (The hovered card's rank would be a same-status reorder of
-   *  that column, not an append.) Painted optimistically with the SAME horizon
-   *  rule the server uses, then merged with the authoritative task, whose
-   *  status and Board rank both land in the shared `['tasks']` cache. A failure
-   *  restores the snapshot and banners; `useMoveTask` invalidates the stream on
-   *  settle — never awaited, so the rollback cannot race it. */
-  const handlePlanDrop = async (item: AgendaItemRecord) => {
-    const task = item.task;
-    if (!task || task.status !== 'OPEN' || !serverToday) return;
-    if (!beginRowAction(item.id, 'grip')) return;
-    try {
-      const snapshot = readStream();
-      patchStream((current) => planOpenItem(current, item.id, serverToday));
-      setActionError(null);
-      try {
-        const data = await moveTaskMutation.mutateAsync({
-          id: task.id,
-          input: { status: 'PLANNED' } satisfies MoveTaskInput,
-        });
-        mergeRow(item.id, (entry) =>
-          entry.task ? { ...entry, task: data.task } : entry,
-        );
-        setTasksCache((prev) => replaceCachedTask(prev, data.task));
-        setActionNotice({
-          message: 'Moved to Planned',
-          itemId: item.id,
-          section: 'planned',
-        });
-      } catch (err) {
-        patchStream(() => snapshot);
-        setActionNotice(null);
-        setActionError(err instanceof Error ? err.message : 'Move failed');
-      }
-    } finally {
-      endRowAction(item.id);
-    }
-  };
-
-  /** Unschedule a dated `PLANNED` row (ADR 0010): `{ unschedule: true }` keeps
-   *  the task `PLANNED`, writes no task log and does NOT re-rank the Planned
-   *  column — only the agenda row travels to the backlog sentinel, appended.
-   *  Painted optimistically with `unscheduleItem`, merged with the
-   *  authoritative row on success; a failure restores the snapshot and
-   *  banners. Occurrences, `OPEN` rows and terminal cards never get here. */
-  const handleUnschedule = async (
-    item: AgendaItemRecord,
-    slot: 'calendar' | 'grip',
-  ): Promise<MoveWriteResult> => {
-    if (!canUnschedule(item, serverToday)) {
-      return { error: 'Cannot unschedule this task' };
-    }
-    if (!beginRowAction(item.id, slot)) {
-      return { error: 'Another change to this task is in progress' };
-    }
-    try {
-      const snapshot = readStream();
-      patchStream((current) =>
-        unscheduleItem(
-          current,
-          item.id,
-          addMonthsClamp(serverToday, 600),
-          serverToday,
-        ),
-      );
-      setActionError(null);
-      try {
-        const data = await rescheduleAgendaItemMutation.mutateAsync({
-          id: item.id,
-          input: { unschedule: true },
-        });
-        mergeRow(data.item.id, () => data.item);
-        setTasksCache((prev) =>
-          withTaskAgendaFromItem(
-            replaceCachedTask(prev, data.item.task),
-            data.item,
-            serverToday,
-          ),
-        );
-        setActionNotice({
-          message: 'Moved to Planned',
-          itemId: data.item.id,
-          section: 'planned',
-        });
-        return { item: data.item };
-      } catch (err) {
-        patchStream(() => snapshot);
-        setActionNotice(null);
-        const message = err instanceof Error ? err.message : 'Move failed';
-        setActionError(message);
-        return { error: message };
-      }
-    } finally {
-      endRowAction(item.id);
-    }
-  };
-
-  /** Reorder one warehouse row onto another row's slot (ADR 0007 for OPEN,
-   *  ADR 0010 for PLANNED): the Board's own
-   *  `POST /api/tasks/:id/move { status, sort_order }`, so Home and the Board
-   *  never disagree on a column's order. The optimistic paint mirrors the
-   *  server's `reorder_in_place` over every task embed that shares that
-   *  column's rank space — the mover takes the sent rank and its peers shift
-   *  one — reorders the stretch where the user dropped it, and rebuilds the
-   *  page's backlog as dated ++ planned ++ open, so a Planned reorder can never
-   *  leave the planned rows after the open ones. A PLANNED reorder also shifts
-   *  the dated `PLANNED` rows (same column, same rank space). The shared
-   *  `['tasks']` cache gets the same peer shift on success, so the Board's
-   *  column follows. A failure restores the snapshot and banners. */
-  const handleWarehouseReorder = async (
-    item: AgendaItemRecord,
-    status: 'OPEN' | 'PLANNED',
-    rows: AgendaItemRecord[],
-    toIndex: number,
-    target: number,
-  ) => {
-    const task = item.task;
-    const fromIndex = rows.findIndex((entry) => entry.id === item.id);
-    if (!task || fromIndex < 0 || toIndex < 0) return;
-    if (!beginRowAction(item.id, 'grip')) return;
-    try {
-      // The new order — dnd-kit's own array move, so the row lands where the
-      // user dropped it.
-      const reordered = arrayMove(rows, fromIndex, toIndex);
-      const order = new Map(reordered.map((entry, index) => [entry.id, index]));
-      const snapshot = readStream();
-      // The task embeds sharing this column's rank space. OPEN reorders only
-      // touch the stretch; a PLANNED reorder is the whole Planned column, so the
-      // dated PLANNED rows (they live in `items` / the dated backlog) shift too.
-      const peerTasks =
-        status === 'PLANNED'
-          ? streamItemsOf(snapshot).flatMap((entry) =>
-              entry.task && entry.task.status === 'PLANNED' ? [entry.task] : [],
-            )
-          : rows.flatMap((entry) => (entry.task ? [entry.task] : []));
-      const shiftedRanks = new Map(
-        applyOpenTaskReorder(peerTasks, task.id, target).map((entry) => [
-          entry.id,
-          entry.sort_order,
-        ]),
-      );
-      /** `entry` with its shifted Board rank, or the same reference when its
-       *  task is not part of this column (or kept its rank). */
-      const withRank = (entry: AgendaItemRecord): AgendaItemRecord => {
-        const rank = entry.task ? shiftedRanks.get(entry.task.id) : null;
-        if (!entry.task || rank == null || rank === entry.task.sort_order) {
-          return entry;
-        }
-        return { ...entry, task: { ...entry.task, sort_order: rank } };
-      };
-      const inDroppedOrder = (entries: AgendaItemRecord[]) =>
-        entries
-          .slice()
-          .sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0))
-          .map(withRank);
-      patchStream((current) => {
-        if (!current) return current;
-        return {
-          ...current,
-          pages: current.pages.map((page) => {
-            const items = page.items.map(withRank);
-            const backlog = page.backlog ?? [];
-            if (!backlog.some((entry) => entry.id === item.id)) {
-              // Only a PLANNED reorder changes rows off the mover's page (the
-              // dated PLANNED ranks); keep the reference when nothing moved.
-              return items.some((entry, index) => entry !== page.items[index])
-                ? { ...page, items }
-                : page;
-            }
-            // Dated rows keep their places ahead of both warehouses; only the
-            // reordered stretch takes the new order. The rebuild preserves rows
-            // that belong to neither warehouse pile (a stale optimistic
-            // `IN_PROGRESS` at the horizon) instead of dropping them.
-            const split = backlogStretchesForRebuild(backlog, serverToday);
-            return {
-              ...page,
-              items,
-              backlog: [
-                ...split.dated.map(withRank),
-                ...(status === 'PLANNED'
-                  ? inDroppedOrder(split.planned)
-                  : split.planned.map(withRank)),
-                ...(status === 'OPEN'
-                  ? inDroppedOrder(split.open)
-                  : split.open.map(withRank)),
-              ],
-            };
-          }),
-        };
-      });
-      setActionError(null);
-      try {
-        const data = await moveTaskMutation.mutateAsync({
-          id: task.id,
-          input: { status, sort_order: target } satisfies MoveTaskInput,
-        });
-        mergeRow(item.id, (entry) =>
-          entry.task ? { ...entry, task: data.task } : entry,
-        );
-        // Patch the shared tasks cache: the same peer shift, then the mover's
-        // authoritative row, so Board/Lists never read a stale column order.
-        setTasksCache((prev) =>
-          replaceCachedTask(
-            applyOpenTaskReorder(prev, data.task.id, data.task.sort_order),
-            data.task,
-          ),
-        );
-      } catch (err) {
-        patchStream(() => snapshot);
-        setActionError(err instanceof Error ? err.message : 'Move failed');
-      }
-    } finally {
-      endRowAction(item.id);
-    }
-  };
-
-  /** "Move all to today" on a past day: the server sweeps the row set
-   *  `POST /api/agenda/days/:date/move-to-today` sweeps, appended to today's
-   *  pile in their original order. Painted optimistically, reverted on
-   *  failure, and re-read on settle (the sweep has server-side side effects a
-   *  local mirror cannot guess). The sweep changes DATES only — an `OPEN` row
-   *  it drags onto today stays `OPEN` (ADR 0007), so `moveStreamItem` keeps
-   *  its default "leave the status alone". */
-  const handleMoveDayToToday = async (day: string) => {
-    const snapshot = readStream();
-    const movable = dayItemsOf(streamItemsOf(snapshot), day).filter(
-      canMoveToToday,
-    );
-    if (movable.length === 0) return;
-    patchStream((current) => {
-      let next = current;
-      let rank = appendRankOnStream(current, serverToday);
-      for (const entry of movable) {
-        next = moveStreamItem(next, entry.id, serverToday, rank);
-        rank += 1;
-      }
-      return next;
-    });
-    setActionError(null);
-    try {
-      await moveDayToToday(day);
-    } catch (err) {
-      patchStream(() => snapshot);
-      setActionError(
-        err instanceof Error ? err.message : 'Could not move the day',
-      );
-    } finally {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.agenda.all });
-    }
-  };
+  const dnd = useAgendaDnd({
+    scrollRef,
+    clearPointerHold,
+    readStream,
+    patchStream,
+    serverToday,
+    streamEnd,
+    beginRowAction,
+    endRowAction,
+    setActionError,
+    setActionNotice,
+  });
 
   // ──────────────────────────────────────────
   // Task verbs (complete / reopen / start / pause)
@@ -1310,6 +375,7 @@ export function HomePage() {
   const updateTaskMutation = useUpdateTask();
   const deleteTaskMutation = useDeleteTask();
   const moveTaskMutation = useMoveTask();
+  const rescheduleAgendaItemMutation = useRescheduleAgendaItem();
 
   /** Task → `/complete` (parks the row under Completed right away, with a
    *  fresh `updated_at` stamp so the dump's newest-first sort jumps it to the
@@ -1771,11 +837,11 @@ export function HomePage() {
     let result: MoveWriteResult = null;
     if (row) {
       if (input.unschedule) {
-        result = await handleUnschedule(row, 'calendar');
+        result = await dnd.handleUnschedule(row, 'calendar');
       } else if (input.backlog) {
-        result = await handleBacklogDrop(row, 'calendar');
+        result = await dnd.handleBacklogDrop(row, 'calendar');
       } else if (input.date) {
-        result = await handleCrossDayMove(row, input.date, 'calendar');
+        result = await dnd.handleCrossDayMove(row, input.date, 'calendar');
       } else {
         return 'Nothing to change';
       }
@@ -1878,15 +944,6 @@ export function HomePage() {
   // Stream scrolling: the history sentinel, anchor landing, Today
   // ──────────────────────────────────────────
 
-  const scrollRef = useRef<HTMLDivElement>(null);
-  // The empty Waiting strip is hit-tested against its live box, clipped to
-  // the stream's own visible box — a sticky header scrolled past either edge
-  // must never accept a drop.
-  const agendaCollision = useCallback(
-    (args: Parameters<typeof agendaCollisionDetection>[0]) =>
-      agendaCollisionDetection(args, scrollRef.current),
-    [],
-  );
   const topSentinelRef = useRef<HTMLDivElement>(null);
   // The top loading row is real height above the day headers; its measured
   // height is added to (or removed from) `scrollTop` when it mounts/unmounts so
@@ -1900,17 +957,6 @@ export function HomePage() {
   // it would leave a value nothing consumes. Cleared on every `scroll` event:
   // see the listener below.
   const expectedScrollTopRef = useRef<number | null>(null);
-  // A press on the stream is a STATE, not an event: a scrollbar drag is one
-  // press and many scrolls, so the hold stays open until a release is seen —
-  // and every path that can miss that release closes it.
-  const pointerHeldRef = useRef(false);
-  /** The ONE closer for the press state: the listener effect binds it to the
-   *  release paths, and a row drag calls it too (dnd-kit's autoScroll writes
-   *  `scrollTop` outside our compensation effects, so a drag must never keep
-   *  the hold open). */
-  const clearPointerHold = useCallback(() => {
-    pointerHeldRef.current = false;
-  }, []);
   // Last known intersection of the top sentinel — the observer only fires on
   // CHANGES, so a moored sentinel needs this to be re-checked after every
   // fetch settles (see `maybeFetchMore`).
@@ -2433,18 +1479,6 @@ export function HomePage() {
     (historyEnabled && !history.data && history.isError);
   const pageFetchError = historyFetchError || (hasPages && !!loadError);
 
-  // Drag sensors: a vertical list with a dedicated grip means a short move
-  // activates — Mouse 8px + Touch 8px, still NO 250ms hold (a long-press
-  // would fight the stream's own scroll gesture). PointerSensor is gone:
-  // Chrome DevTools device mode and many phones speak touch events, not
-  // pointer. The listeners live only on the grip, so row taps never reach a
-  // sensor. `autoScroll` is what lets a drag walk the days inside the
-  // stream's scroll container.
-  const sensors = useSensors(
-    useSensor(MouseSensor, { activationConstraint: { distance: 8 } }),
-    useSensor(TouchSensor, { activationConstraint: { distance: 8 } }),
-  );
-
   const modalStreamRow = taskModal
     ? [...items, ...backlogItems].find(
         (entry) => entry.kind === 'task' && entry.task?.id === taskModal.id,
@@ -2466,9 +1500,9 @@ export function HomePage() {
 
   const handlers: AgendaRowHandlers = {
     onReschedule: (entry, date) =>
-      void handleCrossDayMove(entry, date, 'calendar'),
-    onMoveToBacklog: (entry) => void handleBacklogDrop(entry, 'calendar'),
-    onUnschedule: (entry) => void handleUnschedule(entry, 'calendar'),
+      void dnd.handleCrossDayMove(entry, date, 'calendar'),
+    onMoveToBacklog: (entry) => void dnd.handleBacklogDrop(entry, 'calendar'),
+    onUnschedule: (entry) => void dnd.handleUnschedule(entry, 'calendar'),
     onCompleteTask: (entry) => void handleCompleteTask(entry),
     onStartTask: (entry) => void handleStartTask(entry),
     onPauseTask: (entry) => void handlePauseTask(entry),
@@ -2636,24 +1670,7 @@ export function HomePage() {
                     aria-hidden
                     className="h-1 w-full"
                   />
-                  <DndContext
-                    sensors={sensors}
-                    collisionDetection={agendaCollision}
-                    autoScroll
-                    onDragStart={(event) => {
-                      // A row drag starts with a press on the container, and
-                      // dnd-kit's autoScroll writes `scrollTop` outside our two
-                      // compensation effects: the hold must not survive into it.
-                      clearPointerHold();
-                      setActiveDrag(
-                        streamItemsOf(readStream()).find(
-                          (entry) => entry.id === event.active.id,
-                        ) ?? null,
-                      );
-                    }}
-                    onDragEnd={handleDragEnd}
-                    onDragCancel={() => setActiveDrag(null)}
-                  >
+                  <AgendaDndProvider {...dnd.providerProps}>
                     {visibleDays.map((day) => (
                       <AgendaDay
                         key={day}
@@ -2663,9 +1680,9 @@ export function HomePage() {
                         handlers={handlers}
                         loadingHistory={isLoadingOlderHistory}
                         highlightedItemId={flashItemId}
-                        dragging={activeDrag?.kind === 'task'}
+                        dragging={dnd.activeDrag?.item.kind === 'task'}
                         onMoveDayToToday={(target) =>
-                          void handleMoveDayToToday(target)
+                          void dnd.handleMoveDayToToday(target)
                         }
                       />
                     ))}
@@ -2689,22 +1706,7 @@ export function HomePage() {
                       handlers={handlers}
                       highlightedItemId={flashItemId}
                     />
-
-                    {/* Floating title chip while dragging — the source row
-                        stays in place, dimmed (opacity-40 on its wrapper) */}
-                    <DragOverlay>
-                      {activeDrag && (
-                        <div className="cursor-grabbing rounded-lg border border-border bg-background px-3 py-2 shadow-xl ring-1 ring-border/60">
-                          <span className="text-sm font-medium text-foreground">
-                            {activeDrag.kind === 'occurrence' &&
-                            activeDrag.occurrence
-                              ? activeDrag.occurrence.resolved_title
-                              : (activeDrag.task?.display_title ?? '')}
-                          </span>
-                        </div>
-                      )}
-                    </DragOverlay>
-                  </DndContext>
+                  </AgendaDndProvider>
                 </>
               )}
             </div>
@@ -2821,12 +1823,4 @@ export function HomePage() {
       </Dialog>
     </div>
   );
-}
-
-/** Every loaded row of one civil day, in stream order. */
-function dayItemsOf(
-  items: AgendaItemRecord[],
-  day: string,
-): AgendaItemRecord[] {
-  return items.filter((entry) => entry.local_date === day);
 }
