@@ -41,6 +41,7 @@ export function installDom(): void {
   assign('Text', window.Text);
   assign('MutationObserver', window.MutationObserver);
   assign('Event', window.Event);
+  assign('EventTarget', window.EventTarget);
   assign('CustomEvent', window.CustomEvent);
   assign('MouseEvent', window.MouseEvent);
   assign('KeyboardEvent', window.KeyboardEvent);
