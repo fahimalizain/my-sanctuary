@@ -104,7 +104,11 @@ export function rollbackAgendaPages(
       continue;
     }
     if (!now) continue;
-    if (!forceIds?.has(entry.id) && now.item !== entry.after.item) continue;
+    if (forceIds?.has(entry.id)) {
+      if (now.item.local_date !== entry.after.item.local_date) continue;
+    } else if (now.item !== entry.after.item) {
+      continue;
+    }
     const expectedPage = change.after.pages[entry.after.pageIndex];
     if (
       now.list !== entry.after.list ||

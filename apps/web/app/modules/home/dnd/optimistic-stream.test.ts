@@ -177,3 +177,50 @@ test('optimistic restorePartial: reverts the merged mover to its source date wit
   assert.equal(a?.task, freshTask);
   assert.equal(c?.sort_order, 0);
 });
+
+test('optimistic restorePartial: does not revert a mover that moved elsewhere', () => {
+  const moved = taskItem('a', '2026-08-23', 0);
+  const peer = taskItem('b', '2026-08-23', 1);
+  const target = taskItem('c', '2026-08-24', 0);
+  const before = pages([moved, peer, target]);
+  const movedAfter = { ...moved, local_date: '2026-08-24', sort_order: 0 };
+  const targetAfter = { ...target, sort_order: 1 };
+  const after = pages([peer, targetAfter, movedAfter]);
+  const change = diffAgendaPages(before, after);
+  const freshTask = { ...movedAfter.task!, status: 'WAITING' as const };
+  const elsewhere = pages([
+    peer,
+    targetAfter,
+    { ...movedAfter, local_date: '2026-08-25', task: freshTask },
+  ]);
+  const restored = restorePartialAgendaPages(
+    elsewhere,
+    change,
+    'a',
+    freshTask,
+    'on-today',
+    '2026-08-23',
+  );
+  assert.ok(restored);
+  const a = restored.pages[0].items.find((entry) => entry.id === 'a');
+  assert.equal(a?.local_date, '2026-08-25');
+
+  const inBacklog = pages(
+    [peer, targetAfter],
+    [{ ...movedAfter, task: freshTask }],
+  );
+  const restoredBacklog = restorePartialAgendaPages(
+    inBacklog,
+    change,
+    'a',
+    freshTask,
+    'as-is',
+    '2026-08-23',
+  );
+  assert.ok(restoredBacklog);
+  const backlogCopy = restoredBacklog.pages[0].backlog.find(
+    (entry) => entry.id === 'a',
+  );
+  assert.ok(backlogCopy, 'a mover that moved to another list is not reverted');
+  assert.equal(backlogCopy?.local_date, '2026-08-24');
+});

@@ -67,6 +67,19 @@ export function AgendaDndProvider({
     }),
   );
   const rawTargetRef = useRef<string | null>(null);
+  const dragStartScrollTopRef = useRef<number | null>(null);
+
+  const dragPointer = (event: DragMoveEvent | DragEndEvent): Point | null => {
+    const point = dragPointerPoint(event.activatorEvent, event.delta);
+    if (!point) return null;
+    const scroller = scrollRef.current;
+    const startScrollTop = dragStartScrollTopRef.current;
+    if (!scroller || startScrollTop === null) return point;
+    return {
+      x: point.x,
+      y: point.y - (scroller.scrollTop - startScrollTop),
+    };
+  };
 
   const collisionDetection = useCallback<CollisionDetection>(
     (args) => {
@@ -91,22 +104,22 @@ export function AgendaDndProvider({
       accessibility={ACCESSIBILITY}
       onDragStart={(event: DragStartEvent) => {
         rawTargetRef.current = null;
+        dragStartScrollTopRef.current = scrollRef.current?.scrollTop ?? null;
         onDragStart(event);
       }}
       onDragMove={(event: DragMoveEvent) => {
-        onDragMove(event, dragPointerPoint(event.activatorEvent, event.delta));
+        onDragMove(event, dragPointer(event));
       }}
       onDragEnd={(event: DragEndEvent) => {
         const rawTarget = rawTargetRef.current;
+        const pointer = dragPointer(event);
         rawTargetRef.current = null;
-        onDragEnd(
-          event,
-          rawTarget,
-          dragPointerPoint(event.activatorEvent, event.delta),
-        );
+        dragStartScrollTopRef.current = null;
+        onDragEnd(event, rawTarget, pointer);
       }}
       onDragCancel={(event: DragCancelEvent) => {
         rawTargetRef.current = null;
+        dragStartScrollTopRef.current = null;
         onDragCancel(event);
       }}
     >

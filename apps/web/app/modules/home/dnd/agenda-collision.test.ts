@@ -240,6 +240,38 @@ test('agenda collision: a day header droppable targets its day', () => {
   );
 });
 
+test('agenda collision: day header uses its live rect, not a stale measured rect', () => {
+  const makeArgs = (liveHeaderTop: number, staleHeaderTop: number) => {
+    const containers = [
+      droppable(
+        'day-header-2026-08-23',
+        { kind: 'day-header', day: '2026-08-23' },
+        rect(0, liveHeaderTop, 100, 30),
+      ),
+      droppable(
+        'day-a',
+        { kind: 'day', day: '2026-08-23' },
+        rect(0, 40, 100, 100),
+      ),
+      droppable('r1', { kind: 'row', day: '2026-08-23' }, rect(0, 45, 100, 20)),
+    ];
+    const args = collisionArgs(containers, { x: 50, y: 20 });
+    args.droppableRects = new Map([
+      ['day-a', rect(0, 40, 100, 100)],
+      ['day-header-2026-08-23', rect(0, staleHeaderTop, 100, 30)],
+      ['r1', rect(0, 45, 100, 20)],
+    ]) as unknown as CollisionArgs['droppableRects'];
+    return args;
+  };
+  // Live header is stuck at the top; the measured rect was shifted down.
+  assert.equal(
+    agendaPointerTarget(makeArgs(10, 180), STREAM)?.toString(),
+    'day-a',
+  );
+  // Stale measured rect says top, but the live header has scrolled away.
+  assert.equal(agendaPointerTarget(makeArgs(180, 10), STREAM) ?? null, null);
+});
+
 test('agenda collision: canDropOn filters rejected targets', () => {
   const containers = [
     droppable('planned', { kind: 'warehouse' }, rect(0, 40, 100, 20)),

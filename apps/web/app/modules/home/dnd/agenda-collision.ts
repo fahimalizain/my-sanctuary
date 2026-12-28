@@ -131,6 +131,16 @@ function rectOverlapVertically(a: RectLike, b: RectLike): boolean {
   return aBottom >= b.top && a.top <= bBottom;
 }
 
+function rectsOverlap(a: RectLike, b: RectLike): boolean {
+  const aRight = a.right ?? a.left + (a.width ?? 0);
+  const aBottom = a.bottom ?? a.top + (a.height ?? 0);
+  const bRight = b.right ?? b.left + (b.width ?? 0);
+  const bBottom = b.bottom ?? b.top + (b.height ?? 0);
+  return (
+    a.left <= bRight && aRight >= b.left && a.top <= bBottom && aBottom >= b.top
+  );
+}
+
 function nearestRowForDay(
   day: string,
   dayRect: RectLike,
@@ -171,10 +181,10 @@ export function agendaPointerTarget(
     if (rest.length === 0) return null;
     return closestCenter({ ...args, droppableContainers: rest })[0]?.id ?? null;
   }
-  if (streamScroller) {
-    const scrollerRect = streamScroller.getBoundingClientRect();
-    if (!rectContainsPoint(point, scrollerRect)) return null;
-  }
+  const scrollerRect = streamScroller
+    ? streamScroller.getBoundingClientRect()
+    : null;
+  if (scrollerRect && !rectContainsPoint(point, scrollerRect)) return null;
 
   const containers = args.droppableContainers;
   const rows = containers.filter(isRowTarget);
@@ -192,8 +202,9 @@ export function agendaPointerTarget(
   }
 
   const dayHeaderHit = dayHeaders.find((container) => {
-    const rect = measuredRect(container, args);
-    return !!rect && rectContainsPoint(point, rect);
+    const rect = liveContainerRect(container, args);
+    if (!rect || !rectContainsPoint(point, rect)) return false;
+    return !scrollerRect || rectsOverlap(rect, scrollerRect);
   });
   if (dayHeaderHit) {
     const dayKey = dayOfContainer(dayHeaderHit);

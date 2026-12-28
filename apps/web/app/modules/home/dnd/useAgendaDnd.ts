@@ -9,13 +9,10 @@ import type { RefObject } from 'react';
 import type { AgendaPages } from '../../../queries/agenda';
 import type { AgendaItemRecord } from '../../../types';
 import {
-  BACKLOG_DROPPABLE_ID,
   DAY_ID_PREFIX,
   isAgendaDropContainerId,
-  PLANNED_DROPPABLE_ID,
   resolveAgendaDrop,
   streamItemsOf,
-  WAITING_DAY_ID_PREFIX,
   type AgendaDropDecision,
 } from '../agenda-helpers';
 import { placementAtPoint } from './drop-placement';
@@ -57,26 +54,6 @@ function buildDragSnapshot(data: AgendaPages | undefined): DragStreamSnapshot {
     (data?.pages ?? []).flatMap((page) => page.items.map((entry) => entry.id)),
   );
   return { data, items, streamItemIds, byId };
-}
-
-function candidateTargetIds(
-  snapshot: DragStreamSnapshot,
-  today: string,
-): string[] {
-  const ids = new Set<string>();
-  const dates = new Set<string>();
-  for (const item of snapshot.items) {
-    ids.add(item.id);
-    dates.add(item.local_date);
-  }
-  if (today) dates.add(today);
-  for (const date of dates) {
-    ids.add(`${DAY_ID_PREFIX}${date}`);
-    ids.add(`${WAITING_DAY_ID_PREFIX}${date}`);
-  }
-  ids.add(PLANNED_DROPPABLE_ID);
-  ids.add(BACKLOG_DROPPABLE_ID);
-  return [...ids];
 }
 
 function decisionKey(overId: string, placement: 'before' | 'after'): string {
@@ -135,37 +112,18 @@ export function useAgendaDnd({
 
   const installDragSnapshot = (
     data: AgendaPages | undefined,
-    draggedId: string,
-    fallbackItem: AgendaItemRecord,
   ): DragStreamSnapshot => {
     const snapshot = buildDragSnapshot(data);
     dragSnapshotRef.current = snapshot;
-    const cache = new Map<string, AgendaDropDecision>();
-    for (const id of candidateTargetIds(snapshot, serverToday)) {
-      cache.set(
-        decisionKey(id, 'before'),
-        resolveFromSnapshot(
-          snapshot,
-          draggedId,
-          fallbackItem,
-          id,
-          serverToday,
-          'before',
-        ),
-      );
-    }
-    decisionCacheRef.current = cache;
+    decisionCacheRef.current = new Map();
     return snapshot;
   };
 
-  const refreshDragSnapshot = (
-    draggedId: string,
-    fallbackItem: AgendaItemRecord,
-  ): DragStreamSnapshot => {
+  const refreshDragSnapshot = (): DragStreamSnapshot => {
     const dataNow = readStream();
     const cached = dragSnapshotRef.current;
     if (cached && sameStreamPages(cached.data, dataNow)) return cached;
-    return installDragSnapshot(dataNow, draggedId, fallbackItem);
+    return installDragSnapshot(dataNow);
   };
 
   const decisionFor = (
@@ -195,33 +153,22 @@ export function useAgendaDnd({
       const active = activeDragRef.current;
       if (!active) return false;
       if (overId === active.item.id) return true;
-      const snapshot = dragSnapshotRef.current;
-      if (!snapshot) return false;
-      const cached = decisionCacheRef.current.get(
-        decisionKey(overId, 'before'),
-      );
-      if (cached) return cached.kind !== 'rejected';
+      const snapshot = refreshDragSnapshot();
       const dragged = snapshot.byId.get(active.item.id) ?? active.item;
       return (
-        resolveFromSnapshot(
-          snapshot,
-          active.item.id,
-          dragged,
-          overId,
-          serverToday,
-          'before',
-        ).kind !== 'rejected'
+        decisionFor(snapshot, active.item.id, dragged, overId, 'before')
+          .kind !== 'rejected'
       );
     },
-    [serverToday],
+    [readStream, serverToday],
   );
 
   const handleDragStart = (event: DragStartEvent) => {
     clearPointerHold();
     dropHintStore.clear();
     const dataNow = readStream();
-    const snapshot = buildDragSnapshot(dataNow);
     const draggedId = String(event.active.id);
+    const snapshot = installDragSnapshot(dataNow);
     const dragged = snapshot.byId.get(draggedId);
     if (!dragged) {
       clearDragSnapshot();
@@ -232,7 +179,6 @@ export function useAgendaDnd({
     const rect = event.active.rect.current.initial ?? liveRowRect(draggedId);
     const grabOffset =
       pointer && rect ? grabOffsetInRect(pointer, rect) : { x: 0, y: 0 };
-    installDragSnapshot(dataNow, draggedId, dragged);
     updateActiveDrag({ item: dragged, grabOffset });
   };
 
@@ -247,7 +193,7 @@ export function useAgendaDnd({
       dropHintStore.clear();
       return;
     }
-    const snapshot = refreshDragSnapshot(active.item.id, active.item);
+    const snapshot = refreshDragSnapshot();
     const dragged = snapshot.byId.get(active.item.id) ?? active.item;
     const overItem = snapshot.byId.get(overId) ?? null;
     const rect = overItem ? (liveRowRect(overId) ?? event.over.rect) : null;
@@ -295,9 +241,7 @@ export function useAgendaDnd({
     const snapshot =
       cachedSnapshot && sameStreamPages(cachedSnapshot.data, dataNow)
         ? cachedSnapshot
-        : active
-          ? installDragSnapshot(dataNow, activeId, active.item)
-          : buildDragSnapshot(dataNow);
+        : installDragSnapshot(dataNow);
     const dragged = snapshot.byId.get(activeId);
     updateActiveDrag(null);
     dropHintStore.clear();
