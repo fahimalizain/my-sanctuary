@@ -13,7 +13,7 @@ import {
   type DragStartEvent,
 } from '@dnd-kit/core';
 import { AGENDA_DND_ANNOUNCEMENTS } from './announcements';
-import { agendaPointerTarget } from './agenda-collision';
+import { agendaCollisionDetection } from './agenda-collision';
 import { AgendaDndUiProvider } from './AgendaDndUiContext';
 import {
   AGENDA_AUTO_SCROLL,
@@ -23,7 +23,7 @@ import {
 } from './constants';
 import type { DropHintStore } from './drop-hint';
 import { DragOverlayChip } from './DragOverlayChip';
-import { dragPointerPoint, eventClientPoint, type Point } from './pointer';
+import { dragPointerPoint, type Point } from './pointer';
 import type { AgendaDragState } from './types';
 
 const ACCESSIBILITY = { announcements: AGENDA_DND_ANNOUNCEMENTS };
@@ -66,25 +66,22 @@ export function AgendaDndProvider({
       },
     }),
   );
-  const pointerRef = useRef<Point | null>(null);
   const rawTargetRef = useRef<string | null>(null);
 
   const collisionDetection = useCallback<CollisionDetection>(
     (args) => {
-      if (args.pointerCoordinates) {
-        pointerRef.current = { ...args.pointerCoordinates };
-      }
-      const target = agendaPointerTarget(args, scrollRef.current);
-      rawTargetRef.current = target === null ? null : String(target);
-      if (target === null) return [];
-      if (!canDropOn(String(target))) return [];
-      return [{ id: target }];
+      rawTargetRef.current = null;
+      return agendaCollisionDetection(args, {
+        streamScroller: scrollRef.current,
+        canDropOn: (overId) => {
+          // Kept during collision render for the rejected-drop reason path.
+          rawTargetRef.current = overId;
+          return canDropOn(overId);
+        },
+      });
     },
     [canDropOn, scrollRef],
   );
-
-  const currentPointer = (event: DragMoveEvent | DragEndEvent): Point | null =>
-    pointerRef.current ?? dragPointerPoint(event.activatorEvent, event.delta);
 
   return (
     <DndContext
@@ -93,22 +90,22 @@ export function AgendaDndProvider({
       autoScroll={AGENDA_AUTO_SCROLL}
       accessibility={ACCESSIBILITY}
       onDragStart={(event: DragStartEvent) => {
-        pointerRef.current = eventClientPoint(event.activatorEvent);
         rawTargetRef.current = null;
         onDragStart(event);
       }}
       onDragMove={(event: DragMoveEvent) => {
-        onDragMove(event, currentPointer(event));
+        onDragMove(event, dragPointerPoint(event.activatorEvent, event.delta));
       }}
       onDragEnd={(event: DragEndEvent) => {
         const rawTarget = rawTargetRef.current;
-        const pointer = currentPointer(event);
-        pointerRef.current = null;
         rawTargetRef.current = null;
-        onDragEnd(event, rawTarget, pointer);
+        onDragEnd(
+          event,
+          rawTarget,
+          dragPointerPoint(event.activatorEvent, event.delta),
+        );
       }}
       onDragCancel={(event: DragCancelEvent) => {
-        pointerRef.current = null;
         rawTargetRef.current = null;
         onDragCancel(event);
       }}

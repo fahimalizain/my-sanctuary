@@ -1,8 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AgendaPages } from '../../../queries/agenda';
-import type { AgendaItemRecord } from '../../../types';
-import { diffAgendaPages, rollbackAgendaPages } from './optimistic-stream';
+import type { AgendaItemRecord, TaskRecord } from '../../../types';
+import {
+  diffAgendaPages,
+  restorePartialAgendaPages,
+  rollbackAgendaPages,
+} from './optimistic-stream';
 
 function item(
   id: string,
@@ -119,4 +123,57 @@ test('optimistic rollback: cross-day move returns the row to its source page', (
   assert.equal(c?.sort_order, 0);
   assert.equal(restored[0].id, 'a');
   assert.equal(restored[1].id, 'c');
+});
+
+function taskItem(
+  id: string,
+  localDate: string,
+  sortOrder: number,
+  status: TaskRecord['status'] = 'PLANNED',
+): AgendaItemRecord {
+  return {
+    id,
+    user_id: 'u',
+    local_date: localDate,
+    kind: 'task',
+    ref_id: `task-${id}`,
+    sort_order: sortOrder,
+    task: {
+      id: `task-${id}`,
+      title: id,
+      display_title: id,
+      status,
+      sort_order: sortOrder,
+    } as unknown as TaskRecord,
+    occurrence: null,
+  };
+}
+
+test('optimistic restorePartial: reverts the merged mover to its source date with the new task', () => {
+  const moved = taskItem('a', '2026-08-23', 0);
+  const peer = taskItem('b', '2026-08-23', 1);
+  const target = taskItem('c', '2026-08-24', 0);
+  const before = pages([moved, peer, target]);
+  const movedAfter = { ...moved, local_date: '2026-08-24', sort_order: 0 };
+  const targetAfter = { ...target, sort_order: 1 };
+  const after = pages([peer, targetAfter, movedAfter]);
+  const change = diffAgendaPages(before, after);
+  const freshTask = { ...movedAfter.task!, status: 'WAITING' as const };
+  const mergedMover = { ...movedAfter, task: freshTask };
+  const current = pages([peer, targetAfter, mergedMover]);
+  const restored = restorePartialAgendaPages(
+    current,
+    change,
+    'a',
+    freshTask,
+    'on-today',
+    '2026-08-23',
+  );
+  assert.ok(restored);
+  const items = restored.pages[0].items;
+  const a = items.find((entry) => entry.id === 'a');
+  const c = items.find((entry) => entry.id === 'c');
+  assert.equal(a?.local_date, '2026-08-23');
+  assert.equal(a?.task, freshTask);
+  assert.equal(c?.sort_order, 0);
 });

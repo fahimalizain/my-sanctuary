@@ -1,10 +1,11 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
-import type { DropHint, DropHintStore } from './drop-hint';
+import type { DropHintStore } from './drop-hint';
 
 const AgendaDndUiContext = createContext<DropHintStore | null>(null);
 
@@ -23,28 +24,34 @@ export function AgendaDndUiProvider({
 }
 
 const noopSubscribe = () => () => {};
-const nullSnapshot = () => null;
 
-export function useDropHintStore(): DropHintStore | null {
+function useDropHintStore(): DropHintStore | null {
   return useContext(AgendaDndUiContext);
 }
 
-export function useDropHint(): DropHint | null {
+export function useRowDropHint(itemId: string): 'before' | 'after' | null {
   const store = useDropHintStore();
+  const getSnapshot = useCallback((): 'before' | 'after' | null => {
+    const hint = store?.getSnapshot() ?? null;
+    if (!hint || hint.targetId !== itemId) return null;
+    return hint.placement === 'end' ? null : hint.placement;
+  }, [store, itemId]);
   return useSyncExternalStore(
     store ? store.subscribe : noopSubscribe,
-    store ? store.getSnapshot : nullSnapshot,
-    store ? store.getSnapshot : nullSnapshot,
+    getSnapshot,
+    getSnapshot,
   );
 }
 
-export function useRowDropHint(itemId: string): 'before' | 'after' | null {
-  const hint = useDropHint();
-  if (!hint || hint.targetId !== itemId) return null;
-  return hint.placement === 'end' ? null : hint.placement;
-}
-
 export function useDayDropHintEnd(dayElementId: string): boolean {
-  const hint = useDropHint();
-  return hint?.targetId === dayElementId && hint.placement === 'end';
+  const store = useDropHintStore();
+  const getSnapshot = useCallback((): boolean => {
+    const hint = store?.getSnapshot() ?? null;
+    return hint?.targetId === dayElementId && hint.placement === 'end';
+  }, [store, dayElementId]);
+  return useSyncExternalStore(
+    store ? store.subscribe : noopSubscribe,
+    getSnapshot,
+    getSnapshot,
+  );
 }

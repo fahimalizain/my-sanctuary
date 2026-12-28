@@ -11,7 +11,6 @@ import {
   agendaDateLabel,
   agendaShortDateLabel,
   isInDatedBacklog,
-  placeUndatedTaskOnToday,
   replaceCachedTask,
   runAgendaWriteFlow,
   streamItemsOf,
@@ -22,6 +21,7 @@ import type { ActionNotice, RowBusySlot } from '../../agenda-row-contract';
 import type { MoveWriteResult } from '../move-result';
 import {
   diffAgendaPages,
+  restorePartialAgendaPages,
   rollbackAgendaPages,
   type OptimisticStreamChange,
 } from '../optimistic-stream';
@@ -111,15 +111,16 @@ export function useOptimisticAgendaWrite({
     task: NonNullable<AgendaItemRecord['task']>,
     mode: 'on-today' | 'as-is',
   ) => {
-    patchStream((current) => {
-      const rolled = rollbackAgendaPages(current, change);
-      if (!rolled) return rolled;
-      const withTask = (entry: AgendaItemRecord): AgendaItemRecord =>
-        entry.task ? { ...entry, task } : entry;
-      return mode === 'on-today'
-        ? placeUndatedTaskOnToday(rolled, itemId, serverToday, withTask)
-        : updateStreamItem(rolled, itemId, withTask);
-    });
+    patchStream((current) =>
+      restorePartialAgendaPages(
+        current,
+        change,
+        itemId,
+        task,
+        mode,
+        serverToday,
+      ),
+    );
   };
 
   const showMoveNotice = (moved: AgendaItemRecord) => {

@@ -210,16 +210,18 @@ test('agenda collision: a day pile gap/top padding resolves to the nearest row',
   assert.equal(target(120), 'r2');
 });
 
-test('agenda collision: a day header still targets the day', () => {
-  const headerRect = rect(0, 0, 100, 30);
-  const dayNode = {
-    getBoundingClientRect: () => rect(0, 30, 100, 100),
-    closest: () => ({
-      querySelector: () => ({ getBoundingClientRect: () => headerRect }),
-    }),
-  };
+test('agenda collision: a day header droppable targets its day', () => {
   const containers = [
-    droppable('day-a', { kind: 'day', day: '2026-08-23' }, undefined, dayNode),
+    droppable(
+      'day-header-2026-08-23',
+      { kind: 'day-header', day: '2026-08-23' },
+      rect(0, 0, 100, 30),
+    ),
+    droppable(
+      'day-a',
+      { kind: 'day', day: '2026-08-23' },
+      rect(0, 30, 100, 100),
+    ),
     droppable('r1', { kind: 'row', day: '2026-08-23' }, rect(0, 40, 100, 20)),
   ];
   assert.equal(
@@ -228,6 +230,13 @@ test('agenda collision: a day header still targets the day', () => {
       STREAM,
     )?.toString(),
     'day-a',
+  );
+  assert.equal(
+    agendaPointerTarget(
+      collisionArgs(containers, { x: 50, y: 50 }),
+      STREAM,
+    )?.toString(),
+    'r1',
   );
 });
 

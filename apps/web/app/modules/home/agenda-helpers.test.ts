@@ -3170,7 +3170,7 @@ test('resolveAgendaDrop: a waiting row leaving its section becomes PLANNED', () 
   };
   assert.deepEqual(
     resolveAgendaDrop({ ...base, overId: `${DAY_ID_PREFIX}${TODAY}` }),
-    { kind: 'waitingToDate', date: TODAY },
+    { kind: 'waitingToDate', date: TODAY, sortOrder: 6 },
   );
   assert.deepEqual(
     resolveAgendaDrop({
@@ -3182,6 +3182,34 @@ test('resolveAgendaDrop: a waiting row leaving its section becomes PLANNED', () 
   assert.deepEqual(
     resolveAgendaDrop({ ...base, overId: normal.id, overItem: normal }),
     { kind: 'waitingToDate', date: TODAY, sortOrder: 2 },
+  );
+});
+
+test('resolveAgendaDrop: a same-day waiting row after the last row appends explicitly', () => {
+  const waiting = taskItemAt('w', 'WAITING', TODAY, 0);
+  const normal = taskItemAt('n', 'OPEN', TODAY, 2);
+  const base = {
+    dragged: waiting,
+    items: [waiting, normal],
+    streamItemIds: streamIds(waiting, normal),
+    today: TODAY,
+  };
+  assert.deepEqual(
+    resolveAgendaDrop({
+      ...base,
+      overId: normal.id,
+      overItem: normal,
+      placement: 'after',
+    }),
+    { kind: 'waitingToDate', date: TODAY, sortOrder: 3 },
+  );
+  assert.deepEqual(
+    resolveAgendaDrop({
+      ...base,
+      overId: `${DAY_ID_PREFIX}${TODAY}`,
+      overItem: null,
+    }),
+    { kind: 'waitingToDate', date: TODAY, sortOrder: 3 },
   );
 });
 

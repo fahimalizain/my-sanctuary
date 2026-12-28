@@ -1,5 +1,6 @@
 import type { AgendaPages } from '../../../queries/agenda';
 import type { AgendaItemRecord } from '../../../types';
+import { placeUndatedTaskOnToday, updateStreamItem } from '../agenda-helpers';
 
 type ListKind = 'items' | 'backlog';
 
@@ -91,6 +92,7 @@ function samePage(
 export function rollbackAgendaPages(
   current: AgendaPages | undefined,
   change: OptimisticStreamChange,
+  forceIds?: ReadonlySet<string>,
 ): AgendaPages | undefined {
   if (!current) return current;
   const currentIndex = indexPages(current);
@@ -101,7 +103,8 @@ export function rollbackAgendaPages(
       if (!now) reverts.push(entry);
       continue;
     }
-    if (!now || now.item !== entry.after.item) continue;
+    if (!now) continue;
+    if (!forceIds?.has(entry.id) && now.item !== entry.after.item) continue;
     const expectedPage = change.after.pages[entry.after.pageIndex];
     if (
       now.list !== entry.after.list ||
@@ -188,4 +191,22 @@ export function rollbackAgendaPages(
   }
 
   return { ...current, pages: workingPages };
+}
+
+export function restorePartialAgendaPages(
+  current: AgendaPages | undefined,
+  change: OptimisticStreamChange,
+  itemId: string,
+  task: NonNullable<AgendaItemRecord['task']>,
+  mode: 'on-today' | 'as-is',
+  today: string,
+): AgendaPages | undefined {
+  if (!current) return current;
+  const rolled = rollbackAgendaPages(current, change, new Set([itemId]));
+  if (!rolled) return rolled;
+  const withTask = (entry: AgendaItemRecord): AgendaItemRecord =>
+    entry.task ? { ...entry, task } : entry;
+  return mode === 'on-today'
+    ? placeUndatedTaskOnToday(rolled, itemId, today, withTask)
+    : updateStreamItem(rolled, itemId, withTask);
 }

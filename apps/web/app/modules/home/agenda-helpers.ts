@@ -1569,6 +1569,10 @@ export function resolveAgendaDrop({
       .living;
   const waitingRowsOf = (date: string) =>
     splitWaitingRows(livingOf(date)).waiting;
+  const appendRankOnDay = (date: string) =>
+    items
+      .filter((entry) => entry.local_date === date)
+      .reduce((rank, entry) => Math.max(rank, entry.sort_order + 1), 0);
   const stream = (id: string) => streamItemIds.has(id);
   const draggedIsWaitingInSection =
     dragged.task?.status === 'WAITING' && stream(dragged.id);
@@ -1774,7 +1778,9 @@ export function resolveAgendaDrop({
       return { kind: 'rejected', reason: 'Cannot move to a past date' };
     }
     if (dragged.task?.status === 'WAITING') {
-      return { kind: 'waitingToDate', date: day };
+      return day === dragged.local_date
+        ? { kind: 'waitingToDate', date: day, sortOrder: appendRankOnDay(day) }
+        : { kind: 'waitingToDate', date: day };
     }
     if (day === dragged.local_date) {
       const sortable = sortableSameDay();
@@ -1810,14 +1816,18 @@ export function resolveAgendaDrop({
     if (overItem.local_date < today) {
       return { kind: 'rejected', reason: 'Cannot move to a past date' };
     }
+    const sortOrder = crossDaySortOrder(
+      livingOf(overItem.local_date),
+      overId,
+      placement,
+    );
     return {
       kind: 'waitingToDate',
       date: overItem.local_date,
-      sortOrder: crossDaySortOrder(
-        livingOf(overItem.local_date),
-        overId,
-        placement,
-      ),
+      sortOrder:
+        sortOrder === undefined && overItem.local_date === dragged.local_date
+          ? appendRankOnDay(overItem.local_date)
+          : sortOrder,
     };
   }
   if (overItem.local_date === dragged.local_date) {

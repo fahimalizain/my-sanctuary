@@ -106,6 +106,11 @@ export function AgendaDay({
     // a drop.
     disabled: isPast,
   });
+  const { setNodeRef: setHeaderNodeRef } = useDroppable({
+    id: `day-header-${day}`,
+    data: { kind: 'day-header', day, label: agendaDateLabel(day, serverToday) },
+    disabled: isPast,
+  });
   const { setNodeRef: setWaitingNodeRef, isOver: waitingIsOver } = useDroppable(
     {
       id: waitingDayElementId(day),
@@ -130,6 +135,7 @@ export function AgendaDay({
   return (
     <section id={dayElementId(day)}>
       <header
+        ref={setHeaderNodeRef}
         className={
           empty
             ? `sticky ${stickyTop} z-10 flex items-center gap-2 border-b border-border/50 bg-cream/95 px-1 py-1.5 backdrop-blur`

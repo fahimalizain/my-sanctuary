@@ -47,8 +47,13 @@ function isWarehouseTarget(container: DroppableContainer): boolean {
   return dataOf(container)?.kind === 'warehouse';
 }
 
+function isDayHeaderTarget(container: DroppableContainer): boolean {
+  return dataOf(container)?.kind === 'day-header';
+}
+
 function isDayTarget(container: DroppableContainer): boolean {
   const data = dataOf(container);
+  if (data?.kind === 'day-header') return false;
   return (
     data?.kind === 'day' || idString(container.id).startsWith(DAY_ID_PREFIX)
   );
@@ -61,7 +66,7 @@ function dayOfContainer(container: DroppableContainer): string | null {
   return id.startsWith(DAY_ID_PREFIX) ? id.slice(DAY_ID_PREFIX.length) : null;
 }
 
-function containerRect(
+function liveContainerRect(
   container: DroppableContainer,
   args: CollisionArgs,
 ): DOMRect | RectLike | null {
@@ -75,25 +80,13 @@ function containerRect(
   return args.droppableRects.get(container.id) ?? null;
 }
 
-// Rows are measured once (dnd-kit's droppableRects) so sortable CSS transforms
-// cannot drag the hovered target out from under a stationary pointer.
-function rowRect(
+function measuredRect(
   container: DroppableContainer,
   args: CollisionArgs,
 ): RectLike | null {
   return (
-    args.droppableRects.get(container.id) ?? containerRect(container, args)
+    args.droppableRects.get(container.id) ?? liveContainerRect(container, args)
   );
-}
-
-function dayHeaderRect(container: DroppableContainer): DOMRect | null {
-  const node = container.node?.current as HTMLElement | null | undefined;
-  if (!node || typeof node.closest !== 'function') return null;
-  const section = node.closest('section');
-  const header = section?.querySelector(':scope > header');
-  if (!header || typeof header.getBoundingClientRect !== 'function')
-    return null;
-  return header.getBoundingClientRect();
 }
 
 function area(rect: RectLike): number {
@@ -112,7 +105,7 @@ function smallestRowAt(
   let best: DroppableContainer | null = null;
   let bestArea = Number.POSITIVE_INFINITY;
   for (const row of rows) {
-    const rect = rowRect(row, args);
+    const rect = measuredRect(row, args);
     if (!rect || !rectContainsPoint(point, rect)) continue;
     const size = area(rect);
     if (size < bestArea) {
@@ -149,7 +142,7 @@ function nearestRowForDay(
   let bestDistance = Number.POSITIVE_INFINITY;
   for (const row of rows) {
     if (dataOf(row)?.day !== day) continue;
-    const rect = rowRect(row, args);
+    const rect = measuredRect(row, args);
     if (!rect || !rectOverlapVertically(rect, dayRect)) continue;
     const distance = verticalDistance(point, rect);
     if (distance < bestDistance) {
@@ -188,17 +181,30 @@ export function agendaPointerTarget(
   const waiting = containers.filter(isWaitingTarget);
   const warehouses = containers.filter(isWarehouseTarget);
   const days = containers.filter(isDayTarget);
+  const dayHeaders = containers.filter(isDayHeaderTarget);
 
   const waitingHit = waiting.find((container) => {
-    const rect = containerRect(container, args);
+    const rect = liveContainerRect(container, args);
     return !!rect && rectContainsPoint(point, rect);
   });
   if (waitingHit) {
     return (smallestRowAt(rows, args, point) ?? waitingHit).id;
   }
 
+  const dayHeaderHit = dayHeaders.find((container) => {
+    const rect = measuredRect(container, args);
+    return !!rect && rectContainsPoint(point, rect);
+  });
+  if (dayHeaderHit) {
+    const dayKey = dayOfContainer(dayHeaderHit);
+    const dayContainer = dayKey
+      ? days.find((day) => dayOfContainer(day) === dayKey)
+      : null;
+    if (dayContainer) return dayContainer.id;
+  }
+
   const warehouseHit = warehouses.find((container) => {
-    const rect = containerRect(container, args);
+    const rect = measuredRect(container, args);
     return !!rect && rectContainsPoint(point, rect);
   });
   if (warehouseHit) {
@@ -209,7 +215,7 @@ export function agendaPointerTarget(
   if (rowHit) return rowHit.id;
 
   for (const day of days) {
-    const rect = containerRect(day, args);
+    const rect = measuredRect(day, args);
     if (rect && rectContainsPoint(point, rect)) {
       const dayKey = dayOfContainer(day);
       if (dayKey) {
@@ -218,8 +224,6 @@ export function agendaPointerTarget(
       }
       return day.id;
     }
-    const header = dayHeaderRect(day);
-    if (header && rectContainsPoint(point, header)) return day.id;
   }
   return null;
 }
