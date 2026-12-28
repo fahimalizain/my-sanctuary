@@ -137,3 +137,45 @@ test('persistTitleForSave: matched status persists its full persistTitle', () =>
     { kind: 'classify' },
   );
 });
+
+test('persistTitleForSave: snap-window matched result keeps the typed spelling for the new lock', () => {
+  assert.deepEqual(
+    persistTitleForSave({
+      isEditing: false,
+      title: 'S',
+      lockId: 'cat-spicy',
+      classifyStatus: matched({
+        category: { ...category, id: 'cat-spicy', title: 'SpicyHome' },
+        prefix: '',
+        suffix: ' | SpicyHome',
+        persistTitle: 'S | SpicyHome',
+        displayTitle: 'S',
+      }),
+    }),
+    { kind: 'matched', title: 'S | SpicyHome' },
+  );
+});
+
+test('persistTitleForSave: matched for category A while lockId is B needs classify', () => {
+  assert.deepEqual(
+    persistTitleForSave({
+      isEditing: false,
+      title: 'Plan',
+      lockId: 'cat-personal',
+      classifyStatus: matched({ category: { ...category, id: 'cat-work' } }),
+    }),
+    { kind: 'classify' },
+  );
+});
+
+test('persistTitleForSave: lockId null + title===displayTitle accepts a matched status (even from a locked request)', () => {
+  assert.deepEqual(
+    persistTitleForSave({
+      isEditing: false,
+      title: 'Plan',
+      lockId: null,
+      classifyStatus: matched(),
+    }),
+    { kind: 'matched', title: 'Plan | Work' },
+  );
+});

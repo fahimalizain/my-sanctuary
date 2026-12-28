@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   CalendarDays,
   ChevronDown,
@@ -148,7 +148,6 @@ export function TaskModal({
       setLockId(null);
       setValidatedTitle(null);
       setSettledClassify(null);
-      lastClassifyRef.current = null;
       return;
     }
     // The visible hole: create starts empty; edit opens with the computed
@@ -168,14 +167,10 @@ export function TaskModal({
       // Edit-open identity (critical): the FIRST classify sends the stored
       // FULL `task.title`, not the hole — classifying the hole would fill it
       // and can canonicalize the affixes (e.g. "… | SpicyHome" → "Spicy Home").
-      // `lastClassifyRef.input` marks the current input at classify time so
-      // Save knows the untouched seed corresponds to this classify.
-      lastClassifyRef.current = { input: task.display_title, lock };
       setClassifyTitle(task.title);
     } else {
       setValidatedTitle(null);
       setLockId(null);
-      lastClassifyRef.current = null;
       setClassifyTitle(null);
     }
   }, [open, task?.id]);
@@ -214,11 +209,6 @@ export function TaskModal({
   // The title snapshot the classify-hook fires on: set on blur (the hole),
   // on edit-open (the stored full title), and on lock change (the hole).
   const [classifyTitle, setClassifyTitle] = useState<string | null>(null);
-  // What the latest classify was sent with — Save re-classifies when the
-  // current input+lock no longer matches it.
-  const lastClassifyRef = useRef<{ input: string; lock: string | null } | null>(
-    null,
-  );
   const [validatedTitle, setValidatedTitle] = useState<string | null>(null);
   const [settledClassify, setSettledClassify] = useState<ClassifyStatus | null>(
     null,
@@ -289,7 +279,6 @@ export function TaskModal({
     setTitle(snapped);
     setLockId(lock);
     setValidatedTitle(snapped);
-    lastClassifyRef.current = { input: snapped, lock };
   }, [classifyStatus, lockId, title]);
 
   // What the picker shows vs. what the API gets: the explicit lock always
@@ -343,7 +332,7 @@ export function TaskModal({
       task,
       title,
       lockId,
-      classifyStatus,
+      classifyStatus: displayClassify,
     });
     let persistTitle: string;
     if (decision.kind !== 'classify') {
@@ -396,15 +385,12 @@ export function TaskModal({
    *  of the CURRENT hole (empty input + lock is allowed). `null` unlocks. */
   const handleSelectCategory = (id: string | null) => {
     if (id === lockId) return;
-    lastClassifyRef.current = { input: title, lock: id };
     setClassifyTitle(title);
     setLockId(id);
     setValidatedTitle(null);
   };
 
-  // Track the input at blur so Save can tell a stale classify apart.
   const handleTitleBlur = () => {
-    lastClassifyRef.current = { input: title, lock: lockId };
     setClassifyTitle(title);
     setBlurNonce((n) => n + 1);
   };
