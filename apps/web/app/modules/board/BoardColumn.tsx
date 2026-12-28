@@ -82,6 +82,7 @@ export function BoardColumnView({
   column,
   tasks,
   items,
+  committedEmpty,
   movingIds,
   onEditTask,
   onToggleFocus,
@@ -91,12 +92,15 @@ export function BoardColumnView({
   plannedToday,
   plannedPreview,
   plannedReady,
-  hiddenTaskId,
+  draggingTaskId,
+  draggingTask,
 }: {
   column: BoardColumn;
   tasks: TaskRecord[];
   /** Displayed task ids — matched 1:1 with `tasks`, feeds SortableContext. */
   items: string[];
+  /** Committed column has no cards (ignores the in-drag preview). */
+  committedEmpty: boolean;
   /** Cards with a /move in flight: their drag handlers are disabled. */
   movingIds: Set<string>;
   onEditTask: (task: TaskRecord) => void;
@@ -116,14 +120,20 @@ export function BoardColumnView({
   /** False until `GET /api/board/planned` resolves: the column shows a loading
    *  line instead of claiming "No tasks". */
   plannedReady?: boolean;
-  /** The card currently lifted by dnd-kit: its committed group stays rendered,
-   *  but the card itself is hidden (the overlay carries it). */
-  hiddenTaskId?: string | null;
+  /** The card currently lifted by dnd-kit. */
+  draggingTaskId?: string | null;
+  draggingTask?: TaskRecord | null;
 }) {
+  const groupedPlanned =
+    column.status === 'PLANNED' && plannedGroups !== undefined;
   const columnDroppableId = `${COLUMN_ID_PREFIX}${column.status}`;
   const { setNodeRef, isOver } = useDroppable({
     id: columnDroppableId,
-    data: { type: 'column', status: column.status },
+    data: {
+      type: 'column',
+      status: column.status,
+      flat: !groupedPlanned,
+    },
   });
   // `isOver` is only true when the winning collision is the column itself
   // (the empty body). On a card, `over` is that card — the ring must still
@@ -148,8 +158,6 @@ export function BoardColumnView({
   // The Planned column renders date groups when the page provides them; every
   // other column (and a Planned column without the read yet) keeps the flat
   // SortableContext untouched (ADR 0014).
-  const groupedPlanned =
-    column.status === 'PLANNED' && plannedGroups !== undefined;
   const groups = plannedGroups ?? [];
   const tasksById = useMemo(
     () => new Map(tasks.map((task) => [task.id, task])),
@@ -162,24 +170,29 @@ export function BoardColumnView({
       ) : groups.length === 0 ? (
         <p className="text-sm text-muted-foreground italic">No tasks</p>
       ) : (
-        groups.map((group) => (
-          <PlannedGroupSection
-            key={group.id}
-            group={group}
-            tasks={group.taskIds
-              .map((id) => tasksById.get(id))
-              .filter((task): task is TaskRecord => task !== undefined)}
-            today={plannedToday ?? ''}
-            previewIndex={
-              plannedPreview?.groupId === group.id ? plannedPreview.index : null
-            }
-            hiddenTaskId={hiddenTaskId ?? null}
-            movingIds={movingIds}
-            onEditTask={onEditTask}
-            onToggleFocus={onToggleFocus}
-            focusDisabled={focusDisabled}
-          />
-        ))
+        groups.map((group) => {
+          const previewHere =
+            plannedPreview && plannedPreview.groupId === group.id
+              ? plannedPreview.index
+              : null;
+          return (
+            <PlannedGroupSection
+              key={group.id}
+              group={group}
+              tasks={group.taskIds
+                .map((id) => tasksById.get(id))
+                .filter((task): task is TaskRecord => task !== undefined)}
+              today={plannedToday ?? ''}
+              previewIndex={previewHere}
+              draggingTaskId={draggingTaskId ?? null}
+              draggingTask={draggingTask ?? null}
+              movingIds={movingIds}
+              onEditTask={onEditTask}
+              onToggleFocus={onToggleFocus}
+              focusDisabled={focusDisabled}
+            />
+          );
+        })
       )}
     </>
   );
@@ -191,9 +204,9 @@ export function BoardColumnView({
       <div
         ref={setScrollNode}
         className={cn(
-          'h-full min-h-0 overflow-y-auto overscroll-contain p-3 transition-colors',
+          'h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain p-3 transition-colors',
           groupedPlanned ? 'space-y-0' : 'space-y-2',
-          overThisColumn && tasks.length === 0 && 'bg-muted/40 rounded-lg',
+          overThisColumn && committedEmpty && 'bg-muted/40 rounded-lg',
         )}
       >
         {groupedPlanned ? (

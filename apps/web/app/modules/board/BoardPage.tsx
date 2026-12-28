@@ -1,17 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  DndContext,
-  DragOverlay,
-  MouseSensor,
-  TouchSensor,
-  useSensor,
-  useSensors,
-} from '@dnd-kit/core';
-import type {
-  DragEndEvent,
-  DragOverEvent,
-  DragStartEvent,
-} from '@dnd-kit/core';
+import type { DragEndEvent } from '@dnd-kit/core';
 import { Loader2, Plus, SlidersHorizontal } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
@@ -28,7 +16,6 @@ import { useCategoriesQuery } from '@/app/queries/categories';
 import { useListsQuery } from '@/app/queries/lists';
 import {
   readPlannedBoardCache,
-  setPlannedBoardCache,
   usePlannedBoardQuery,
 } from '@/app/queries/board';
 import {
@@ -59,11 +46,9 @@ import {
   type TaskResponse,
   type TaskStatus,
 } from '@/app/types';
-import { getPlannedBoard } from '@/lib/api';
 import { queryClient } from '@/lib/queryClient';
 import { queryKeys } from '@/app/queries/keys';
 import {
-  agendaDateLabel,
   preserveTaskAgenda,
   replaceCachedTask,
   taskAgendaFromItem,
@@ -72,19 +57,11 @@ import {
 import { BoardColumnView } from './BoardColumn';
 import { BoardColumnTabs } from './BoardColumnTabs';
 import { BoardFilters } from './BoardFilters';
-import { TaskCard } from './TaskCard';
 import {
-  boardCollisionDetection,
-  MOUSE_DND_DISTANCE_PX,
-  TOUCH_DND_DELAY_MS,
-  TOUCH_DND_TOLERANCE_PX,
-  applyDragOverPreview,
-  cloneBoardItems,
-  columnOf,
   dropInsertIndex,
-  removeFromPreview,
+  isFlatDropNoop,
+  resolveFlatDropTarget,
 } from './board-dnd';
-import type { BoardColumnItems } from './board-dnd';
 import {
   categoryMatchesSelection,
   countActiveFilterGroups,
@@ -93,31 +70,28 @@ import {
 } from './board-filters';
 import {
   COLUMNS,
-  COLUMN_ID_PREFIX,
   TERMINAL_COLUMN_CAP,
-  applyOptimisticMove,
   defaultMoveRank,
   resolveSortOrder,
 } from './board-model';
 import type { BoardSearch } from './board-model';
 import {
-  applyPlannedAgendaMove,
-  applyPlannedBoardReorder,
   buildPlannedGroups,
-  markPlannedRowUndated,
-  movePlannedRowToDate,
   plannedGroupOfTask,
   plannedRowsByTaskId,
-  plannedRowFromItem,
+  plannedTargetForOver,
+  plannedTargetGroup,
   resolvePlannedDrop,
-  upsertPlannedRow,
-} from './planned-board';
-import type {
-  PlannedBoardGroup,
-  PlannedDropDecision,
-  PlannedDropTarget,
 } from './planned-board';
 import { pickVisibleColumn } from './board-scroll';
+import { BoardDndProvider } from './dnd/BoardDndProvider';
+import {
+  resolveBoardDragPreview,
+  useBoardDrag,
+  useBoardDragPreview,
+} from './dnd/useBoardDrag';
+import type { BoardDrop } from './dnd/useBoardDrag';
+import { useBoardMoves } from './dnd/useBoardMoves';
 
 interface TaskFormState {
   mode: 'create' | 'edit';
@@ -149,55 +123,22 @@ export function BoardPage() {
   const categoriesQuery = useCategoriesQuery({ enabled: listsQuery.isSuccess });
   const categories = categoriesQuery.data?.categories ?? [];
 
-  // Drag state (ADR 0002 § DnD). Declared BEFORE `useTasksQuery`: `busy`
-  // below feeds the tasks query's refresh options, and hooks must run in a
-  // stable order.
-  const [activeDrag, setActiveDrag] = useState<TaskRecord | null>(null);
-  // Live cross-column preview: per-column id arrays cloned from the
-  // displayed columns on lift and discarded on end/cancel. `tasks` stays
-  // committed until the drop — only this throwaway map moves ids between
-  // columns mid-drag so the dest column can part around the mover.
-  const [dragItems, setDragItems] = useState<BoardColumnItems | null>(null);
-  // Latest preview for `handleDragEnd` (same "latest value during render"
-  // pattern as tasksRef): the drop resolves against the columns as shown,
-  // before the handler clears them.
-  const dragItemsRef = useRef<BoardColumnItems | null>(null);
-  dragItemsRef.current = dragItems;
+  const tasksRef = useRef<TaskRecord[]>([]);
   // Cards with a /move request in flight — dragging them again is ignored
   // until the response lands (no queuing).
   const [movingIds, setMovingIds] = useState<Set<string>>(new Set());
-  // Synchronous companion to `movingIds`: a drag can end before React flushes
-  // the state update, so the drop handler's "is this card busy?" check reads
-  // this ref instead (see beginPlannedMove).
-  const plannedMovingRef = useRef<Set<string>>(new Set());
-  // The Planned group the pointer is over, plus the slot the dashed
-  // placeholder occupies (ADR 0014). Null everywhere else — including while
-  // the column is loaded but the pointer is not over it.
-  const [plannedHover, setPlannedHover] = useState<{
-    groupId: string;
-    index: number;
-  } | null>(null);
-  // Latest hover for the drop handler, mirroring `dragItemsRef`.
-  const plannedHoverRef = useRef<{ groupId: string; index: number } | null>(
-    null,
-  );
-  plannedHoverRef.current = plannedHover;
   // A focus request (POST /api/tasks/:id/focus or DELETE /api/focus) is in
   // flight: further pin taps are ignored and every pin is disabled.
   const [focusInFlight, setFocusInFlight] = useState(false);
 
-  // A live drag or preview, an in-flight /move, an in-flight focus toggle:
-  // while `busy` no tasks refetch may land — a window-focus or interval
-  // refetch would overwrite the optimistic cache with the pre-move server
-  // list. Busy is published to background sync, which pauses its always-on
-  // tasks poll; the Board observer keeps `refetchOnWindowFocus: !busy`, and
-  // every task write also cancels any in-flight refetch via its mutation's
-  // `onMutate`.
-  const busy =
-    activeDrag !== null ||
-    dragItems !== null ||
-    movingIds.size > 0 ||
-    focusInFlight;
+  // Declared BEFORE `useTasksQuery`: `busy` feeds the tasks query's refresh
+  // options, and hooks must run in a stable order.
+  const drag = useBoardDrag(tasksRef);
+
+  // A live drag, an in-flight /move, an in-flight focus toggle: while `busy`
+  // no tasks refetch may land — a window-focus or interval refetch would
+  // overwrite the optimistic cache with the pre-move server list.
+  const busy = drag.activeId !== null || movingIds.size > 0 || focusInFlight;
 
   // Publish the busy flag for background sync's tasks observer. Clear it on
   // unmount so leaving the board does not leave the poll paused.
@@ -212,11 +153,6 @@ export function BoardPage() {
   });
   const tasks = tasksQuery.data?.tasks ?? [];
   const setTasks = setTasksCache;
-  // Same pattern as before for `tasks`: the async move flow reads the
-  // pre-drop snapshot and looks up the dropped card from the latest render,
-  // never a stale one. Only the storage behind `setTasks` changed (useState
-  // → shared cache); the ref stays.
-  const tasksRef = useRef<TaskRecord[]>([]);
   tasksRef.current = tasks;
   // The Planned column's placement read (ADR 0014). Seed-gated like tasks:
   // the first `/api/lists` read owns the first-visit seed, so this must not
@@ -231,6 +167,10 @@ export function BoardPage() {
   const plannedRowsByTask = useMemo(
     () => plannedRowsByTaskId(plannedRows),
     [plannedRows],
+  );
+  const taskById = useMemo(
+    () => new Map(tasks.map((task) => [task.id, task])),
+    [tasks],
   );
   // Full-page loader only while there is no data yet (first load, or a retry
   // after a hard error) — Query's `isLoading` already means "no data yet",
@@ -251,10 +191,6 @@ export function BoardPage() {
     firstErrorMessage(tasksQuery.error, 'Failed to load tasks') ??
     firstErrorMessage(categoriesQuery.error, 'Failed to load categories') ??
     firstErrorMessage(plannedQuery.error, 'Failed to load Planned dates');
-  // Action failures (move 409, etc.): rendered as a banner above the
-  // still-visible board — cards are never unmounted by an action error.
-  const [actionError, setActionError] = useState<string | null>(null);
-
   // The board (mobile tab row + scroller) is hidden only when there is
   // nothing to show: first load in flight, or a load error that replaced
   // the board. One boolean, so the scroller, the tabs and the observer can
@@ -371,27 +307,9 @@ export function BoardPage() {
     return () => mq.removeEventListener('change', closeIfDesktop);
   }, []);
 
-  // Mouse: 8px so a click still opens the modal (ADR 0002 § DnD).
-  // Touch: PointerSensor loses to the board's overflow-x pan (and Chrome
-  // DevTools device mode speaks touch events, not pointer). Hold ~250ms
-  // to lift a card; a swipe still scrolls.
-  const sensors = useSensors(
-    useSensor(MouseSensor, {
-      activationConstraint: { distance: MOUSE_DND_DISTANCE_PX },
-    }),
-    useSensor(TouchSensor, {
-      activationConstraint: {
-        delay: TOUCH_DND_DELAY_MS,
-        tolerance: TOUCH_DND_TOLERANCE_PX,
-      },
-    }),
-  );
-
   // Task write mutations: thin wrappers over the API that cancel
   // any in-flight `['tasks']` refetch on mutate. The optimistic paint and
-  // the snapshot rollback stay here in the page — the hooks never write the
-  // cache themselves and never invalidate on success (invalidation would
-  // fight applyOptimisticMove's sibling-rank contract).
+  // per-task rollback live in `dnd/useBoardMoves`.
   const moveTaskMutation = useMoveTask();
   // Agenda writes for the date-grouped Planned column (ADR 0014): a reorder
   // inside one dated group is `/move`, a date change/unschedule is
@@ -592,15 +510,47 @@ export function BoardPage() {
     return items;
   }, [tasksForColumn]);
 
-  // During a drag the columns render the PREVIEW ids. Running those back
-  // through `tasksForColumn` would re-filter/re-cap and could drop the
-  // ghost, so they map straight through the loaded tasks instead (missing
-  // = deleted mid-drag — skipped, never rendered as undefined).
-  const displayItems = dragItems ?? itemsByColumn;
-  const taskById = useMemo(
-    () => new Map(tasks.map((task) => [task.id, task])),
-    [tasks],
+  // The Planned column's date groups (ADR 0014), built from the COMMITTED
+  // filtered tasks — never the drag preview. A lifted card keeps its source
+  // slot (ghost/placeholder) until the preview moves it elsewhere.
+  const plannedGroups = useMemo(
+    () => buildPlannedGroups(tasks, plannedRows, matchesFilters),
+    [tasks, plannedRows, matchesFilters],
   );
+
+  const {
+    actionError,
+    setActionError,
+    performMove,
+    moveTaskToStatus,
+    moveToDate,
+    unschedule,
+    executePlannedDecision,
+  } = useBoardMoves({
+    tasksRef,
+    setTasks,
+    plannedToday,
+    setMovingIds,
+    moveTaskMutation,
+    moveAgendaItemMutation,
+    rescheduleAgendaItemMutation,
+  });
+
+  const { previewItems: displayItems, plannedPreview } = useBoardDragPreview({
+    activeId: drag.activeId,
+    activeTask: drag.activeTask,
+    hoverTarget: drag.hoverTarget,
+    itemsByColumn,
+    plannedGroups,
+    plannedRowsByTask,
+    taskById,
+    plannedToday,
+    plannedReady,
+  });
+
+  // During a drag the columns render the derived PREVIEW ids. Running those
+  // back through `tasksForColumn` would re-filter/re-cap and could drop the
+  // ghost, so they map straight through the loaded tasks instead.
   const displayTasks = useCallback(
     (status: TaskStatus): TaskRecord[] =>
       displayItems[status]
@@ -609,710 +559,14 @@ export function BoardPage() {
     [displayItems, taskById],
   );
 
-  // The Planned column's date groups (ADR 0014), built from the COMMITTED
-  // filtered tasks — never the drag preview. A lifted card must stay in its
-  // group so the group itself remains rendered and droppable; the renderer
-  // hides only that card (`hiddenTaskId` below). This also keeps the active
-  // card's own group resolvable at drop time, even while the flat preview has
-  // moved it to another column.
-  const plannedGroups = useMemo(
-    () => buildPlannedGroups(tasks, plannedRows, matchesFilters),
-    [tasks, plannedRows, matchesFilters],
-  );
-
-  // ──────────────────────────────────────────
-  // Drag + optimistic move (ADR 0002 § DnD, § UI)
-  // ──────────────────────────────────────────
-
-  const handleDragStart = (event: DragStartEvent) => {
-    const task = tasksRef.current.find((entry) => entry.id === event.active.id);
-    // Unknown (e.g. deleted while dragging) — show nothing in the overlay.
-    setActiveDrag(task ?? null);
-    // Snapshot the displayed (filtered + capped) columns: the drag mutates
-    // only this preview, never the committed `tasks`.
-    setDragItems(cloneBoardItems(itemsByColumn));
-    // A fresh drag never inherits the previous placeholder.
-    plannedHoverRef.current = null;
-    setPlannedHover(null);
-  };
-
-  /** The Planned drop target an over id names, or null when it is outside the
-   *  grouped Planned surface (or the read is not ready). Mirrors
-   *  `handleDragEnd` exactly, so preview and drop resolve the same way. */
-  const plannedTargetForOver = (overId: string): PlannedDropTarget | null => {
-    if (!plannedReady) return null;
-    if (overId === `${COLUMN_ID_PREFIX}PLANNED`) return { kind: 'column' };
-    if (plannedGroups.some((group) => group.id === overId)) {
-      return { kind: 'group', groupId: overId };
-    }
-    if (plannedGroupOfTask(plannedGroups, overId)) {
-      return { kind: 'card', taskId: overId };
-    }
-    return null;
-  };
-
-  /** The rendered group a Planned drop target belongs to (Undated for the
-   *  column body), or null when it has no section. */
-  const plannedTargetGroup = (
-    target: PlannedDropTarget,
-    groups: PlannedBoardGroup[],
-  ): PlannedBoardGroup | null => {
-    if (target.kind === 'column') {
-      return groups.find((group) => group.undated) ?? null;
-    }
-    if (target.kind === 'group') {
-      return groups.find((group) => group.id === target.groupId) ?? null;
-    }
-    return plannedGroupOfTask(groups, target.taskId);
-  };
-
-  /** Live preview while hovering (`onDragOver`, ADR 0002 § DnD, ADR 0014):
-   *  inside the Planned column the dragged card is removed from every flat
-   *  preview array (it must not also be spliced into the flat PLANNED list the
-   *  grouped render hides). The dashed group placeholder is derived from the
-   *  SAME drop decision as `handleDragEnd`, so it only appears when the write
-   *  uses a position; everywhere else the flat cross-column preview moves the
-   *  id as before. */
-  const handleDragOver = (event: DragOverEvent) => {
-    const { active, over } = event;
-    if (!over || typeof active.id !== 'string') return;
-    const activeId = active.id;
-    const overId = String(over.id);
-
-    // When the placement read is missing/errored the column falls back to the
-    // flat Planned render, so the grouped date branches stay off and the flat
-    // status/rank preview owns `column:PLANNED` too.
-    const plannedTarget = plannedTargetForOver(overId);
-    if (plannedTarget) {
-      const group = plannedTargetGroup(plannedTarget, plannedGroups);
-      const activeTask = tasksRef.current.find((task) => task.id === activeId);
-      const activeGroup = plannedGroupOfTask(plannedGroups, activeId);
-      const cardIndex = group ? group.taskIds.indexOf(overId) : -1;
-      const hoverIndex = group
-        ? cardIndex >= 0
-          ? cardIndex
-          : group.taskIds.length
-        : 0;
-
-      let nextHover: { groupId: string; index: number } | null = null;
-      if (activeTask) {
-        const decision = resolvePlannedDrop({
-          activeTaskId: activeId,
-          activeStatus: activeTask.status,
-          activeGroup,
-          over: plannedTarget,
-          groups: plannedGroups,
-          rows: plannedRowsByTask,
-          tasks: taskById,
-          today: plannedToday,
-        });
-        // The placeholder is a promise about the write: it only appears when
-        // the resolved write actually uses a position. Unschedule / inert /
-        // leave decisions paint nothing (the group's `isOver` still lights).
-        switch (decision.kind) {
-          case 'reorderDated':
-          case 'reorderUndated':
-            nextHover = group ? { groupId: group.id, index: hoverIndex } : null;
-            break;
-          case 'moveToDate':
-          case 'joinDated':
-            nextHover =
-              decision.targetRank !== undefined && group
-                ? { groupId: group.id, index: hoverIndex }
-                : {
-                    groupId: decision.group.id,
-                    index: decision.group.taskIds.length,
-                  };
-            break;
-          case 'joinUndated': {
-            const undated = plannedGroups.find((entry) => entry.undated);
-            if (undated) {
-              nextHover = {
-                groupId: undated.id,
-                index: cardIndex >= 0 ? hoverIndex : undated.taskIds.length,
-              };
-            }
-            break;
-          }
-          case 'unschedule':
-          case 'none':
-          case 'leavePlanned':
-            nextHover = null;
-            break;
-        }
-      }
-
-      const prevHover = plannedHoverRef.current;
-      if (
-        prevHover?.groupId !== nextHover?.groupId ||
-        prevHover?.index !== nextHover?.index
-      ) {
-        plannedHoverRef.current = nextHover;
-        setPlannedHover(nextHover);
-      }
-      setDragItems((prev) =>
-        removeFromPreview(prev ?? itemsByColumn, activeId),
-      );
-      return;
-    }
-
-    // Leaving the Planned column: the grouped placeholder path (including a
-    // suppressed Undated placeholder) has lifted the id out of every preview
-    // array, so restore it to its committed column before the flat
-    // cross-column preview can move it into the new destination.
-    setDragItems((prev) => {
-      let base = prev ?? itemsByColumn;
-      if (columnOf(base, activeId) === null) {
-        const activeTask = tasksRef.current.find(
-          (task) => task.id === activeId,
-        );
-        if (activeTask) {
-          const committed = itemsByColumn[activeTask.status];
-          const at = committed.indexOf(activeId);
-          const restored = [...base[activeTask.status]];
-          restored.splice(at < 0 ? restored.length : at, 0, activeId);
-          base = { ...base, [activeTask.status]: restored };
-        }
-      }
-      return applyDragOverPreview(base, activeId, overId);
-    });
-    if (plannedHoverRef.current !== null) {
-      plannedHoverRef.current = null;
-      setPlannedHover(null);
-    }
-  };
-
-  /** One negotiated `/move` request. Applies the OPTIMISTIC change first
-   *  (caller has already snapshotted and decided what to send), then:
-   *  - 200 → merge `response.task`;
-   *  - failure → restore the full snapshot and raise the error banner.
-   *  Returns the error message (null on success) so the task modal can show
-   *  it on the form too. */
-  const sendMoveRequest = async (
-    taskId: string,
-    body: MoveTaskInput,
-    snapshot: TaskRecord[],
-    onSuccess: (data: MoveTaskResponse) => void,
-  ): Promise<string | null> => {
-    setActionError(null);
-    setMovingIds((prev) => new Set(prev).add(taskId));
-    try {
-      const data = await moveTaskMutation.mutateAsync({
-        id: taskId,
-        input: body,
-      });
-      onSuccess(data);
-      return null;
-    } catch (err) {
-      setTasks(snapshot);
-      const message = err instanceof Error ? err.message : 'Move failed';
-      setActionError(message);
-      return message;
-    } finally {
-      setMovingIds((prev) => {
-        const next = new Set(prev);
-        next.delete(taskId);
-        return next;
-      });
-    }
-  };
-
-  /** Normal drop path (no conflict): optimistically move the card, then
-   *  persist. `applyOptimisticMove` shifts the dest column's sibling ranks
-   *  exactly like the server (reorder_in_place / place_at), so the board
-   *  paints the real slot immediately — the success merge only replaces the
-   *  mover (`response.task`).
-   *
-   *  Planned → another column also lands here: it is a status-only move (no
-   *  date write), and the grouped render already hides the card because
-   *  `buildPlannedGroups` filters by status. The stale planned row is dropped
-   *  by the `['agenda']` invalidation on settle, so no separate optimistic row
-   *  edit is needed. */
-  const performMove = async (
-    taskId: string,
-    destStatus: TaskStatus,
-    destSortOrder: number,
-  ) => {
-    const snapshot = tasksRef.current;
-    setTasks((prev) =>
-      applyOptimisticMove(prev, taskId, destStatus, destSortOrder),
-    );
-    await sendMoveRequest(
-      taskId,
-      { status: destStatus, sort_order: destSortOrder },
-      snapshot,
-      (data) => {
-        setTasks((prev) => replaceCachedTask(prev, data.task));
-      },
-    );
-  };
-
-  // ──────────────────────────────────────────
-  // Planned column: optimistic rows + negotiated writes (ADR 0014)
-  // ──────────────────────────────────────────
-
-  /** Edits the date-grouped Planned read in place, keeping the read's `today`
-   *  and `time_zone` untouched. A missing cache is left missing (a write can
-   *  land before the first read; the query's own refetch heals it). */
-  const patchPlannedRows = (
-    updater: (rows: PlannedBoardRow[]) => PlannedBoardRow[],
-  ): void => {
-    setPlannedBoardCache((prev) =>
-      prev ? { ...prev, rows: updater(prev.rows) } : prev,
-    );
-  };
-
-  const restorePlannedRows = (rows: PlannedBoardRow[]): void => {
-    setPlannedBoardCache((prev) => (prev ? { ...prev, rows } : prev));
-  };
-
-  /** Merges an authoritative agenda item into the Planned read and the shared
-   *  tasks cache. A reschedule's item keeps the server's own date/rank; an
-   *  unschedule parks the row in Undated (`board_sort_order` still owns its
-   *  place there). */
-  const mergePlannedItem = (
-    item: AgendaItemRecord,
-    undated?: boolean,
-  ): void => {
-    const row: PlannedBoardRow =
-      undated === true
-        ? {
-            task_id: item.ref_id,
-            item_id: item.id,
-            local_date: item.local_date,
-            agenda_sort_order: null,
-            board_sort_order: item.task?.sort_order ?? 0,
-            undated: true,
-          }
-        : plannedRowFromItem(item);
-    patchPlannedRows((rows) => upsertPlannedRow(rows, row));
-    const today = readPlannedBoardCache()?.today ?? plannedToday;
-    setTasks((prev) =>
-      withTaskAgendaFromItem(replaceCachedTask(prev, item.task), item, today),
-    );
-  };
-
-  /** Synchronous in-flight lock for every Planned drop handler: a second drop
-   *  or a re-drag of the same card is ignored until the first request settles.
-   *  The ref is authoritative (state updates are async); `movingIds` disables
-   *  the card and keeps background sync paused. */
-  const beginPlannedMove = (taskId: string): boolean => {
-    if (plannedMovingRef.current.has(taskId)) return false;
-    plannedMovingRef.current.add(taskId);
-    setMovingIds((prev) => {
-      if (prev.has(taskId)) return prev;
-      const next = new Set(prev);
-      next.add(taskId);
-      return next;
-    });
-    setActionError(null);
-    return true;
-  };
-
-  const endPlannedMove = (taskId: string): void => {
-    plannedMovingRef.current.delete(taskId);
-    setMovingIds((prev) => {
-      if (!prev.has(taskId)) return prev;
-      const next = new Set(prev);
-      next.delete(taskId);
-      return next;
-    });
-  };
-
-  const plannedMoveError = (err: unknown): string =>
-    err instanceof Error ? err.message : 'Move failed';
-
-  /** Stops an in-flight Planned read from landing over this handler's
-   *  optimistic rows. The agenda mutations already do this for themselves;
-   *  the tasks-based Undated/join writes need it explicitly. */
-  const cancelPlannedRead = (): Promise<void> =>
-    queryClient.cancelQueries({ queryKey: queryKeys.agenda.boardPlanned() });
-
-  /** Re-reads the Planned placement after a partial (or unreadable) two-write
-   *  drop: the status move already happened, so only the server can say which
-   *  date/rank the row actually holds. */
-  const refreshPlannedBoard = (): void => {
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.agenda.boardPlanned(),
-    });
-  };
-
-  /** Dated group, same-date reorder: `POST /agenda/items/:id/move`. It never
-   *  changes a date (Undated → dated goes through `moveToDate`). The
-   *  optimistic pass mirrors the server's rank shift. */
-  const reorderDated = async (
-    taskId: string,
-    group: PlannedBoardGroup,
-    itemId: string,
-    targetRank: number,
-  ): Promise<void> => {
-    if (!beginPlannedMove(taskId)) return;
-    await cancelPlannedRead();
-    const date = group.date!;
-    const rowsSnapshot = readPlannedBoardCache()?.rows;
-    patchPlannedRows((rows) =>
-      applyPlannedAgendaMove(rows, date, itemId, targetRank),
-    );
-    try {
-      const data = await moveAgendaItemMutation.mutateAsync({
-        id: itemId,
-        input: { sort_order: targetRank },
-      });
-      mergePlannedItem(data.item);
-      // The same agenda rank is Home's day order. The mutation stays neutral
-      // (Home must not refetch its whole window after every same-day move),
-      // so the Board refreshes the one view it does not own.
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.agenda.current(),
-      });
-    } catch (err) {
-      if (rowsSnapshot) restorePlannedRows(rowsSnapshot);
-      setActionError(plannedMoveError(err));
-    } finally {
-      endPlannedMove(taskId);
-    }
-  };
-
-  type PlannedWriteResult = { item: AgendaItemRecord } | { error: string };
-
-  /** A date-changing move inside Planned: one `/reschedule` with the target
-   *  date (and rank when the drop landed on a card). */
-  const moveToDate = async (
-    taskId: string,
-    date: string,
-    itemId: string,
-    targetRank?: number,
-  ): Promise<PlannedWriteResult> => {
-    if (!beginPlannedMove(taskId)) {
-      return { error: 'Another move is already in progress' };
-    }
-    await cancelPlannedRead();
-    const rowsSnapshot = readPlannedBoardCache()?.rows;
-    patchPlannedRows((rows) =>
-      movePlannedRowToDate(rows, itemId, date, targetRank),
-    );
-    const input: RescheduleAgendaItemInput =
-      targetRank === undefined ? { date } : { date, sort_order: targetRank };
-    try {
-      const data = await rescheduleAgendaItemMutation.mutateAsync({
-        id: itemId,
-        input,
-      });
-      mergePlannedItem(data.item);
-      return { item: data.item };
-    } catch (err) {
-      if (rowsSnapshot) restorePlannedRows(rowsSnapshot);
-      const message = plannedMoveError(err);
-      setActionError(message);
-      return { error: message };
-    } finally {
-      endPlannedMove(taskId);
-    }
-  };
-
-  /** Dated → Undated / column body: `{ unschedule: true }` keeps the task
-   *  PLANNED and parks its row in the warehouse. */
-  const unschedule = async (
-    taskId: string,
-    itemId: string,
-  ): Promise<PlannedWriteResult> => {
-    if (!beginPlannedMove(taskId)) {
-      return { error: 'Another move is already in progress' };
-    }
-    await cancelPlannedRead();
-    const rowsSnapshot = readPlannedBoardCache()?.rows;
-    patchPlannedRows((rows) => markPlannedRowUndated(rows, itemId));
-    try {
-      const data = await rescheduleAgendaItemMutation.mutateAsync({
-        id: itemId,
-        input: { unschedule: true },
-      });
-      mergePlannedItem(data.item, true);
-      return { item: data.item };
-    } catch (err) {
-      if (rowsSnapshot) restorePlannedRows(rowsSnapshot);
-      const message = plannedMoveError(err);
-      setActionError(message);
-      return { error: message };
-    } finally {
-      endPlannedMove(taskId);
-    }
-  };
-
-  /** Undated → Undated reorder: the Board's same-status `/move`, mirrored over
-   *  the whole Planned rank space. */
-  const reorderUndated = async (
-    taskId: string,
-    targetRank: number,
-  ): Promise<void> => {
-    if (!beginPlannedMove(taskId)) return;
-    await cancelPlannedRead();
-    const rowsSnapshot = readPlannedBoardCache()?.rows;
-    const tasksSnapshot = tasksRef.current;
-    patchPlannedRows((rows) =>
-      applyPlannedBoardReorder(rows, taskId, targetRank),
-    );
-    setTasks((prev) =>
-      applyOptimisticMove(prev, taskId, 'PLANNED', targetRank),
-    );
-    try {
-      const data = await moveTaskMutation.mutateAsync({
-        id: taskId,
-        input: { status: 'PLANNED', sort_order: targetRank },
-      });
-      setTasks((prev) => replaceCachedTask(prev, data.task));
-      patchPlannedRows((rows) =>
-        rows.map((row) =>
-          row.task_id === taskId
-            ? { ...row, board_sort_order: data.task.sort_order }
-            : row,
-        ),
-      );
-    } catch (err) {
-      if (rowsSnapshot) restorePlannedRows(rowsSnapshot);
-      setTasks(tasksSnapshot);
-      setActionError(plannedMoveError(err));
-    } finally {
-      endPlannedMove(taskId);
-    }
-  };
-
-  /** Non-PLANNED → dated group: status first, then the date (ADR 0014
-   *  § Two-write drops). The PLANNED row is published before the task's new
-   *  status, so the grouped render never sees a rowless Planned card and
-   *  flashes it in Undated. A failed second write keeps the honest state —
-   *  PLANNED on its old date — and re-reads the server. */
-  const joinDated = async (
-    taskId: string,
-    group: PlannedBoardGroup,
-    targetRank?: number,
-  ): Promise<void> => {
-    if (!beginPlannedMove(taskId)) return;
-    await cancelPlannedRead();
-    const date = group.date!;
-    const label = agendaDateLabel(date, plannedToday);
-    let first: MoveTaskResponse;
-    try {
-      first = await moveTaskMutation.mutateAsync({
-        id: taskId,
-        input: { status: 'PLANNED' },
-      });
-    } catch (err) {
-      // Nothing was optimistically painted before the write, so there is no
-      // snapshot to restore (which could wipe a concurrent successful move).
-      setActionError(plannedMoveError(err));
-      endPlannedMove(taskId);
-      return;
-    }
-
-    let board;
-    try {
-      board = await getPlannedBoard();
-    } catch (err) {
-      // The status move succeeded; the date is unknown. Do NOT paint the task
-      // PLANNED without its row — the grouped render would invent Undated for
-      // a card that may hold a dated row. Leave the committed caches alone and
-      // let both refetches land the honest server state (the card stays in its
-      // source column until then).
-      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
-      refreshPlannedBoard();
-      setActionError(
-        `Moved to Planned, but could not move it to ${label}: ${plannedMoveError(err)}`,
-      );
-      endPlannedMove(taskId);
-      return;
-    }
-    // Planned read FIRST: it already carries this task's row, so patching the
-    // PLANNED status afterwards cannot create a missing-row Undated frame.
-    setPlannedBoardCache(board);
-    setTasks((prev) => replaceCachedTask(prev, first.task));
-    const row = board.rows.find((entry) => entry.task_id === taskId);
-    if (!row?.item_id) {
-      // The status move succeeded; the agenda row's fill has not run yet, so
-      // there is no date to write. The server's read heals it.
-      setActionError('Planned, but its agenda row is not ready yet.');
-      endPlannedMove(taskId);
-      return;
-    }
-    const itemId = row.item_id;
-    if (row.local_date === date) {
-      // Already on the target day: a hovered-card drop is a same-date agenda
-      // reorder, never a reschedule (a same-date reschedule would drop the
-      // rank server-side).
-      if (targetRank !== undefined) {
-        const rowsSnapshot = readPlannedBoardCache()?.rows;
-        patchPlannedRows((rows) =>
-          applyPlannedAgendaMove(rows, date, itemId, targetRank),
-        );
-        try {
-          const data = await moveAgendaItemMutation.mutateAsync({
-            id: itemId,
-            input: { sort_order: targetRank },
-          });
-          mergePlannedItem(data.item);
-        } catch (err) {
-          if (rowsSnapshot) restorePlannedRows(rowsSnapshot);
-          setActionError(plannedMoveError(err));
-        }
-      }
-      endPlannedMove(taskId);
-      return;
-    }
-    const input: RescheduleAgendaItemInput =
-      targetRank === undefined ? { date } : { date, sort_order: targetRank };
-    try {
-      const data = await rescheduleAgendaItemMutation.mutateAsync({
-        id: itemId,
-        input,
-      });
-      mergePlannedItem(data.item);
-    } catch (err) {
-      setActionError(
-        `Moved to Planned, but could not move it to ${label}: ${plannedMoveError(err)}`,
-      );
-      refreshPlannedBoard();
-    } finally {
-      endPlannedMove(taskId);
-    }
-  };
-
-  /** Non-PLANNED → Undated / column body: status + Board rank in one `/move`,
-   *  then the explicit unschedule only if the task arrived with a dated row.
-   *  Same two-phase publication as `joinDated`. */
-  const joinUndated = async (
-    taskId: string,
-    targetRank: number,
-  ): Promise<void> => {
-    if (!beginPlannedMove(taskId)) return;
-    await cancelPlannedRead();
-    let first: MoveTaskResponse;
-    try {
-      first = await moveTaskMutation.mutateAsync({
-        id: taskId,
-        input: { status: 'PLANNED', sort_order: targetRank },
-      });
-    } catch (err) {
-      setActionError(plannedMoveError(err));
-      endPlannedMove(taskId);
-      return;
-    }
-
-    let board;
-    try {
-      board = await getPlannedBoard();
-    } catch (err) {
-      // Same honest-state policy as `joinDated`: never paint a PLANNED task
-      // without its row (that would flash a false Undated card). Refetch both
-      // reads and leave the source column as-is until they land.
-      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
-      refreshPlannedBoard();
-      setActionError(
-        `Moved to Planned, but could not move it to Undated: ${plannedMoveError(err)}`,
-      );
-      endPlannedMove(taskId);
-      return;
-    }
-    setPlannedBoardCache(board);
-    setTasks((prev) => replaceCachedTask(prev, first.task));
-    const row = board.rows.find((entry) => entry.task_id === taskId);
-    // Rowless or already-undated is the target: nothing left to write.
-    if (!row || row.undated || !row.item_id) {
-      endPlannedMove(taskId);
-      return;
-    }
-    try {
-      const data = await rescheduleAgendaItemMutation.mutateAsync({
-        id: row.item_id,
-        input: { unschedule: true },
-      });
-      mergePlannedItem(data.item, true);
-    } catch (err) {
-      setActionError(
-        `Moved to Planned, but could not move it to Undated: ${plannedMoveError(err)}`,
-      );
-      refreshPlannedBoard();
-    } finally {
-      endPlannedMove(taskId);
-    }
-  };
-
-  /** Carries one `resolvePlannedDrop` decision out. Each handler owns its own
-   *  in-flight lock, snapshot and banner. */
-  const executePlannedDecision = async (
-    taskId: string,
-    decision: PlannedDropDecision,
-  ): Promise<void> => {
-    switch (decision.kind) {
-      case 'reorderDated':
-        await reorderDated(
-          taskId,
-          decision.group,
-          decision.itemId,
-          decision.targetRank,
-        );
-        return;
-      case 'moveToDate':
-        await moveToDate(
-          taskId,
-          decision.group.date!,
-          decision.itemId,
-          decision.targetRank,
-        );
-        return;
-      case 'unschedule':
-        await unschedule(taskId, decision.itemId);
-        return;
-      case 'reorderUndated':
-        await reorderUndated(decision.taskId, decision.targetRank);
-        return;
-      case 'joinDated':
-        await joinDated(taskId, decision.group, decision.targetRank);
-        return;
-      case 'joinUndated':
-        await joinUndated(taskId, decision.targetRank);
-        return;
-      case 'none':
-      case 'leavePlanned':
-        return;
-    }
-  };
-
-  /** Resolves a drop against the displayed (filtered + capped) lists and
-   *  starts the optimistic move, or does nothing (dropped back onto its own
-   *  slot). A drop onto In Progress is a plain `/move` — it starts the card
-   *  even while other tasks already run (IN_PROGRESS is a column, not a
-   *  singleton lock). */
-  const handleDragEnd = (event: DragEndEvent) => {
-    const { active, over } = event;
-    // Capture the preview BEFORE clearing it: the drop resolves against the
-    // columns as the pointer saw them during the drag.
-    const preview = dragItemsRef.current;
-    setActiveDrag(null);
-    // The preview is throwaway — clearing restores the committed columns
-    // even when the /move below fails and reverts `tasks`.
-    setDragItems(null);
-    // The group placeholder is throwaway too: never let it outlive the drag.
-    plannedHoverRef.current = null;
-    setPlannedHover(null);
-    if (!over || typeof active.id !== 'string') return;
-    const activeId = active.id;
-
-    const activeTask = tasksRef.current.find((task) => task.id === activeId);
-    if (!activeTask) return;
-
-    const overId = over.id;
-
-    // ── Planned column (ADR 0014 § DnD matrix) ────────────────────────
-    // Only ids that belong to the CURRENT grouped Planned render count: a
-    // card, a group section, or the column's padding. When the placement read
-    // is missing/errored (`!plannedReady`) this whole branch is off and the
-    // flat path below keeps the old Board semantics, so a column-body drop is
-    // a plain status/rank `/move`, not a guessed date write.
+  /** Resolves one drop and starts the matching optimistic move. */
+  const handleBoardDrop = (drop: BoardDrop) => {
+    const { activeId, activeTask, overId, overIsSelf, preview } = drop;
     const plannedTarget =
-      typeof overId === 'string' ? plannedTargetForOver(overId) : null;
+      !overIsSelf && plannedReady
+        ? plannedTargetForOver(overId, plannedGroups)
+        : null;
     if (plannedTarget) {
-      // The committed grouping still holds the mover, so its own group is
-      // resolvable even while the flat preview has moved it elsewhere.
       const activeGroup = plannedGroupOfTask(plannedGroups, activeId);
       const decision = resolvePlannedDrop({
         activeTaskId: activeId,
@@ -1326,8 +580,6 @@ export function BoardPage() {
       });
       if (decision.kind === 'none') {
         const targetGroup = plannedTargetGroup(plannedTarget, plannedGroups);
-        // Prefer the rowless explanation when both apply: without an
-        // `agenda_items` row there is no date write to perform at all.
         const rowless =
           targetGroup?.date != null &&
           activeTask.status === 'PLANNED' &&
@@ -1342,9 +594,6 @@ export function BoardPage() {
           targetGroup.date < plannedToday &&
           activeGroup?.id !== targetGroup.id
         ) {
-          // A past dated group is readable but refuses date changes. Say so
-          // instead of leaving an inexplicably inert drop (a same-group reorder
-          // is not a date change and never reaches this branch).
           setActionError('Past days are read-only on the Board.');
         }
         return;
@@ -1353,75 +602,57 @@ export function BoardPage() {
         void executePlannedDecision(activeId, decision);
         return;
       }
-      // `leavePlanned` (a Planned target that is not PLANNED — unreachable in
-      // the grouped render) falls through to the flat path.
     }
 
-    // `over` is either a card (task id) or a column (`column:<status>`).
-    // Dest IDENTITY prefers the preview column (where the pointer last saw
-    // things); every index math stays on committed `tasksForColumn` — the
-    // preview decides where the card goes, never what gets sent.
-    let destStatus: TaskStatus;
-    let destIndex: number; // view index in the dest column's displayed list
-    // Only the self-over branch yields a PREVIEW index; it is already shaped
-    // for `remaining` and must skip destIndexInRemaining (dropInsertIndex).
-    let overIsSelf = false;
-    if (typeof overId === 'string' && overId.startsWith(COLUMN_ID_PREFIX)) {
-      destStatus = overId.slice(COLUMN_ID_PREFIX.length) as TaskStatus;
-      // Column-body drop means append. The committed length (mover counted)
-      // is what the hoist expects: in-column it becomes remaining.length,
-      // cross-column it already is. The preview index would read one short.
-      destIndex = tasksForColumn(destStatus).length; // end (0 when empty)
-    } else if (typeof overId === 'string' && overId === activeId) {
-      // Dropped onto the mover's own ghost: its committed status is still
-      // the SOURCE column, so resolve through the preview — trusting
-      // `overTask.status` here would collapse a cross-column hover into a
-      // same-slot no-op.
-      overIsSelf = true;
-      destStatus =
-        (preview !== null ? columnOf(preview, activeId) : null) ??
-        activeTask.status;
-      const previewIdx = preview?.[destStatus]?.indexOf(activeId) ?? -1;
-      destIndex =
-        previewIdx >= 0
-          ? previewIdx
-          : tasksForColumn(destStatus).findIndex(
-              (task) => task.id === activeId,
-            );
-      if (destIndex === -1) return; // unresolvable slot (filtered/capped out)
-    } else if (typeof overId === 'string') {
-      const overTask = tasksRef.current.find((task) => task.id === overId);
-      if (!overTask) return;
-      destStatus =
-        (preview !== null ? columnOf(preview, overId) : null) ??
-        overTask.status;
-      const destShown = tasksForColumn(destStatus);
-      destIndex = destShown.findIndex((task) => task.id === overId);
-      if (destIndex === -1) return; // not displayed (filtered out) — ignore
-    } else {
+    const target = resolveFlatDropTarget({
+      activeId,
+      activeStatus: activeTask.status,
+      overId,
+      committedItems: itemsByColumn,
+      previewItems: preview,
+    });
+    if (!target) return;
+    const { destStatus, destIndex, remainingShaped } = target;
+    if (
+      isFlatDropNoop({
+        activeId,
+        activeStatus: activeTask.status,
+        target,
+        committedItems: itemsByColumn,
+      })
+    ) {
       return;
     }
 
     const destShown = tasksForColumn(destStatus);
     const remaining = destShown.filter((task) => task.id !== activeId);
-    // The mover's shown index, hoisted so the same-slot no-op can compare
-    // against the unadjusted destIndex and the rank lookup can skip the
-    // mover (dropInsertIndex) — a card/column destIndex counts the mover,
-    // `remaining` does not, so the raw index would read the NEXT card when
-    // moving down. Self-over destIndex skips the hoist (already
-    // remaining-shaped).
     const oldIndex = destShown.findIndex((task) => task.id === activeId);
-
-    // Same column + same slot = no movement: never call the API.
-    if (destStatus === activeTask.status) {
-      const slot = destIndex >= remaining.length ? remaining.length : destIndex;
-      if (oldIndex !== -1 && slot === oldIndex) return;
-    }
-
-    const insertIndex = dropInsertIndex(destIndex, oldIndex, overIsSelf);
+    const insertIndex = dropInsertIndex(destIndex, oldIndex, remainingShaped);
     const destSortOrder = resolveSortOrder(remaining, insertIndex, destStatus);
-
     void performMove(activeId, destStatus, destSortOrder);
+  };
+
+  const handleDragEnd = (event: DragEndEvent) => {
+    const completion = drag.completeDrag(event);
+    if (!completion) return;
+    const preview = resolveBoardDragPreview({
+      activeId: completion.activeId,
+      activeTask: completion.activeTask,
+      hoverTarget: completion.lastTarget,
+      itemsByColumn,
+      plannedGroups,
+      plannedRowsByTask,
+      taskById,
+      plannedToday,
+      plannedReady,
+    }).previewItems;
+    handleBoardDrop({
+      activeId: completion.activeId,
+      activeTask: completion.activeTask,
+      overId: completion.overId,
+      overIsSelf: completion.overIsSelf,
+      preview,
+    });
   };
 
   /** TaskModal's immediate status change (ADR 0002 § UI): a drop with no
@@ -1430,33 +661,19 @@ export function BoardPage() {
    *  OPEN appends, pause prepends Planned, complete/discard/hand-off
    *  prepend). A status pill to IN_PROGRESS is a plain `/move` — it starts the
    *  card even while other tasks run. Optimistic, then ONE `/move`;
-   *  `sendMoveRequest` already owns the revert and the banner. Returns the
+   *  `moveTaskToStatus` owns the per-task revert and the banner. Returns the
    *  error message for the form (null on success). The modal stays open;
    *  `task` in props updates via this merge. */
-  const handleMoveTask = async (
-    taskId: string,
-    status: TaskStatus,
-  ): Promise<string | null> => {
-    const snapshot = tasksRef.current;
-    const current = snapshot.find((entry) => entry.id === taskId);
-    const destRank = defaultMoveRank(
-      current?.status ?? status,
-      status,
-      snapshot,
-      taskId,
-    );
-    setTasks((prev) => applyOptimisticMove(prev, taskId, status, destRank));
-    return sendMoveRequest(taskId, { status }, snapshot, (data) => {
-      setTasks((prev) => replaceCachedTask(prev, data.task));
+  const handleMoveTask = (taskId: string, status: TaskStatus) =>
+    moveTaskToStatus(taskId, status, (task) => {
       // Keep the modal's `task` prop in sync so the selected pill follows
       // the server — the modal stays open after a status change.
       setTaskForm((prev) =>
-        prev && prev.mode === 'edit' && prev.task?.id === data.task.id
-          ? { ...prev, task: preserveTaskAgenda(prev.task, data.task) }
+        prev && prev.mode === 'edit' && prev.task?.id === task.id
+          ? { ...prev, task: preserveTaskAgenda(prev.task, task) }
           : prev,
       );
     });
-  };
 
   /** TaskModal's immediate agenda change. PLANNED date/unschedule reuse the
    *  Planned column's optimistic flows; every other move is one mutation plus
@@ -1488,7 +705,7 @@ export function BoardPage() {
         item = data.item;
         if (item.task) setTasks((prev) => replaceCachedTask(prev, item!.task));
       } catch (err) {
-        error = plannedMoveError(err);
+        error = err instanceof Error ? err.message : 'Move failed';
         setActionError(error);
       }
     }
@@ -1706,11 +923,11 @@ export function BoardPage() {
     // server's column default for a create (OPEN → dest; `defaultMoveRank`
     // mirrors it — do NOT hardcode 0, a Planned-append dest would flash the
     // card at the head), then persist with ONE /move that OMITS sort_order.
-    const snapshotBeforeOptimistic = tasksRef.current;
+    const tasksBeforeMove = tasksRef.current;
     const destRank = defaultMoveRank(
       'OPEN',
       dest,
-      snapshotBeforeOptimistic,
+      tasksBeforeMove,
       data.task.id,
     );
     const moveBody: MoveTaskInput = { status: dest };
@@ -1726,12 +943,12 @@ export function BoardPage() {
         input: moveBody,
       });
     } catch (err) {
-      // Failure — network or HTTP (401 missing Google token, 400, …):
-      // restore the pre-move snapshot, then ensure the created card is
-      // present as OPEN/Backlog at the server-assigned append rank (the
-      // orphan stays — the server owns the create, nothing to undo).
-      // Banner, close (null closes the modal).
-      setTasks(() => [data.task, ...snapshotBeforeOptimistic]);
+      // Never wipe later successful moves: swap only the created card back
+      // to its server-returned OPEN/Backlog rank (the orphan stays).
+      setTasks((prev) => [
+        data.task,
+        ...prev.filter((entry) => entry.id !== data.task.id),
+      ]);
       const message = err instanceof Error ? err.message : 'Move failed';
       setActionError(message);
       closeTaskForm();
@@ -1957,20 +1174,13 @@ export function BoardPage() {
                 off-screen column. The row stays centered and overflows
                 sideways on narrow screens, and `mb-24` sits the scrollbar
                 just above the floating nav. */
-        <DndContext
-          sensors={sensors}
-          collisionDetection={boardCollisionDetection}
-          onDragStart={handleDragStart}
-          onDragOver={handleDragOver}
+        <BoardDndProvider
+          scrollerRef={scrollerRef}
+          activeTask={drag.activeTask}
+          onDragStart={drag.dragHandlers.onDragStart}
+          onDragOver={drag.dragHandlers.onDragOver}
           onDragEnd={handleDragEnd}
-          onDragCancel={() => {
-            setActiveDrag(null);
-            // Discard the preview or a cancelled cross-column hover would
-            // leave the ghost parked in dest.
-            setDragItems(null);
-            plannedHoverRef.current = null;
-            setPlannedHover(null);
-          }}
+          onDragCancel={drag.dragHandlers.onDragCancel}
         >
           <div
             ref={scrollerRef}
@@ -1978,7 +1188,7 @@ export function BoardPage() {
               'mb-24 min-h-0 flex-1 overflow-x-auto overflow-y-hidden pb-2',
               // mandatory snap fights dnd-kit: it writes scrollLeft every frame and
               // the browser snaps back, so a card can never reach an off-screen column.
-              activeDrag === null &&
+              drag.activeId === null &&
                 'max-md:snap-x max-md:snap-mandatory max-md:scroll-px-4',
             )}
           >
@@ -1989,6 +1199,7 @@ export function BoardPage() {
                   column={column}
                   tasks={displayTasks(column.status)}
                   items={displayItems[column.status]}
+                  committedEmpty={itemsByColumn[column.status].length === 0}
                   movingIds={movingIds}
                   onEditTask={openEditTask}
                   onToggleFocus={handleToggleFocus}
@@ -2001,28 +1212,16 @@ export function BoardPage() {
                   }
                   plannedToday={plannedToday}
                   plannedPreview={
-                    column.status === 'PLANNED' ? plannedHover : null
+                    column.status === 'PLANNED' ? plannedPreview : null
                   }
                   plannedReady={plannedReady}
-                  hiddenTaskId={
-                    column.status === 'PLANNED'
-                      ? (activeDrag?.id ?? null)
-                      : null
-                  }
+                  draggingTaskId={drag.activeId}
+                  draggingTask={drag.activeTask}
                 />
               ))}
             </div>
           </div>
-
-          {/* Slightly elevated copy of the card following the pointer */}
-          <DragOverlay>
-            {activeDrag && (
-              <div className="cursor-grabbing opacity-90 shadow-2xl ring-1 ring-border/60 rounded-lg">
-                <TaskCard task={activeDrag} />
-              </div>
-            )}
-          </DragOverlay>
-        </DndContext>
+        </BoardDndProvider>
       )}
 
       {/* Mobile filters sheet (below md — the inline row is `hidden md:block`

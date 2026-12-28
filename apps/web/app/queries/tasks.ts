@@ -65,7 +65,9 @@ export function setTasksCache(
 // optimistic paint (`setTasksCache` / `applyOptimisticMove`) and merge the
 // authoritative row on success — `invalidateQueries(['tasks'])` on success
 // would fight applyOptimisticMove's sibling-rank contract, so it is never
-// used here.
+// used here. Deliberate exception: a failed optimistic move whose rollback
+// had to skip a sibling-rank field already repainted by another write
+// invalidates `['tasks']` once no board move is in flight so ranks converge.
 //
 // `['agenda']` is a different story: a task's ONE agenda row carries its
 // scheduling intent, while the task's status is workflow (status/dates are

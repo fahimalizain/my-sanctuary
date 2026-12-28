@@ -13,6 +13,7 @@ import type {
   TaskRecord,
   TaskStatus,
 } from '@/app/types';
+import { COLUMN_ID_PREFIX } from './board-model';
 
 /** Every group's droppable id starts with this prefix, so a group id can
  *  never collide with a task id (mirrors `column:` on the flat Board). */
@@ -186,6 +187,58 @@ export function visiblePlannedPreviewIndex(
   if (previewIndex === null) return null;
   const visibleLength = visiblePlannedTaskIds(group, hiddenTaskId).length;
   return Math.min(Math.max(previewIndex, 0), visibleLength);
+}
+
+export type PlannedGroupSlot =
+  | { kind: 'task'; taskId: string }
+  | { kind: 'ghost'; taskId: string }
+  | { kind: 'placeholder' };
+
+/** Slot plan for one Planned group while a drag is live. A lifted card keeps
+ *  a same-height ghost in its source slot while another group/column is
+ *  previewed (only placeholder insertion moves layout); hovering its own
+ *  group replaces that ghost with a same-height dashed placeholder at the
+ *  target slot. */
+export function planPlannedGroupSlots({
+  group,
+  draggingTaskId,
+  previewIndex,
+}: {
+  group: PlannedBoardGroup;
+  draggingTaskId: string | null;
+  previewIndex: number | null;
+}): PlannedGroupSlot[] {
+  const inGroup =
+    draggingTaskId !== null && group.taskIds.includes(draggingTaskId);
+  const slots: PlannedGroupSlot[] = [];
+
+  if (!inGroup) {
+    for (const taskId of group.taskIds) slots.push({ kind: 'task', taskId });
+    if (previewIndex !== null) insertPlaceholder(slots, previewIndex);
+    return slots;
+  }
+
+  if (previewIndex === null) {
+    for (const taskId of group.taskIds) {
+      slots.push(
+        taskId === draggingTaskId
+          ? { kind: 'ghost', taskId }
+          : { kind: 'task', taskId },
+      );
+    }
+    return slots;
+  }
+
+  for (const taskId of group.taskIds) {
+    if (taskId !== draggingTaskId) slots.push({ kind: 'task', taskId });
+  }
+  insertPlaceholder(slots, previewIndex);
+  return slots;
+}
+
+function insertPlaceholder(slots: PlannedGroupSlot[], index: number): void {
+  const at = Math.min(Math.max(index, 0), slots.length);
+  slots.splice(at, 0, { kind: 'placeholder' });
 }
 
 function tasksOfGroup(
@@ -468,6 +521,81 @@ export function resolvePlannedDrop({
       activeTaskId,
     ),
   };
+}
+
+/** Resolves an over id to a Planned surface target, or null outside the
+ *  grouped Planned column. Callers gate this on `plannedReady`. */
+export function plannedTargetForOver(
+  overId: string,
+  groups: PlannedBoardGroup[],
+): PlannedDropTarget | null {
+  if (overId.startsWith(COLUMN_ID_PREFIX)) {
+    return overId === `${COLUMN_ID_PREFIX}PLANNED` ? { kind: 'column' } : null;
+  }
+  if (groups.some((group) => group.id === overId)) {
+    return { kind: 'group', groupId: overId };
+  }
+  if (plannedGroupOfTask(groups, overId)) {
+    return { kind: 'card', taskId: overId };
+  }
+  return null;
+}
+
+export function plannedTargetGroup(
+  target: PlannedDropTarget,
+  groups: PlannedBoardGroup[],
+): PlannedBoardGroup | null {
+  if (target.kind === 'column') {
+    return groups.find((group) => group.undated) ?? null;
+  }
+  if (target.kind === 'group') {
+    return groups.find((group) => group.id === target.groupId) ?? null;
+  }
+  return plannedGroupOfTask(groups, target.taskId);
+}
+
+export interface PlannedHoverPreview {
+  groupId: string;
+  index: number;
+}
+
+/** Maps a drop decision + hovered target to the dashed placeholder slot, or
+ *  null when the preview should paint nothing. */
+export function plannedHoverForDecision(
+  decision: PlannedDropDecision,
+  over: PlannedDropTarget,
+  groups: PlannedBoardGroup[],
+): PlannedHoverPreview | null {
+  const group = plannedTargetGroup(over, groups);
+  const cardIndex =
+    group && over.kind === 'card' ? group.taskIds.indexOf(over.taskId) : -1;
+  const hoverIndex = group
+    ? cardIndex >= 0
+      ? cardIndex
+      : group.taskIds.length
+    : 0;
+
+  switch (decision.kind) {
+    case 'reorderDated':
+    case 'reorderUndated':
+      return group ? { groupId: group.id, index: hoverIndex } : null;
+    case 'moveToDate':
+    case 'joinDated':
+      return decision.targetRank !== undefined && group
+        ? { groupId: group.id, index: hoverIndex }
+        : {
+            groupId: decision.group.id,
+            index: decision.group.taskIds.length,
+          };
+    case 'joinUndated': {
+      const undated = groups.find((entry) => entry.undated);
+      return undated ? { groupId: undated.id, index: hoverIndex } : null;
+    }
+    case 'unschedule':
+    case 'none':
+    case 'leavePlanned':
+      return null;
+  }
 }
 
 // ──────────────────────────────────────────
