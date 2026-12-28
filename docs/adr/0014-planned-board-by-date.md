@@ -7,6 +7,12 @@ Date: 2026-11-20
 > ADR 0013 remains the source of truth for the status/date split; this ADR
 > makes the Board's Planned column read and write that split. Every other
 > column keeps its flat `tasks.sort_order` behavior.
+>
+> Amendment (2026-12-28): a lifted Planned card keeps a same-height ghost in
+> its source slot until the preview moves it elsewhere; hovering its own
+> group replaces that slot with a same-height dashed placeholder at the drop
+> position, so the group never collapses under the pointer and the drop
+> matches the placeholder.
 
 ## Context
 

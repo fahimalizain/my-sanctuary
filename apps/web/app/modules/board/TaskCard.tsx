@@ -47,7 +47,11 @@ export function SortableTaskCard({
     <div
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
-      className={cn(isDragging && 'opacity-40')}
+      className={cn(
+        'transition-opacity',
+        disabled ? 'cursor-progress opacity-60' : isDragging && 'opacity-40',
+      )}
+      aria-busy={disabled || undefined}
       {...attributes}
       {...listeners}
     >
@@ -170,11 +174,9 @@ export function TaskCard({
                 aria-label={focused ? 'Unfocus' : 'Focus'}
                 aria-pressed={focused}
                 disabled={focusDisabled || !onToggleFocus}
-                // Pin presses must NOT open the edit modal and must NOT start
-                // a drag: pointerdown would reach the dnd-kit listeners on
-                // SortableTaskCard and click would reach the body's
-                // click-to-edit, so both stop propagation.
                 onPointerDown={(event) => event.stopPropagation()}
+                onMouseDown={(event) => event.stopPropagation()}
+                onTouchStart={(event) => event.stopPropagation()}
                 onClick={(event) => {
                   event.stopPropagation();
                   onToggleFocus?.(task);

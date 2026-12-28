@@ -1,5 +1,9 @@
 import { closestCenter, pointerWithin } from '@dnd-kit/core';
-import type { CollisionDetection } from '@dnd-kit/core';
+import type {
+  AutoScrollOptions,
+  Collision,
+  CollisionDetection,
+} from '@dnd-kit/core';
 import type { TaskStatus } from '@/app/types';
 // No cycle: board-model never imports this file.
 import {
@@ -139,6 +143,71 @@ export function dropInsertIndex(
   return overIsSelf ? destIndex : destIndexInRemaining(destIndex, oldIndex);
 }
 
+/** Preview columns derived from committed columns + the current hover target.
+ *  Never cumulative: moving off a capped column restores its #20, and hovering
+ *  the active ghost is a no-op instead of a container flip-flop. */
+export function previewBoardItems(
+  committed: BoardColumnItems,
+  activeId: string,
+  hoverTarget: string | null,
+  plannedTarget: boolean,
+): BoardColumnItems {
+  if (!hoverTarget || hoverTarget === activeId) return committed;
+  if (plannedTarget) return removeFromPreview(committed, activeId);
+  return applyDragOverPreview(committed, activeId, hoverTarget);
+}
+
+export interface FlatDropTarget {
+  destStatus: TaskStatus;
+  /** View index in the committed dest column (or preview-shaped for self-over). */
+  destIndex: number;
+  overIsSelf: boolean;
+}
+
+/** Resolves the flat drop target from the preview shown during the drag. */
+export function resolveFlatDropTarget({
+  activeId,
+  activeStatus,
+  overId,
+  committedItems,
+  previewItems,
+}: {
+  activeId: string;
+  activeStatus: TaskStatus;
+  overId: string;
+  committedItems: BoardColumnItems;
+  previewItems: BoardColumnItems;
+}): FlatDropTarget | null {
+  if (overId.startsWith(COLUMN_ID_PREFIX)) {
+    const status = overId.slice(COLUMN_ID_PREFIX.length) as TaskStatus;
+    if (!Object.hasOwn(committedItems, status)) return null;
+    return {
+      destStatus: status,
+      destIndex: committedItems[status].length,
+      overIsSelf: false,
+    };
+  }
+  if (overId === activeId) {
+    const destStatus = columnOf(previewItems, activeId) ?? activeStatus;
+    const previewIndex = previewItems[destStatus].indexOf(activeId);
+    const committedIndex = committedItems[destStatus].indexOf(activeId);
+    const destIndex =
+      previewIndex >= 0
+        ? previewIndex
+        : committedIndex >= 0
+          ? committedIndex
+          : -1;
+    if (destIndex === -1) return null;
+    return { destStatus, destIndex, overIsSelf: true };
+  }
+  const destStatus =
+    columnOf(previewItems, overId) ?? columnOf(committedItems, overId);
+  if (destStatus === null) return null;
+  const destIndex = committedItems[destStatus].indexOf(overId);
+  if (destIndex === -1) return null;
+  return { destStatus, destIndex, overIsSelf: false };
+}
+
 // DnD activation constraints (ADR 0002 § DnD): the sensor constants live
 // here so BoardPage, the comments there and the tests below cannot drift.
 
@@ -151,12 +220,15 @@ export const TOUCH_DND_DELAY_MS = 250;
 /** If the finger moves more than this (px) during the delay, cancel the drag. */
 export const TOUCH_DND_TOLERANCE_PX = 8;
 
-// After the board columns stretch to the leftover viewport height (f5e07c8,
-// 3c154e3), `closestCorners` snaps to a neighboring card whose corners are
-// closer than the tall empty body under the pointer — a drop aimed at column
-// A's empty space can land on a card in column B. Pointer-inside wins here;
-// only when the pointer sits in a gap (between columns, or outside them) do
-// we fall back to the nearest *column* — never a card.
+/** Narrow edge bands (fractions of the scrollable box) with a slow, steady
+ *  interval; the default 20% band scrolls at ~2px/ms and is hard to control. */
+export const BOARD_AUTO_SCROLL: AutoScrollOptions = {
+  threshold: { x: 0.04, y: 0.09 },
+  acceleration: 4,
+  interval: 16,
+  layoutShiftCompensation: false,
+};
+
 export type BoardDroppableType = 'task' | 'column' | 'planned-group';
 
 /** Which pointer-within hit wins: the nearest card (insert at that index),
@@ -175,30 +247,184 @@ export function pickPointerHit(
   return columnHit ? columnHit.id : null;
 }
 
-export const boardCollisionDetection: CollisionDetection = (args) => {
-  const pointerHits = pointerWithin(args);
-  if (pointerHits.length === 0) {
-    // Pointer in a gap or off the board: nearest column only — a card can
-    // never win from outside, that is the cross-column snap bug.
-    return closestCenter({
-      ...args,
-      droppableContainers: args.droppableContainers.filter(
-        (container) => container.data.current?.type === 'column',
-      ),
-    });
+export interface ColumnCardRect {
+  id: string;
+  top: number;
+  bottom: number;
+}
+
+/** Inside a non-empty flat column, a pointer in a gap resolves to a card:
+ *  keep the last hovered card while the pointer stays in that column, else
+ *  the nearest card by pointer Y. Only empty space below the last card
+ *  returns the column id (append). */
+export function resolveFlatColumnGapTarget({
+  columnId,
+  cards,
+  pointerY,
+  lastCardId,
+}: {
+  columnId: string;
+  cards: readonly ColumnCardRect[];
+  pointerY: number;
+  lastCardId: string | null;
+}): string {
+  if (cards.length === 0) return columnId;
+  const sorted = [...cards].sort((a, b) => a.top - b.top);
+  const last = sorted[sorted.length - 1];
+  if (pointerY > last.bottom) return columnId;
+
+  if (lastCardId !== null) {
+    const sticky = sorted.find((card) => card.id === lastCardId);
+    if (sticky) return sticky.id;
   }
 
-  // Annotate each hit with its droppable type. The container rides along on
-  // the collision itself — the containers array has no `.get` lookup.
-  const hits: Array<{ id: string; type?: BoardDroppableType }> =
-    pointerHits.map((hit) => ({
+  let nearest = sorted[0];
+  let nearestDistance = Math.abs(pointerY - (nearest.top + nearest.bottom) / 2);
+  for (let i = 1; i < sorted.length; i += 1) {
+    const card = sorted[i];
+    const distance = Math.abs(pointerY - (card.top + card.bottom) / 2);
+    if (distance < nearestDistance) {
+      nearest = card;
+      nearestDistance = distance;
+    }
+  }
+  return nearest.id;
+}
+
+export interface BoardCollisionOptions {
+  getViewportRect: () => {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  } | null;
+  isBlockedPoint?: (x: number, y: number) => boolean;
+}
+
+export interface BoardCollisionDetection extends CollisionDetection {
+  reset: () => void;
+}
+
+/** Board collision: pointer-inside wins (card > planned group > column), with
+ *  flat-column gaps resolved to their nearest/sticky card. Outside the column
+ *  viewport (or over the floating nav) there is no target, so the drop
+ *  cancels; gaps between columns still resolve to the nearest column. */
+export function createBoardCollisionDetection(
+  options: BoardCollisionOptions,
+): BoardCollisionDetection {
+  const lastCardByColumn = new Map<string, string>();
+  let activeColumnStatus: string | null = null;
+
+  const noteColumn = (status: string) => {
+    if (activeColumnStatus === status) return;
+    activeColumnStatus = status;
+    lastCardByColumn.clear();
+  };
+
+  const detect: CollisionDetection = (args) => {
+    const pointer = args.pointerCoordinates;
+    const viewport = options.getViewportRect();
+    if (!pointer || !viewport) return [];
+    const { x, y } = pointer;
+    if (
+      x < viewport.left ||
+      x > viewport.right ||
+      y < viewport.top ||
+      y > viewport.bottom ||
+      options.isBlockedPoint?.(x, y)
+    ) {
+      lastCardByColumn.clear();
+      activeColumnStatus = null;
+      return [];
+    }
+
+    const pointerHits = pointerWithin(args);
+    if (pointerHits.length === 0) {
+      return closestCenter({
+        ...args,
+        droppableContainers: args.droppableContainers.filter(
+          (container) => container.data.current?.type === 'column',
+        ),
+      });
+    }
+
+    const hits: Array<{
+      id: string;
+      type?: BoardDroppableType;
+      hit: Collision;
+    }> = pointerHits.map((hit) => ({
       id: String(hit.id),
       type: hit.data?.droppableContainer?.data.current?.type,
+      hit,
     }));
 
-  const picked = pickPointerHit(hits);
-  if (picked === null) return pointerHits;
-  // Only the picked collision may win — the raw list's first entry could
-  // otherwise be a column while the pointer actually sits on its card.
-  return pointerHits.filter((hit) => String(hit.id) === picked);
-};
+    const picked = pickPointerHit(hits);
+    const pickedHit =
+      picked === null ? undefined : hits.find((hit) => hit.id === picked);
+    if (!pickedHit) return pointerHits;
+
+    const container = pickedHit.hit.data?.droppableContainer;
+    const data = container?.data.current;
+    if (data?.type === 'column') {
+      const columnStatus = String(data.status ?? '');
+      noteColumn(columnStatus);
+      if (data.flat !== false) {
+        const status = columnStatus;
+        const cards: ColumnCardRect[] = [];
+        for (const candidate of args.droppableContainers) {
+          if (
+            candidate.data.current?.type !== 'task' ||
+            candidate.data.current?.status !== status ||
+            String(candidate.id) === String(args.active.id)
+          ) {
+            continue;
+          }
+          const rect = args.droppableRects.get(candidate.id);
+          if (rect) {
+            cards.push({
+              id: String(candidate.id),
+              top: rect.top,
+              bottom: rect.bottom,
+            });
+          }
+        }
+        const targetId = resolveFlatColumnGapTarget({
+          columnId: pickedHit.id,
+          cards,
+          pointerY: y,
+          lastCardId: lastCardByColumn.get(status) ?? null,
+        });
+        if (targetId !== pickedHit.id) {
+          const cardContainer = args.droppableContainers.find(
+            (candidate) => String(candidate.id) === targetId,
+          );
+          if (cardContainer) {
+            lastCardByColumn.set(status, targetId);
+            return [
+              {
+                id: targetId,
+                data: { droppableContainer: cardContainer, value: 0 },
+              },
+            ];
+          }
+        }
+      }
+      return [pickedHit.hit];
+    }
+
+    if (data?.type === 'task' && pickedHit.id !== String(args.active.id)) {
+      if (typeof data.status === 'string') {
+        noteColumn(data.status);
+        lastCardByColumn.set(data.status, pickedHit.id);
+      }
+    }
+    return [pickedHit.hit];
+  };
+
+  const collision = detect as BoardCollisionDetection;
+  collision.reset = () => {
+    lastCardByColumn.clear();
+    activeColumnStatus = null;
+  };
+  return collision;
+}

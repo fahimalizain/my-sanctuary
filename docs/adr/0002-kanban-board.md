@@ -45,6 +45,20 @@ Date: 2026-08-19
 > Amendment (2026-08-23): the board category filter panel pins explicit
 > selections as checkbox rows above the scrolling tree. § UI is amended.
 
+> Amendment (2026-12-28): DnD hardening. Sensors are MouseSensor (8px) and
+> TouchSensor (250ms hold, 8px tolerance); touch horizontal swipes pan the
+> board while vertical swipes scroll the column. Only a drop inside the
+> board's column viewport commits — releasing over the page header, filter
+> chrome, floating nav, or outside cancels. Gaps between columns resolve to
+> the nearest column; gaps inside a flat column resolve to the nearest/last
+> card, and only empty space below the last card appends. Terminal previews
+> derive from committed state plus the current hover (leaving Done restores
+> #20). Auto-scroll uses a narrow ~50–70px edge band at a moderate interval,
+> with layout-shift compensation off. A failed `/move` rolls back only that
+> task (never a whole-board snapshot), and a card with a move in flight shows
+> a pending style. The focus pin never starts a drag. § DnD and § UI
+> (optimistic failure) are amended.
+
 ## Context
 
 `/lists` is a list-colored pile of tasks. We are replacing it in the nav with a status kanban at `/board`. This ADR is slice 0 of 5: it locks the design for the board. Nothing is implemented yet; later slices implement against this document the same way ADR 0001 was the source of truth for watch channels.

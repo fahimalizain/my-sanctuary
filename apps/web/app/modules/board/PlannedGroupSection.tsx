@@ -7,12 +7,9 @@ import { useMemo, type ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 import type { TaskRecord } from '@/app/types';
 import { agendaDateLabel } from '../home/agenda-helpers';
-import {
-  visiblePlannedPreviewIndex,
-  visiblePlannedTaskIds,
-} from './planned-board';
+import { planPlannedGroupSlots } from './planned-board';
 import type { PlannedBoardGroup } from './planned-board';
-import { SortableTaskCard } from './TaskCard';
+import { SortableTaskCard, TaskCard } from './TaskCard';
 
 /** One date group inside the Board's Planned column (ADR 0014): a sticky day
  *  header, then a droppable body holding that day's `agenda_sort_order` pile.
@@ -32,7 +29,9 @@ export function PlannedGroupSection({
   tasks,
   today,
   previewIndex,
-  hiddenTaskId,
+  sourceMovedAway,
+  draggingTaskId,
+  draggingTask,
   movingIds,
   onEditTask,
   onToggleFocus,
@@ -45,9 +44,10 @@ export function PlannedGroupSection({
   today: string;
   /** The page's placeholder index when the dragover targets THIS group. */
   previewIndex: number | null;
-  /** The card dnd-kit is lifting. Its committed group stays rendered so this
-   *  body remains a drop target, but the card itself is hidden here. */
-  hiddenTaskId: string | null;
+  /** The lifted source card is previewed in another group or flat column. */
+  sourceMovedAway: boolean;
+  draggingTaskId: string | null;
+  draggingTask: TaskRecord | null;
   movingIds: Set<string>;
   onEditTask: (task: TaskRecord) => void;
   onToggleFocus?: (task: TaskRecord) => void;
@@ -57,7 +57,15 @@ export function PlannedGroupSection({
     id: group.id,
     data: { type: 'planned-group', groupId: group.id },
   });
-  const visibleTaskIds = visiblePlannedTaskIds(group, hiddenTaskId);
+  const slots = planPlannedGroupSlots({
+    group,
+    draggingTaskId,
+    previewIndex,
+    sourceMovedAway,
+  });
+  const visibleTaskIds = slots
+    .filter((slot) => slot.kind === 'task')
+    .map((slot) => slot.taskId);
   // `isOver` only wins when the group BODY is the collision; hovering one of
   // its cards must still light the group, like the flat column's ring.
   const { over } = useDndContext();
@@ -68,48 +76,49 @@ export function PlannedGroupSection({
     () => new Map(tasks.map((task) => [task.id, task])),
     [tasks],
   );
-  // `previewIndex` is computed against the COMMITTED group and already names
-  // the visible insertion slot (downward moves land after the hovered card;
-  // removing the hidden mover shifts the card into the same index). Clamp it
-  // to the visible pile.
-  const placeholderIndex =
-    visiblePlannedPreviewIndex(group, hiddenTaskId, previewIndex) ?? -1;
 
-  const cards: ReactNode[] = [];
-  visibleTaskIds.forEach((taskId, index) => {
-    if (index === placeholderIndex) {
-      cards.push(
+  const cards: ReactNode[] = slots.map((slot) => {
+    if (slot.kind === 'placeholder') {
+      return (
+        <div key="planned-group-placeholder" aria-hidden className="relative">
+          {draggingTask ? (
+            <div className="invisible">
+              <TaskCard task={draggingTask} />
+            </div>
+          ) : (
+            <div className="h-12" />
+          )}
+          <div className="pointer-events-none absolute inset-0 rounded-lg border-2 border-dashed border-primary/50 bg-primary/5" />
+        </div>
+      );
+    }
+    const task =
+      byId.get(slot.taskId) ??
+      (draggingTask?.id === slot.taskId ? draggingTask : undefined);
+    if (!task) return null;
+    if (slot.kind === 'ghost') {
+      return (
         <div
-          key="planned-group-placeholder"
+          key={`planned-group-ghost-${slot.taskId}`}
           aria-hidden
-          className="h-12 rounded-lg border border-dashed border-primary/50 bg-primary/5"
-        />,
+          className="pointer-events-none opacity-30"
+        >
+          <TaskCard task={task} />
+        </div>
       );
     }
-    const task = byId.get(taskId);
-    if (task) {
-      cards.push(
-        <SortableTaskCard
-          key={task.id}
-          task={task}
-          columnStatus="PLANNED"
-          onEdit={onEditTask}
-          onToggleFocus={onToggleFocus}
-          focusDisabled={focusDisabled}
-          disabled={movingIds.has(task.id)}
-        />,
-      );
-    }
-  });
-  if (placeholderIndex === visibleTaskIds.length) {
-    cards.push(
-      <div
-        key="planned-group-placeholder"
-        aria-hidden
-        className="h-12 rounded-lg border border-dashed border-primary/50 bg-primary/5"
-      />,
+    return (
+      <SortableTaskCard
+        key={task.id}
+        task={task}
+        columnStatus="PLANNED"
+        onEdit={onEditTask}
+        onToggleFocus={onToggleFocus}
+        focusDisabled={focusDisabled}
+        disabled={movingIds.has(task.id)}
+      />
     );
-  }
+  });
 
   return (
     <section
@@ -132,7 +141,7 @@ export function PlannedGroupSection({
         </span>
       </header>
       <div className="min-h-10 rounded-lg p-1">
-        {group.undated && visibleTaskIds.length === 0 && cards.length === 0 && (
+        {group.undated && slots.length === 0 && (
           <p className="px-1 py-1.5 text-sm italic text-muted-foreground/70">
             Nothing undated — drop here
           </p>
