@@ -75,6 +75,7 @@ import {
   planOpenItem,
   planWaitingToDateSecondWrite,
   PLANNED_DROPPABLE_ID,
+  preserveTaskAgenda,
   previousHistoryWindow,
   recordHistoryAutoPage,
   replaceCachedTask,
@@ -96,6 +97,7 @@ import {
   visibleAgendaDays,
   waitingSectionLabel,
   WAITING_DAY_ID_PREFIX,
+  withTaskAgendaFromItem,
 } from './agenda-helpers';
 
 // ── Fixtures ────────────────────────────────────────────────────────────
@@ -2335,6 +2337,134 @@ test('replaceCachedTask: nothing to replace keeps the same reference', () => {
   assert.equal(replaceCachedTask(tasks, null), tasks);
   assert.equal(replaceCachedTask(tasks, undefined), tasks);
   assert.equal(replaceCachedTask(tasks, task('missing', 'OPEN')), tasks);
+});
+
+test('preserveTaskAgenda: omitted agenda keeps the old value; null/object overwrite', () => {
+  const oldAgenda = {
+    item_id: 'item-1',
+    local_date: TODAY,
+    undated: false,
+  };
+  const previous: TaskRecord = { ...task('a', 'PLANNED'), agenda: oldAgenda };
+  const omitted: TaskRecord = task('a', 'PLANNED');
+  const kept = preserveTaskAgenda(previous, omitted);
+  assert.notEqual(kept, omitted);
+  assert.deepEqual(kept.agenda, oldAgenda);
+
+  const cleared: TaskRecord = { ...task('a', 'OPEN'), agenda: null };
+  assert.equal(preserveTaskAgenda(previous, cleared), cleared);
+  assert.equal(preserveTaskAgenda(previous, cleared).agenda, null);
+
+  const moved: TaskRecord = {
+    ...task('a', 'OPEN'),
+    agenda: { item_id: 'item-2', local_date: '2026-08-24', undated: false },
+  };
+  assert.equal(preserveTaskAgenda(previous, moved), moved);
+});
+
+test('preserveTaskAgenda: an undated row moving to today drops its stale agenda', () => {
+  const undatedPrevious: TaskRecord = {
+    ...task('a', 'PLANNED'),
+    agenda: { item_id: 'item-1', local_date: '2076-08-23', undated: true },
+  };
+  for (const status of ['IN_PROGRESS', 'WAITING'] as const) {
+    const fresh: TaskRecord = { ...task('a', status), sort_order: 2 };
+    const result = preserveTaskAgenda(undatedPrevious, fresh);
+    assert.equal(result, fresh);
+    assert.equal(result.agenda, undefined);
+  }
+  const datedPrevious: TaskRecord = {
+    ...task('a', 'PLANNED'),
+    agenda: { item_id: 'item-1', local_date: TODAY, undated: false },
+  };
+  assert.deepEqual(
+    preserveTaskAgenda(datedPrevious, task('a', 'IN_PROGRESS')).agenda,
+    datedPrevious.agenda,
+  );
+  assert.deepEqual(
+    preserveTaskAgenda(undatedPrevious, task('a', 'COMPLETED')).agenda,
+    undatedPrevious.agenda,
+  );
+  assert.deepEqual(
+    preserveTaskAgenda(undatedPrevious, task('a', 'OPEN')).agenda,
+    undatedPrevious.agenda,
+  );
+});
+
+test('replaceCachedTask: preserves cached agenda only when the response omits it', () => {
+  const cached: TaskRecord = {
+    ...task('a', 'OPEN'),
+    agenda: { item_id: 'item-1', local_date: TODAY, undated: false },
+  };
+  const omitted: TaskRecord = { ...task('a', 'PLANNED'), sort_order: 5 };
+  const kept = replaceCachedTask([cached], omitted);
+  assert.equal(kept[0].status, 'PLANNED');
+  assert.equal(kept[0].agenda, cached.agenda);
+
+  const cleared: TaskRecord = { ...omitted, agenda: null };
+  assert.equal(replaceCachedTask([cached], cleared)[0].agenda, null);
+  const moved: TaskRecord = {
+    ...omitted,
+    agenda: { item_id: 'item-2', local_date: '2026-08-24', undated: false },
+  };
+  assert.deepEqual(replaceCachedTask([cached], moved)[0].agenda, moved.agenda);
+});
+
+// ── withTaskAgendaFromItem ──────────────────────────────────────────────
+
+test('withTaskAgendaFromItem: patches a dated task agenda and ignores others', () => {
+  const tasks = [task('a', 'PLANNED'), task('b', 'OPEN')];
+  const dated: AgendaItemRecord = {
+    ...item('a', 0, '2026-08-25'),
+    id: 'item-a',
+    ref_id: 'a',
+  };
+  const next = withTaskAgendaFromItem(tasks, dated, TODAY);
+  assert.notEqual(next, tasks);
+  assert.deepEqual(next[0].agenda, {
+    item_id: 'item-a',
+    local_date: '2026-08-25',
+    undated: false,
+  });
+  assert.equal(next[1], tasks[1]);
+});
+
+test('withTaskAgendaFromItem: a row at the 10-year horizon is undated', () => {
+  const horizon = addMonthsClamp(TODAY, 120);
+  const atHorizon: AgendaItemRecord = {
+    ...item('a', 0, horizon),
+    id: 'item-a',
+    ref_id: 'a',
+  };
+  const next = withTaskAgendaFromItem([task('a', 'PLANNED')], atHorizon, TODAY);
+  assert.deepEqual(next[0].agenda, {
+    item_id: 'item-a',
+    local_date: horizon,
+    undated: true,
+  });
+  const before: AgendaItemRecord = {
+    ...item('a', 0, addMonthsClamp(TODAY, 120)),
+    id: 'item-a',
+    ref_id: 'a',
+    local_date: '2026-08-22',
+  };
+  assert.equal(
+    withTaskAgendaFromItem([task('a', 'PLANNED')], before, TODAY)[0].agenda
+      ?.undated,
+    false,
+  );
+});
+
+test('withTaskAgendaFromItem: non-task items and unknown ids keep the same array', () => {
+  const tasks = [task('a', 'PLANNED')];
+  const occurrence = occurrenceItem('c', 'pending');
+  assert.equal(withTaskAgendaFromItem(tasks, occurrence, TODAY), tasks);
+  const unknown: AgendaItemRecord = {
+    ...item('missing', 0),
+    id: 'item-x',
+    ref_id: 'missing',
+  };
+  assert.equal(withTaskAgendaFromItem(tasks, unknown, TODAY), tasks);
 });
 
 // ── crossDaySortOrder ───────────────────────────────────────────────────

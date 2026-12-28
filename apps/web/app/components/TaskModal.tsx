@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { Clock, Flag, Gauge, Loader2, Pin } from 'lucide-react';
+import {
+  CalendarDays,
+  ChevronDown,
+  Clock,
+  Flag,
+  Gauge,
+  Loader2,
+  Pin,
+} from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -8,7 +16,9 @@ import {
   DialogTitle,
   DialogDescription,
 } from '@/components/ui/dialog';
+import { AgendaDatePicker } from './AgendaDatePicker';
 import { CategoryPicker } from './CategoryPicker';
+import { browserCivilToday, taskScheduleOptions } from './task-schedule';
 import {
   useTitleClassification,
   type ClassifyStatus,
@@ -21,6 +31,7 @@ import {
   TASK_PRIORITIES,
   TASK_PRIORITY_LABELS,
   type ClassifyResponse,
+  type RescheduleAgendaItemInput,
   type TaskCategorySummary,
   type TaskDifficulty,
   type TaskPriority,
@@ -67,6 +78,16 @@ interface TaskModalProps {
    *  task is IN_PROGRESS — ListsPage omits it, so that modal never renders
    *  the control. */
   onToggleFocus?: (task: TaskRecord) => Promise<string | null>;
+  /** Immediate agenda date change (edit only). Return an error string to show
+   *  on the form, or null on success. When omitted, Scheduled renders
+   *  read-only. */
+  onReschedule?: (
+    task: TaskRecord,
+    input: RescheduleAgendaItemInput,
+  ) => Promise<string | null>;
+  /** The server's civil today for the date picker floor; falls back to the
+   *  browser's local date. */
+  serverToday?: string;
 }
 
 const difficultyConfig: Record<TaskDifficulty, { label: string }> = {
@@ -110,6 +131,8 @@ export function TaskModal({
   onDelete,
   onMove,
   onToggleFocus,
+  onReschedule,
+  serverToday,
 }: TaskModalProps) {
   const isEditing = !!task;
   // (Re)initialize the form when the dialog opens or the target task id
@@ -175,6 +198,7 @@ export function TaskModal({
   const [movingStatus, setMovingStatus] = useState(false);
   // A focus toggle is in flight — the Focus/Unfocus pill is disabled.
   const [focusPending, setFocusPending] = useState(false);
+  const [rescheduling, setRescheduling] = useState(false);
 
   // The category lock: an explicit user pick. Passed as `category_id` to
   // classify, so a locked title persists its affixes (e.g. "Work | SpicyHome")
@@ -365,7 +389,7 @@ export function TaskModal({
    *  selected pill follows the server; on error the message lands in
    *  `formError` and the modal stays open. */
   const runMove = async (dest: TaskStatus) => {
-    if (!task || !onMove) return;
+    if (!task || !onMove || movingStatus || rescheduling) return;
     setMovingStatus(true);
     setFormError(null);
     const error = await onMove(task.id, dest);
@@ -377,7 +401,8 @@ export function TaskModal({
    *  The parent merges the server rows into `task` so the pill follows; on
    *  error the message lands in `formError` and the modal stays open. */
   const runToggleFocus = async () => {
-    if (!task || !onToggleFocus || focusPending || movingStatus) return;
+    if (!task || !onToggleFocus || focusPending || movingStatus || rescheduling)
+      return;
     setFocusPending(true);
     setFormError(null);
     const error = await onToggleFocus(task);
@@ -385,14 +410,35 @@ export function TaskModal({
     if (error) setFormError(error);
   };
 
+  const runReschedule = async (input: RescheduleAgendaItemInput) => {
+    if (
+      !task ||
+      !onReschedule ||
+      rescheduling ||
+      movingStatus ||
+      saving ||
+      focusPending
+    ) {
+      return;
+    }
+    setRescheduling(true);
+    setFormError(null);
+    const error = await onReschedule(task, input);
+    setRescheduling(false);
+    if (error) setFormError(error);
+  };
+
   const handleStatusClick = (dest: TaskStatus) => {
-    if (!task || !onMove || movingStatus) return;
+    if (!task || !onMove || movingStatus || rescheduling) return;
     if (task.status === dest) return; // tapping the current status is a no-op
     // A pill to In Progress is a plain `/move` — it starts the card even
     // while other tasks already run (IN_PROGRESS is a column, not a
     // singleton lock).
     void runMove(dest);
   };
+
+  const scheduleToday = serverToday || browserCivilToday();
+  const schedule = task ? taskScheduleOptions(task, scheduleToday) : null;
 
   return (
     <>
@@ -657,7 +703,7 @@ export function TaskModal({
                           key={status}
                           type="button"
                           onClick={() => handleStatusClick(status)}
-                          disabled={movingStatus}
+                          disabled={movingStatus || rescheduling}
                           className={cn(
                             'flex items-center gap-2 px-4 py-2 rounded-xl border-2 text-sm font-medium transition-all disabled:cursor-not-allowed disabled:opacity-50',
                             task!.status === status
@@ -678,7 +724,9 @@ export function TaskModal({
                       <button
                         type="button"
                         onClick={() => void runToggleFocus()}
-                        disabled={focusPending || movingStatus || saving}
+                        disabled={
+                          focusPending || movingStatus || saving || rescheduling
+                        }
                         aria-pressed={task!.focused}
                         aria-label={task!.focused ? 'Unfocus' : 'Focus'}
                         className={cn(
@@ -741,6 +789,67 @@ export function TaskModal({
               </div>
             ) : null}
 
+            {isEditing && schedule && schedule.visible && (
+              <div className="space-y-2 mb-6">
+                <label className="text-sm font-medium text-foreground flex items-center gap-2">
+                  <CalendarDays className="h-4 w-4 text-muted-foreground" />
+                  Scheduled
+                  {rescheduling && (
+                    <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+                  )}
+                </label>
+                {onReschedule ? (
+                  <AgendaDatePicker
+                    label={task!.display_title}
+                    currentDate={task!.agenda?.local_date ?? scheduleToday}
+                    currentLabel={schedule.label}
+                    today={scheduleToday}
+                    triggerAriaLabel={`Change scheduled date for ${task!.display_title}`}
+                    triggerClassName="flex w-full items-center justify-between gap-2 rounded-xl border border-input bg-background px-4 py-3 text-left text-sm font-medium text-foreground transition-all hover:border-primary/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20 disabled:cursor-not-allowed disabled:opacity-50"
+                    triggerContent={(busy) => (
+                      <>
+                        <span className="min-w-0 flex-1 truncate">
+                          {schedule.label}
+                        </span>
+                        {busy ? (
+                          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />
+                        ) : (
+                          <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
+                        )}
+                      </>
+                    )}
+                    busy={rescheduling}
+                    disabled={
+                      Boolean(schedule.disabledReason) ||
+                      movingStatus ||
+                      saving ||
+                      focusPending
+                    }
+                    showOpenTaskHint={task!.status === 'OPEN'}
+                    canBacklog={schedule.canBacklog}
+                    canUnschedule={schedule.canUnschedule}
+                    backlogLabel="Move to backlog"
+                    onSelectDate={(date) => void runReschedule({ date })}
+                    onMoveToBacklog={() =>
+                      void runReschedule({ backlog: true })
+                    }
+                    onUnschedule={() =>
+                      void runReschedule({ unschedule: true })
+                    }
+                  />
+                ) : (
+                  <div className="w-full px-4 py-3 rounded-xl border border-input bg-muted/40 text-sm font-medium text-muted-foreground">
+                    {schedule.label}
+                  </div>
+                )}
+                {schedule.disabledReason && (
+                  <p className="text-xs text-muted-foreground">
+                    {schedule.disabledReason}
+                  </p>
+                )}
+              </div>
+            )}
+
             {/* Category — the lock picker above owns the choice now; the old
                 static edit-only tag is gone in favor of it. */}
 
@@ -756,7 +865,7 @@ export function TaskModal({
               <Button
                 variant="ghost"
                 onClick={handleDelete}
-                disabled={saving || movingStatus}
+                disabled={saving || movingStatus || rescheduling}
                 className="text-destructive hover:text-destructive hover:bg-destructive/10"
               >
                 Delete
@@ -778,6 +887,7 @@ export function TaskModal({
                 disabled={
                   saving ||
                   movingStatus ||
+                  rescheduling ||
                   !title.trim() ||
                   classifyStatus.state === 'loading' ||
                   classifyStatus.state === 'nomatch' ||
