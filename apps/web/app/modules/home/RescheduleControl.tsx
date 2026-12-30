@@ -85,7 +85,7 @@ export function RescheduleControl({
       triggerClassName={triggerClassName}
       busy={busy}
       disabled={disabled}
-      showOpenTaskHint={openTaskHint}
+      showPlansTaskHint={openTaskHint}
       canBacklog={canBacklog}
       canUnschedule={canUnscheduleItem}
       onSelectDate={(date) => onReschedule(item, date)}

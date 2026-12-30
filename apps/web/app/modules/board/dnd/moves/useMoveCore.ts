@@ -168,7 +168,7 @@ export function useMoveCore({
     if (!before) return [];
     const after = updater(before);
     const patches = capturePlannedRowPatches(before, after);
-    if (patches.length > 0) patchPlannedRows(() => after);
+    if (after !== before) patchPlannedRows(() => after);
     return patches;
   };
 
@@ -223,6 +223,7 @@ export function useMoveCore({
     moveErrorMessage,
     applyTaskUpdate,
     rollbackTasks,
+    readTasksCache,
     patchPlannedRows,
     applyOptimisticPlannedRows,
     rollbackPlannedRows,

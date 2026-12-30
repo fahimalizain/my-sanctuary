@@ -1,4 +1,7 @@
-import { setPlannedBoardCache } from '@/app/queries/board';
+import {
+  readPlannedBoardCache,
+  setPlannedBoardCache,
+} from '@/app/queries/board';
 import { queryKeys } from '@/app/queries/keys';
 import { getPlannedBoard } from '@/lib/api';
 import { queryClient } from '@/lib/queryClient';
@@ -8,16 +11,19 @@ import type {
   RescheduleAgendaItemInput,
   TaskRecord,
 } from '@/app/types';
-import {
-  agendaDateLabel,
-  replaceCachedTask,
-} from '../../../home/agenda-helpers';
-import { applyOptimisticMove } from '../../board-model';
+import { replaceCachedTask } from '../../../home/agenda-helpers';
+import { applyOptimisticMove, defaultMoveRank } from '../../board-model';
 import {
   applyPlannedAgendaMove,
   applyPlannedBoardReorder,
+  applyPlannedJoinTask,
+  joinPlannedRowOnDate,
   markPlannedRowUndated,
   movePlannedRowToDate,
+  plannedJoinMoveInput,
+  plannedJoinRankForDrop,
+  removePlannedTask,
+  settlePlannedJoinRow,
 } from '../../planned-board';
 import type { PlannedBoardGroup } from '../../planned-board';
 import type { PlannedRowPatch, TaskPatch } from '../optimistic-move';
@@ -30,11 +36,10 @@ import type {
 
 type PlannedWriteResult = { item: AgendaItemRecord } | { error: string };
 
-/** Planned column negotiated and two-write flows with row-level rollback
- *  (the mover and sibling agenda/board rank fields this write painted). */
+/** Planned column moves and joins with row-level rollback (the mover and
+ *  sibling agenda/board rank fields this write painted). */
 export function usePlannedMoves({
   setTasks,
-  plannedToday,
   moveTaskMutation,
   moveAgendaItemMutation,
   rescheduleAgendaItemMutation,
@@ -43,7 +48,6 @@ export function usePlannedMoves({
   setTasks: (
     updater: TaskRecord[] | ((prev: TaskRecord[]) => TaskRecord[]),
   ) => void;
-  plannedToday: string;
   moveTaskMutation: MoveTaskMutation;
   moveAgendaItemMutation: MoveAgendaItemMutation;
   rescheduleAgendaItemMutation: RescheduleAgendaItemMutation;
@@ -202,72 +206,69 @@ export function usePlannedMoves({
     if (!core.beginPlannedMove(taskId)) return;
     await cancelPlannedRead();
     const date = group.date!;
-    const label = agendaDateLabel(date, plannedToday);
-    let first: MoveTaskResponse;
-    try {
-      first = await moveTaskMutation.mutateAsync({
-        id: taskId,
-        input: { status: 'PLANNED' },
-      });
-    } catch (err) {
-      core.setActionError(core.moveErrorMessage(err));
-      core.endPlannedMove(taskId);
-      return;
+
+    const tasks = core.readTasksCache();
+    const active = tasks.find((task) => task.id === taskId);
+    const itemId = active?.agenda?.item_id;
+    const beforeRows = readPlannedBoardCache()?.rows;
+    const rank = plannedJoinRankForDrop(
+      beforeRows ?? [],
+      date,
+      targetRank,
+      active?.agenda,
+    );
+    const input = plannedJoinMoveInput(date, rank);
+
+    let addedRow = false;
+    let rowPatches: PlannedRowPatch[] = [];
+    let taskPatches: TaskPatch[] = [];
+    if (active && beforeRows) {
+      const boardRank = defaultMoveRank(
+        active.status,
+        'PLANNED',
+        tasks,
+        taskId,
+      );
+      addedRow = !beforeRows.some((row) => row.task_id === taskId);
+      taskPatches = core.applyTaskUpdate((prev) =>
+        applyPlannedJoinTask(prev, taskId, date, boardRank),
+      );
+      rowPatches = applyOptimisticPlannedRows((rows) =>
+        joinPlannedRowOnDate(
+          rows,
+          taskId,
+          itemId ?? null,
+          date,
+          boardRank,
+          rank,
+        ),
+      );
     }
 
-    let board;
     try {
-      board = await getPlannedBoard();
-    } catch (err) {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
-      refreshPlannedBoard();
-      core.setActionError(
-        `Moved to Planned, but could not move it to ${label}: ${core.moveErrorMessage(err)}`,
-      );
-      core.endPlannedMove(taskId);
-      return;
-    }
-    setPlannedBoardCache(board);
-    setTasks((prev) => replaceCachedTask(prev, first.task));
-    const row = board.rows.find((entry) => entry.task_id === taskId);
-    if (!row?.item_id) {
-      core.setActionError('Planned, but its agenda row is not ready yet.');
-      core.endPlannedMove(taskId);
-      return;
-    }
-    const itemId = row.item_id;
-    if (row.local_date === date) {
-      if (targetRank !== undefined) {
-        const patches = applyOptimisticPlannedRows((rows) =>
-          applyPlannedAgendaMove(rows, date, itemId, targetRank),
-        );
-        try {
-          const data = await moveAgendaItemMutation.mutateAsync({
-            id: itemId,
-            input: { sort_order: targetRank },
-          });
-          mergePlannedItem(data.item);
-        } catch (err) {
-          rollback(patches);
-          core.setActionError(core.moveErrorMessage(err));
-        }
-      }
-      core.endPlannedMove(taskId);
-      return;
-    }
-    const input: RescheduleAgendaItemInput =
-      targetRank === undefined ? { date } : { date, sort_order: targetRank };
-    try {
-      const data = await rescheduleAgendaItemMutation.mutateAsync({
-        id: itemId,
+      const data = await moveTaskMutation.mutateAsync({
+        id: taskId,
         input,
       });
-      mergePlannedItem(data.item);
-    } catch (err) {
-      core.setActionError(
-        `Moved to Planned, but could not move it to ${label}: ${core.moveErrorMessage(err)}`,
+      const agenda = data.task.agenda;
+      core.patchPlannedRows((rows) =>
+        settlePlannedJoinRow(
+          rows,
+          taskId,
+          agenda?.item_id ?? itemId ?? null,
+          agenda?.local_date ?? date,
+          data.task.sort_order,
+        ),
       );
-      refreshPlannedBoard();
+      setTasks((prev) => replaceCachedTask(prev, data.task));
+      core.reconcileAfterSkipped({ planned: true });
+    } catch (err) {
+      rollback(rowPatches, taskPatches);
+      if (addedRow) {
+        core.patchPlannedRows((rows) => removePlannedTask(rows, taskId));
+      }
+      core.setActionError(core.moveErrorMessage(err));
+      core.reconcileAfterSkipped({ tasks: true, planned: true });
     } finally {
       core.endPlannedMove(taskId);
     }

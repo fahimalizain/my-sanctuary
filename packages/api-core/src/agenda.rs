@@ -142,8 +142,8 @@ use crate::categories::{
 };
 use crate::config::OAuthConfig;
 use crate::models::{
-    AgendaItem, CalendarEvent, GoogleCalendar, NewEventInput, Routine, RoutineOccurrence, Task,
-    TaskCategory, TaskCategoryPattern, UpdateOccurrence,
+    AgendaItem, CalendarEvent, GoogleCalendar, NewAgendaItem, NewEventInput, Routine,
+    RoutineOccurrence, Task, TaskCategory, TaskCategoryPattern, UpdateOccurrence,
 };
 use crate::oauth::HttpClient;
 use crate::repo::{
@@ -803,6 +803,23 @@ pub(crate) fn planning_horizon_date(today: &str) -> Result<String, AgendaError> 
 // POST /api/agenda/items/:id/move — reorder within the date's pile
 // ──────────────────────────────────────────
 
+/// Reorders an existing row within its date pile (the agenda `/move` rule).
+async fn reorder_on_date(
+    agenda_repo: &dyn AgendaItemRepo,
+    user_id: &str,
+    item: &AgendaItem,
+    sort_order: i64,
+) -> Result<(), AgendaError> {
+    if item.sort_order == sort_order {
+        return Ok(());
+    }
+    agenda_repo
+        .shift_sort_order(user_id, &item.local_date, sort_order, 1)
+        .await?;
+    agenda_repo.set_sort_order(&item.id, sort_order).await?;
+    Ok(())
+}
+
 /// `POST /api/agenda/items/:id/move` → `{"item":…}`.
 ///
 /// Reorders **that item's date pile only**: every peer ranked at or after the
@@ -835,12 +852,7 @@ pub async fn move_agenda_item(
     if item.user_id != user_id {
         return Err(AgendaError::NotFound);
     }
-    if item.sort_order != sort_order {
-        agenda_repo
-            .shift_sort_order(user_id, &item.local_date, sort_order, 1)
-            .await?;
-        agenda_repo.set_sort_order(id, sort_order).await?;
-    }
+    reorder_on_date(agenda_repo, user_id, &item, sort_order).await?;
     let taxonomy = load_taxonomy_seeded(list_repo, category_repo, user_id).await?;
     let moved = agenda_repo.get_by_id(id).await?.ok_or(AgendaError::NotFound)?;
     let view = embed_item(
@@ -1096,11 +1108,7 @@ pub async fn reschedule_agenda_item(
         // chronologically, so the string compare IS the civil-date compare;
         // today itself is allowed.
         let (today, _time_zone) = user_today(calendars, user_id, now_unix).await?;
-        if date < today {
-            return Err(AgendaError::Invalid(
-                "cannot reschedule into the past".to_string(),
-            ));
-        }
+        ensure_placement_not_past(&date, &today)?;
         // Same date → 200 no-op: nothing moves, nothing is shifted (a named
         // `sort_order` is ignored — same-day placement is `/move`), and no
         // status transition happens even though an `OPEN` row parked on the
@@ -1121,19 +1129,9 @@ pub async fn reschedule_agenda_item(
         }
         // The 10-year line is EXCLUSIVE (ADR 0007): `today+10y - 1` is a real
         // day, `today+10y` itself is already the backlog region.
-        if date >= planning_horizon_date(&today)? {
-            return Err(AgendaError::Invalid(
-                "cannot reschedule more than 10 years ahead".to_string(),
-            ));
-        }
+        ensure_placement_below_horizon(&date, &today)?;
         // Only validated when the row is actually going to be placed.
-        if let Some(rank) = sort_order {
-            if rank < 0 {
-                return Err(AgendaError::Invalid(
-                    "sort_order must be a non-negative integer".to_string(),
-                ));
-            }
-        }
+        ensure_non_negative_day_rank(sort_order)?;
 
         match item.kind.as_str() {
             AGENDA_KIND_OCCURRENCE => {
@@ -1195,11 +1193,59 @@ fn reschedule_task_error(err: TasksError) -> AgendaError {
     }
 }
 
+/// Rejects an explicit placement target before civil today.
+fn ensure_placement_not_past(date: &str, today: &str) -> Result<(), AgendaError> {
+    if date < today {
+        return Err(AgendaError::Invalid(
+            "cannot reschedule into the past".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects an explicit placement target at/after the exclusive 10-year line.
+fn ensure_placement_below_horizon(date: &str, today: &str) -> Result<(), AgendaError> {
+    if date >= planning_horizon_date(today)?.as_str() {
+        return Err(AgendaError::Invalid(
+            "cannot reschedule more than 10 years ahead".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects a negative day rank.
+fn ensure_non_negative_day_rank(sort_order: Option<i64>) -> Result<(), AgendaError> {
+    if let Some(rank) = sort_order {
+        if rank < 0 {
+            return Err(AgendaError::Invalid(
+                "sort_order must be a non-negative integer".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates `/move`'s `date` and day rank with reschedule's rules; returns the canonical date.
+pub(crate) async fn validate_move_date(
+    calendars: &dyn CalendarRepo,
+    user_id: &str,
+    date: &str,
+    sort_order: Option<i64>,
+    now_unix: i64,
+) -> Result<String, AgendaError> {
+    let date = parse_date(date)?;
+    let (today, _time_zone) = user_today(calendars, user_id, now_unix).await?;
+    ensure_placement_not_past(&date, &today)?;
+    ensure_placement_below_horizon(&date, &today)?;
+    ensure_non_negative_day_rank(sort_order)?;
+    Ok(date)
+}
+
 /// Places a membership row on another date's pile: a named `sort_order`
 /// shifts that day's peers at/after the rank up one first (the moving row is
 /// not on that date yet, so it is never shifted), an omitted one appends at
 /// `max+1` (0 when the pile is empty). Same gap semantics as `/move`.
-async fn place_on_date(
+pub(crate) async fn place_on_date(
     agenda_repo: &dyn AgendaItemRepo,
     user_id: &str,
     id: &str,
@@ -1219,6 +1265,63 @@ async fn place_on_date(
     };
     agenda_repo.set_local_date(id, date, rank).await?;
     Ok(())
+}
+
+/// Places a task's single agenda row on `date` at an optional day rank.
+pub(crate) async fn place_task_row_on_date(
+    agenda_repo: &dyn AgendaItemRepo,
+    user_id: &str,
+    task_id: &str,
+    date: &str,
+    sort_order: Option<i64>,
+) -> Result<(), AgendaError> {
+    let Some(item) = agenda_repo
+        .get_by_ref(user_id, AGENDA_KIND_TASK, task_id)
+        .await?
+    else {
+        let rank = match sort_order {
+            Some(rank) => {
+                agenda_repo.shift_sort_order(user_id, date, rank, 1).await?;
+                rank
+            }
+            None => agenda_repo
+                .max_sort_order(user_id, date)
+                .await?
+                .map(|max| max + 1)
+                .unwrap_or(0),
+        };
+        let inserted = agenda_repo
+            .insert(NewAgendaItem {
+                user_id: user_id.to_string(),
+                local_date: date.to_string(),
+                kind: AGENDA_KIND_TASK.to_string(),
+                ref_id: task_id.to_string(),
+                sort_order: rank,
+            })
+            .await?;
+        if inserted.local_date != date {
+            // The insert was ignored by a racing row on another date. Any
+            // named rank's shift already happened above, so relocate directly.
+            match sort_order {
+                Some(rank) => agenda_repo.set_local_date(&inserted.id, date, rank).await?,
+                None => place_on_date(agenda_repo, user_id, &inserted.id, date, None).await?,
+            }
+        } else if let Some(rank) = sort_order {
+            if inserted.sort_order != rank {
+                // The insert was ignored by a racing row already on `date`;
+                // the pre-insert shift already made room for `rank`.
+                agenda_repo.set_sort_order(&inserted.id, rank).await?;
+            }
+        }
+        return Ok(());
+    };
+    if item.local_date == date {
+        if let Some(rank) = sort_order {
+            reorder_on_date(agenda_repo, user_id, &item, rank).await?;
+        }
+        return Ok(());
+    }
+    place_on_date(agenda_repo, user_id, &item.id, date, sort_order).await
 }
 
 /// The occurrence half of a reschedule:

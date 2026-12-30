@@ -56,9 +56,10 @@ them to today's exact sentinel.
 
 ### Status-only transitions
 
-These rules cover the `/move` matrix, the raw timer verbs `/start`, `/stop`,
-`/pause`, `/complete`, `/discard`, reopen, hand-off, and terminal -> terminal.
-They do not cover the explicit scheduling actions below.
+These rules cover the `/move` matrix without a `date`, the raw timer verbs
+`/start`, `/stop`, `/pause`, `/complete`, `/discard`, reopen, hand-off, and
+terminal -> terminal. They do not cover the explicit scheduling actions below
+or the `/move` date form.
 
 | Target status        | Existing dated row | Existing undated row      | No row                           |
 | -------------------- | ------------------ | ------------------------- | -------------------------------- |
@@ -89,6 +90,37 @@ Placement is **best-effort** and runs after the status and log writes: a
 placement failure must not 500 a transition whose Google write already
 landed. The status write is idempotent, so a retry is safe.
 
+### `/move` with a date
+
+`POST /api/tasks/:id/move` accepts one optional `date` (`YYYY-MM-DD`) so a
+status move can also schedule the task's single agenda row. `/move` **never
+touches the date unless the caller sends one**; without `date`, everything
+above is unchanged, including `sort_order` meaning the Board column rank.
+
+- `date` is accepted only when the **target** status is `PLANNED` or
+  `WAITING`; any other target with a `date` is a 400.
+- The date (canonical `YYYY-MM-DD`, in `[today, today + 10y)`) and
+  `sort_order` (non-negative) are validated with `reschedule`'s rules and
+  messages **before** any write or Google call, so an `IN_PROGRESS` →
+  `PLANNED`/`WAITING` move with an invalid date or rank closes no event.
+- Order is status first, then date: the status transition (its log and any
+  Google write) runs, then the row is placed on `date`. With `date`,
+  `sort_order` is the position **within that day**
+  (`agenda_items.sort_order`), exactly as in `reschedule { date, sort_order }`;
+  the Board column rank (`tasks.sort_order`) takes the normal column default
+  for the transition (`default_move_rank`).
+- Same status + `date` is not a no-op: the date / day position is applied with
+  **no** status log and **no** Board re-rank. A row already on that date takes
+  the named `sort_order` (agenda `/move` semantics) and is left byte-for-byte
+  untouched when `sort_order` is omitted, so a retry is idempotent.
+- A rowless task ends up with its row inserted on that date.
+- The "already on that date" check reads the row **after** the status
+  dispatch, which may itself date an undated row today.
+- Unlike the best-effort default placement, a failure to write an explicitly
+  requested date **is** returned as an error after the status committed; a
+  retry is idempotent.
+- A `date` equal to civil today is allowed.
+
 ### Self-heal (`ensure_task_items`, the `*/15` fill)
 
 The fill maintains the one-row invariant without overriding a real date:
@@ -105,17 +137,19 @@ The fill maintains the one-row invariant without overriding a real date:
 
 ### Explicit scheduling actions
 
-Only these actions move an existing dated row or clear a date. Status
-transitions may still date an undated or missing row as described above.
+Only these actions (and `/move` with its optional `date`, § `/move` with a
+date) move an existing dated row or clear a date. Status transitions without
+`date` may still date an undated or missing row as described above.
 
-| Action                            | Row                                                              | Status                                                                                                 |
-| --------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `reschedule { date }`             | moves to `date`, appended; same date is a no-op                  | `OPEN` -> `PLANNED` + `planned` log + Planned-column append; `PLANNED` and `WAITING` keep their status |
-| `reschedule { backlog: true }`    | moves to the sentinel                                            | `PLANNED` -> `OPEN` + `unplanned` log + Open-column append; already `OPEN` writes no log               |
-| `reschedule { unschedule: true }` | moves to the sentinel                                            | `PLANNED` stays `PLANNED`; no log, no Board re-rank                                                    |
-| `move-day-to-today`               | every movable row on a past date moves to today, order preserved | unchanged                                                                                              |
-| create                            | inserts on the sentinel                                          | `OPEN`                                                                                                 |
-| soft delete                       | row hard-deleted                                                 | -                                                                                                      |
+| Action                                    | Row                                                                                                                        | Status                                                                                                                                          |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reschedule { date }`                     | moves to `date`, appended; same date is a no-op                                                                            | `OPEN` -> `PLANNED` + `planned` log + Planned-column append; `PLANNED` and `WAITING` keep their status                                          |
+| `reschedule { backlog: true }`            | moves to the sentinel                                                                                                      | `PLANNED` -> `OPEN` + `unplanned` log + Open-column append; already `OPEN` writes no log                                                        |
+| `reschedule { unschedule: true }`         | moves to the sentinel                                                                                                      | `PLANNED` stays `PLANNED`; no log, no Board re-rank                                                                                             |
+| `move { status: PLANNED\|WAITING, date }` | moves to `date` at the named day rank or appended; same date with no rank is a no-op, with a rank applies the day position | status transition runs first; same status writes no log and no Board re-rank; `sort_order` is the day rank, Board rank takes the column default |
+| `move-day-to-today`                       | every movable row on a past date moves to today, order preserved                                                           | unchanged                                                                                                                                       |
+| create                                    | inserts on the sentinel                                                                                                    | `OPEN`                                                                                                                                          |
+| soft delete                               | row hard-deleted                                                                                                           | -                                                                                                                                               |
 
 - `reschedule { date }` requires `[today, today + 10y)` and keeps its existing
   rejections: occurrences other than `pending | skipped`, `IN_PROGRESS`
@@ -183,6 +217,9 @@ This is a clarification of the split above, not a new decision.
   may append the agenda row to its target day and may also append the Board
   rank when it changes status (`OPEN -> PLANNED`, and `{ "backlog": true }`
   appends the Open column); `{ "unschedule": true }` never re-ranks the Board.
+- A `/move` with `date` treats `sort_order` as the agenda rank on that day and
+  gives the Board rank the transition's column default; without `date`,
+  `/move` ranks the Board and leaves the agenda rank alone.
 - One rank cannot serve both: the Board orders one status across many dates,
   while Home orders one date across statuses. A single integer would have to
   satisfy both orders at once.
@@ -208,7 +245,7 @@ real status-move result (the old date), not the sentinel.
 - `reschedule_agenda_item` is the explicit date tool: `date` (with optional
   `sort_order`), `backlog: true`, or `unschedule: true`. It is the only tool
   that relocates a dated row or shelves one; `move_task` only dates a row that
-  was undated or missing.
+  was undated or missing and does not expose the API's `date` field.
 
 ### Migration
 
@@ -231,6 +268,9 @@ user can reschedule them.
 - `WAITING -> OPEN`/`PLANNED` needs two writes on the client to shelve. A
   failed second write leaves the new status with the old date, which is the
   honest result and what Home repaints.
+- A status move with an explicit `date` schedules the agenda row in the same
+  call for a `PLANNED`/`WAITING` target; a failed date write returns an error
+  after the status committed, and the retry is idempotent.
 - No backfill; the 10-year line and 50-year sentinel are recomputed from the
   server's civil today, so an old sentinel row remains undated.
 

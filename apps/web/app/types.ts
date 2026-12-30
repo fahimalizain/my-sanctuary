@@ -481,6 +481,8 @@ export interface UpdateTaskInput {
 export interface MoveTaskInput {
   status: TaskStatus;
   sort_order?: number;
+  /** Optional agenda date (ADR 0013 § `/move` with a date). */
+  date?: string;
 }
 
 // The envelope returned by POST /api/tasks/:id/move: the moved task and the

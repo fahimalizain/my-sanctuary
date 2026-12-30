@@ -43,12 +43,14 @@ import {
   useUpdateTask,
 } from '@/app/queries/tasks';
 import { useRescheduleAgendaItem } from '@/app/queries/agenda';
+import { setPlannedBoardCache } from '@/app/queries/board';
 import { queryKeys } from '@/app/queries/keys';
 import { queryClient } from '@/lib/queryClient';
 import { cn } from '@/lib/utils';
 // Lists is unlinked from the nav; one shared helper is fine to import across
 // modules — no new package.
 import { defaultMoveRank } from '../board/board-model';
+import { createScheduledTask } from '../board/create-scheduled-task';
 import {
   preserveTaskAgenda,
   replaceCachedTask,
@@ -58,6 +60,7 @@ import {
 import { browserCivilToday } from '@/app/components/task-schedule';
 import {
   TASK_PRIORITY_LABELS,
+  type AgendaResponse,
   type MoveTaskInput,
   type NewTaskInput,
   type RescheduleAgendaItemInput,
@@ -102,6 +105,9 @@ export function ListsPage() {
   // BoardPage).
   const tasksRef = useRef<TaskRecord[]>([]);
   tasksRef.current = tasks;
+  const serverToday =
+    queryClient.getQueryData<AgendaResponse>(queryKeys.agenda.current())
+      ?.today || browserCivilToday();
   // Action failures (delete 409, etc.): rendered as a banner above the
   // still-visible grid — cards are never unmounted by an action error.
   const [actionError, setActionError] = useState<string | null>(null);
@@ -352,7 +358,7 @@ export function ListsPage() {
         id: agenda.item_id,
         input,
       });
-      const today = browserCivilToday();
+      const today = serverToday;
       const nextAgenda = taskAgendaFromItem(data.item, today);
       const fresh = data.item.task;
       setTasks((prev) =>
@@ -393,6 +399,7 @@ export function ListsPage() {
     durationMinutes: number;
     priority: TaskPriority;
     difficulty: TaskDifficulty;
+    date?: string;
   }): Promise<string | null> => {
     if (!taskForm) return null;
     setActionError(null);
@@ -417,6 +424,42 @@ export function ListsPage() {
     } catch (err) {
       return err instanceof Error ? err.message : 'Save failed';
     }
+
+    if (taskForm.mode === 'create' && values.date) {
+      await createScheduledTask(
+        {
+          setTasks,
+          setPlannedBoardCache,
+          cancelPlannedRead: () =>
+            queryClient.cancelQueries({
+              queryKey: queryKeys.agenda.boardPlanned(),
+            }),
+          moveTask: (id, input) => moveTaskMutation.mutateAsync({ id, input }),
+          setActionError,
+          invalidateAfterFailure: () => {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.tasks.all,
+            });
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.agenda.all,
+            });
+          },
+          invalidateAfterSuccess: () => {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.agenda.boardPlanned(),
+            });
+          },
+        },
+        {
+          task: data.task,
+          date: values.date,
+          tasksBeforeMove: tasksRef.current,
+        },
+      );
+      closeTaskForm();
+      return null;
+    }
+
     // The response carries the computed category — reuse it directly so the
     // card regroups instantly (the task lands on the card whose
     // `inherited_list_id` matches; an untracked result stays hidden, which is
@@ -643,6 +686,7 @@ export function ListsPage() {
         onDelete={handleTaskDelete}
         onMove={handleMoveTask}
         onReschedule={handleRescheduleTask}
+        serverToday={serverToday}
       />
     </div>
   );

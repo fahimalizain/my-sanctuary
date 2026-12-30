@@ -16,8 +16,10 @@ import { useCategoriesQuery } from '@/app/queries/categories';
 import { useListsQuery } from '@/app/queries/lists';
 import {
   readPlannedBoardCache,
+  setPlannedBoardCache,
   usePlannedBoardQuery,
 } from '@/app/queries/board';
+import { createScheduledTask } from './create-scheduled-task';
 import {
   useMoveAgendaItem,
   useRescheduleAgendaItem,
@@ -866,6 +868,7 @@ export function BoardPage() {
     durationMinutes: number;
     priority: TaskPriority;
     difficulty: TaskDifficulty;
+    date?: string;
   }): Promise<string | null> => {
     if (!taskForm) return null;
     setActionError(null);
@@ -909,53 +912,89 @@ export function BoardPage() {
     // untracked result on create (create stays strict).
     const dest = taskForm.createStatus ?? 'OPEN';
 
-    // Destination is the create status itself: done, no useless same-status
-    // /move reorder. The server already returned the append rank (create
-    // appends Backlog); the column sorts by `sort_order`, so the card lands
-    // at the back automatically.
-    if (dest === 'OPEN') {
-      setTasks((prev) => [data.task, ...prev]);
-      closeTaskForm();
-      return null;
-    }
+    if (values.date === undefined) {
+      // Destination is the create status itself: done, no useless same-status
+      // /move reorder. The server already returned the append rank (create
+      // appends Backlog); the column sorts by `sort_order`, so the card lands
+      // at the back automatically.
+      if (dest === 'OPEN') {
+        setTasks((prev) => [data.task, ...prev]);
+        closeTaskForm();
+        return null;
+      }
 
-    // Otherwise create-then-move: optimistically place the card at the
-    // server's column default for a create (OPEN → dest; `defaultMoveRank`
-    // mirrors it — do NOT hardcode 0, a Planned-append dest would flash the
-    // card at the head), then persist with ONE /move that OMITS sort_order.
-    const tasksBeforeMove = tasksRef.current;
-    const destRank = defaultMoveRank(
-      'OPEN',
-      dest,
-      tasksBeforeMove,
-      data.task.id,
-    );
-    const moveBody: MoveTaskInput = { status: dest };
-    setTasks((prev) => [
-      { ...data.task, status: dest, sort_order: destRank },
-      ...prev,
-    ]);
-
-    let moveData: MoveTaskResponse;
-    try {
-      moveData = await moveTaskMutation.mutateAsync({
-        id: data.task.id,
-        input: moveBody,
-      });
-    } catch (err) {
-      // Never wipe later successful moves: swap only the created card back
-      // to its server-returned OPEN/Backlog rank (the orphan stays).
+      // Otherwise create-then-move: optimistically place the card at the
+      // server's column default for a create (OPEN → dest; `defaultMoveRank`
+      // mirrors it — do NOT hardcode 0, a Planned-append dest would flash the
+      // card at the head), then persist with ONE /move that OMITS sort_order.
+      const tasksBeforeMove = tasksRef.current;
+      const destRank = defaultMoveRank(
+        'OPEN',
+        dest,
+        tasksBeforeMove,
+        data.task.id,
+      );
+      const moveBody: MoveTaskInput = { status: dest };
       setTasks((prev) => [
-        data.task,
-        ...prev.filter((entry) => entry.id !== data.task.id),
+        { ...data.task, status: dest, sort_order: destRank },
+        ...prev,
       ]);
-      const message = err instanceof Error ? err.message : 'Move failed';
-      setActionError(message);
+
+      let moveData: MoveTaskResponse;
+      try {
+        moveData = await moveTaskMutation.mutateAsync({
+          id: data.task.id,
+          input: moveBody,
+        });
+      } catch (err) {
+        // Never wipe later successful moves: swap only the created card back
+        // to its server-returned OPEN/Backlog rank (the orphan stays).
+        setTasks((prev) => [
+          data.task,
+          ...prev.filter((entry) => entry.id !== data.task.id),
+        ]);
+        const message = err instanceof Error ? err.message : 'Move failed';
+        setActionError(message);
+        closeTaskForm();
+        return null;
+      }
+      // Move success: merge the authoritative row.
+      setTasks((prev) => replaceCachedTask(prev, moveData.task));
       closeTaskForm();
       return null;
     }
-    // Move success: merge the authoritative row.
-    setTasks((prev) => replaceCachedTask(prev, moveData.task));
+
+    // Date picked: create lands OPEN on the sentinel, then ONE /move with
+    // `{ status, date }` (sort_order omitted) plans or waits it on that day.
+    await createScheduledTask(
+      {
+        setTasks,
+        setPlannedBoardCache,
+        cancelPlannedRead: () =>
+          queryClient.cancelQueries({
+            queryKey: queryKeys.agenda.boardPlanned(),
+          }),
+        moveTask: (id, input) => moveTaskMutation.mutateAsync({ id, input }),
+        setActionError,
+        invalidateAfterFailure: () => {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.agenda.all,
+          });
+        },
+        invalidateAfterSuccess: () => {
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.agenda.boardPlanned(),
+          });
+        },
+      },
+      {
+        task: data.task,
+        date: values.date,
+        createStatus: taskForm.createStatus,
+        tasksBeforeMove: tasksRef.current,
+      },
+    );
     closeTaskForm();
     return null;
   };

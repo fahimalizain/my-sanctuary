@@ -546,14 +546,16 @@ fn respond_action(
 /// A move to IN_PROGRESS is just `start` and opens a NEW event even while
 /// other tasks already run (never a 409).
 ///
+/// Optional `date` (`PLANNED`/`WAITING` targets only, ADR 0013) schedules the agenda row.
+///
 /// The auth gate is **per action** (credential + token refresh only when Google
 /// would be touched):
 /// - `needs_google`: target is IN_PROGRESS (start), or the current status is
 ///   IN_PROGRESS and the target is not (exit: stop/pause/complete/discard).
 /// - Otherwise the session cookie or API key bearer is enough, like CRUD.
 ///
-/// Body faults (unknown status, negative `sort_order`) are 400; a missing/
-/// other-user/soft-deleted task is 404 (checked before the gate, so a
+/// Body faults (unknown status, negative `sort_order`, invalid `date`) are 400;
+/// a missing/other-user/soft-deleted task is 404 (checked before the gate, so a
 /// nonexistent task is never a 401).
 pub async fn move_task(
     mut req: Request,

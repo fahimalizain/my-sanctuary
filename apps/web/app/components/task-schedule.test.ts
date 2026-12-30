@@ -1,7 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { TaskRecord } from '../types';
-import { taskScheduleOptions } from './task-schedule';
+import {
+  createHighlightedStatus,
+  createScheduleLabel,
+  createSchedulePlansTask,
+  createScheduleTarget,
+  createScheduleVisible,
+  taskScheduleOptions,
+} from './task-schedule';
 
 const TODAY = '2026-08-23';
 
@@ -160,4 +167,42 @@ test('taskScheduleOptions offers backlog and unschedule per server rules', () =>
   assert.equal(waiting.disabledReason, null);
   assert.equal(waiting.canBacklog, false);
   assert.equal(waiting.canUnschedule, false);
+});
+
+test('createScheduleVisible shows the picker only for dateable create columns', () => {
+  assert.equal(createScheduleVisible(undefined), true);
+  assert.equal(createScheduleVisible('OPEN'), true);
+  assert.equal(createScheduleVisible('PLANNED'), true);
+  assert.equal(createScheduleVisible('WAITING'), true);
+  assert.equal(createScheduleVisible('IN_PROGRESS'), false);
+  assert.equal(createScheduleVisible('COMPLETED'), false);
+  assert.equal(createScheduleVisible('DISCARDED'), false);
+});
+
+test('createScheduleTarget plans unless the destination is WAITING', () => {
+  assert.equal(createScheduleTarget(undefined), 'PLANNED');
+  assert.equal(createScheduleTarget('OPEN'), 'PLANNED');
+  assert.equal(createScheduleTarget('PLANNED'), 'PLANNED');
+  assert.equal(createScheduleTarget('WAITING'), 'WAITING');
+});
+
+test('createHighlightedStatus follows a picked date', () => {
+  assert.equal(createHighlightedStatus('OPEN', false), 'OPEN');
+  assert.equal(createHighlightedStatus('OPEN', true), 'PLANNED');
+  assert.equal(createHighlightedStatus('PLANNED', true), 'PLANNED');
+  assert.equal(createHighlightedStatus('WAITING', false), 'WAITING');
+  assert.equal(createHighlightedStatus('WAITING', true), 'WAITING');
+});
+
+test('createSchedulePlansTask hints only for OPEN or Lists create', () => {
+  assert.equal(createSchedulePlansTask(undefined), true);
+  assert.equal(createSchedulePlansTask('OPEN'), true);
+  assert.equal(createSchedulePlansTask('PLANNED'), false);
+  assert.equal(createSchedulePlansTask('WAITING'), false);
+});
+
+test('createScheduleLabel defaults to Not scheduled and follows the picked day', () => {
+  assert.equal(createScheduleLabel(null, TODAY), 'Not scheduled');
+  assert.equal(createScheduleLabel(TODAY, TODAY), 'Today');
+  assert.equal(createScheduleLabel('2026-08-24', TODAY), 'Tomorrow');
 });
