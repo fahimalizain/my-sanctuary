@@ -72,7 +72,9 @@ function monthForPicker(itemDate: string, today: string): Date {
 }
 
 export interface AgendaDatePickerProps {
-  label: string;
+  /** `schedule` words the menu for a task that is being created. */
+  mode?: 'move' | 'schedule';
+  label?: string;
   currentDate: string;
   currentLabel: string;
   today: string;
@@ -82,16 +84,20 @@ export interface AgendaDatePickerProps {
   busy?: boolean;
   disabled?: boolean;
   showOpenTaskHint?: boolean;
+  showScheduleHint?: boolean;
+  canClear?: boolean;
   canBacklog?: boolean;
   canUnschedule?: boolean;
   backlogLabel?: string;
   onSelectDate: (date: string) => void;
+  onClear?: () => void;
   onMoveToBacklog?: () => void;
   onUnschedule?: () => void;
 }
 
 export function AgendaDatePicker({
-  label,
+  mode = 'move',
+  label = '',
   currentDate,
   currentLabel,
   today,
@@ -101,13 +107,17 @@ export function AgendaDatePicker({
   busy = false,
   disabled = false,
   showOpenTaskHint = false,
+  showScheduleHint = false,
+  canClear = false,
   canBacklog = false,
   canUnschedule = false,
   backlogLabel = 'Backlog',
   onSelectDate,
+  onClear,
   onMoveToBacklog,
   onUnschedule,
 }: AgendaDatePickerProps) {
+  const isSchedule = mode === 'schedule';
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<'menu' | 'calendar'>('menu');
   const [viewMonth, setViewMonth] = useState<Date>(() =>
@@ -149,6 +159,13 @@ export function AgendaDatePicker({
     setView('calendar');
   };
 
+  const handleClear = () => {
+    setOpen(false);
+    setView('menu');
+    wasCalendarRef.current = false;
+    onClear?.();
+  };
+
   const handleBacklog = () => {
     setOpen(false);
     setView('menu');
@@ -163,7 +180,9 @@ export function AgendaDatePicker({
     onUnschedule?.();
   };
 
-  const ariaLabel = triggerAriaLabel ?? `Move ${label} to another day`;
+  const ariaLabel =
+    triggerAriaLabel ??
+    (isSchedule ? 'Pick a date' : `Move ${label} to another day`);
   const content =
     typeof triggerContent === 'function'
       ? triggerContent(busy)
@@ -202,21 +221,37 @@ export function AgendaDatePicker({
         {view === 'menu' ? (
           <div className="flex flex-col">
             <header className="px-1.5 pb-1.5 pt-0.5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
-                Move to
-              </p>
-              <p
-                className="truncate text-sm font-semibold text-foreground"
-                title={label}
-              >
-                {label}
-              </p>
-              <p
-                className="truncate text-[11px] text-muted-foreground"
-                title={`Currently ${currentLabel}`}
-              >
-                Currently: {currentLabel}
-              </p>
+              {isSchedule ? (
+                <>
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
+                    Schedule
+                  </p>
+                  <p
+                    className="truncate text-[11px] text-muted-foreground"
+                    title={`Selected ${currentLabel}`}
+                  >
+                    Selected: {currentLabel}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
+                    Move to
+                  </p>
+                  <p
+                    className="truncate text-sm font-semibold text-foreground"
+                    title={label}
+                  >
+                    {label}
+                  </p>
+                  <p
+                    className="truncate text-[11px] text-muted-foreground"
+                    title={`Currently ${currentLabel}`}
+                  >
+                    Currently: {currentLabel}
+                  </p>
+                </>
+              )}
             </header>
 
             {presets.map((preset) => {
@@ -226,7 +261,11 @@ export function AgendaDatePicker({
                   key={preset.id}
                   type="button"
                   onClick={() => choose(preset.date)}
-                  aria-label={`Move ${label} to ${preset.label}, ${dateLabel}`}
+                  aria-label={
+                    isSchedule
+                      ? `Schedule for ${preset.label}, ${dateLabel}`
+                      : `Move ${label} to ${preset.label}, ${dateLabel}`
+                  }
                   className={MENU_ROW}
                 >
                   <CalendarClock className="h-4 w-4 shrink-0 text-muted-foreground" />
@@ -244,7 +283,9 @@ export function AgendaDatePicker({
               ref={pickDateRef}
               type="button"
               onClick={openCalendar}
-              aria-label={`Pick another day for ${label}`}
+              aria-label={
+                isSchedule ? 'Pick a date' : `Pick another day for ${label}`
+              }
               className={MENU_ROW}
             >
               <CalendarDays className="h-4 w-4 shrink-0 text-muted-foreground" />
@@ -257,10 +298,26 @@ export function AgendaDatePicker({
                 Moving to a day plans this task.
               </p>
             )}
+            {showScheduleHint && (
+              <p className="px-1.5 pb-0.5 pt-1 text-[11px] leading-snug text-muted-foreground/80">
+                Picking a day plans this task.
+              </p>
+            )}
 
-            {(canUnschedule || canBacklog) && (
+            {(canClear || canUnschedule || canBacklog) && (
               <>
                 <div className="my-1 h-px bg-border/70" />
+                {canClear && onClear && (
+                  <button
+                    type="button"
+                    onClick={handleClear}
+                    aria-label="Clear date"
+                    className={MENU_ROW}
+                  >
+                    <CalendarOff className="h-4 w-4 shrink-0 text-muted-foreground" />
+                    <span className="min-w-0 flex-1 truncate">Clear date</span>
+                  </button>
+                )}
                 {canUnschedule && (
                   <button
                     type="button"
@@ -293,6 +350,7 @@ export function AgendaDatePicker({
           </div>
         ) : (
           <RescheduleCalendar
+            mode={mode}
             label={label}
             currentDate={currentDate}
             today={today}
@@ -311,6 +369,7 @@ export function AgendaDatePicker({
 }
 
 function RescheduleCalendar({
+  mode,
   label,
   currentDate,
   today,
@@ -322,6 +381,7 @@ function RescheduleCalendar({
   backButtonRef,
   onSelect,
 }: {
+  mode: 'move' | 'schedule';
   label: string;
   currentDate: string;
   today: string;
@@ -411,7 +471,11 @@ function RescheduleCalendar({
               type="button"
               disabled={disabled}
               onClick={() => onSelect(date)}
-              aria-label={`Move ${label} to ${agendaShortDateLabel(date, today)}`}
+              aria-label={
+                mode === 'schedule'
+                  ? `Schedule for ${agendaShortDateLabel(date, today)}`
+                  : `Move ${label} to ${agendaShortDateLabel(date, today)}`
+              }
               aria-current={isToday ? 'date' : undefined}
               className={cn(
                 'flex h-9 w-full items-center justify-center rounded-full text-sm tabular-nums transition-colors',
@@ -436,7 +500,9 @@ function RescheduleCalendar({
       </div>
 
       <p className="px-1 pb-0.5 text-[11px] text-muted-foreground">
-        Pick a day to move it here.
+        {mode === 'schedule'
+          ? 'Pick a day to schedule it.'
+          : 'Pick a day to move it here.'}
       </p>
     </div>
   );

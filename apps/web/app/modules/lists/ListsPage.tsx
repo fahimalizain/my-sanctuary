@@ -43,22 +43,28 @@ import {
   useUpdateTask,
 } from '@/app/queries/tasks';
 import { useRescheduleAgendaItem } from '@/app/queries/agenda';
+import { setPlannedBoardCache } from '@/app/queries/board';
 import { queryKeys } from '@/app/queries/keys';
 import { queryClient } from '@/lib/queryClient';
 import { cn } from '@/lib/utils';
 // Lists is unlinked from the nav; one shared helper is fine to import across
 // modules — no new package.
 import { defaultMoveRank } from '../board/board-model';
+import { joinPlannedRowOnDate } from '../board/planned-board';
 import {
   preserveTaskAgenda,
   replaceCachedTask,
   taskAgendaFromItem,
   withTaskAgendaFromItem,
 } from '../home/agenda-helpers';
-import { browserCivilToday } from '@/app/components/task-schedule';
+import {
+  browserCivilToday,
+  createScheduleTarget,
+} from '@/app/components/task-schedule';
 import {
   TASK_PRIORITY_LABELS,
   type MoveTaskInput,
+  type MoveTaskResponse,
   type NewTaskInput,
   type RescheduleAgendaItemInput,
   type TaskDifficulty,
@@ -393,6 +399,7 @@ export function ListsPage() {
     durationMinutes: number;
     priority: TaskPriority;
     difficulty: TaskDifficulty;
+    date?: string;
   }): Promise<string | null> => {
     if (!taskForm) return null;
     setActionError(null);
@@ -417,6 +424,80 @@ export function ListsPage() {
     } catch (err) {
       return err instanceof Error ? err.message : 'Save failed';
     }
+
+    if (taskForm.mode === 'create' && values.date) {
+      const date = values.date;
+      const target = createScheduleTarget();
+      const tasksBeforeMove = tasksRef.current;
+      const destRank = defaultMoveRank(
+        'OPEN',
+        target,
+        tasksBeforeMove,
+        data.task.id,
+      );
+      const itemId = data.task.agenda?.item_id ?? null;
+      await queryClient.cancelQueries({
+        queryKey: queryKeys.agenda.boardPlanned(),
+      });
+      setPlannedBoardCache((prev) =>
+        prev
+          ? {
+              ...prev,
+              rows: joinPlannedRowOnDate(
+                prev.rows,
+                data.task.id,
+                itemId,
+                date,
+                destRank,
+              ),
+            }
+          : prev,
+      );
+      setTasks((prev) => [
+        {
+          ...data.task,
+          status: target,
+          sort_order: destRank,
+          agenda: itemId
+            ? { item_id: itemId, local_date: date, undated: false }
+            : data.task.agenda,
+        },
+        ...prev.filter((entry) => entry.id !== data.task.id),
+      ]);
+
+      let moveData: MoveTaskResponse;
+      try {
+        moveData = await moveTaskMutation.mutateAsync({
+          id: data.task.id,
+          input: { status: target, date },
+        });
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : 'Move failed');
+        closeTaskForm();
+        void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.agenda.all });
+        return null;
+      }
+      const agenda = moveData.task.agenda;
+      setPlannedBoardCache((prev) =>
+        prev
+          ? {
+              ...prev,
+              rows: joinPlannedRowOnDate(
+                prev.rows,
+                data.task.id,
+                agenda?.item_id ?? itemId,
+                agenda?.local_date ?? date,
+                moveData.task.sort_order,
+              ),
+            }
+          : prev,
+      );
+      setTasks((prev) => replaceCachedTask(prev, moveData.task));
+      closeTaskForm();
+      return null;
+    }
+
     // The response carries the computed category — reuse it directly so the
     // card regroups instantly (the task lands on the card whose
     // `inherited_list_id` matches; an untracked result stays hidden, which is

@@ -1,4 +1,4 @@
-import type { TaskRecord } from '../types';
+import type { TaskRecord, TaskStatus } from '../types';
 import { agendaDateLabel } from '../modules/home/agenda-helpers';
 
 export interface TaskScheduleOptions {
@@ -72,4 +72,41 @@ export function taskScheduleOptions(
       task.status === 'PLANNED' || (task.status === 'OPEN' && !agenda.undated),
     canUnschedule: task.status === 'PLANNED' && !agenda.undated,
   };
+}
+
+export function createScheduleVisible(
+  createStatus: TaskStatus | undefined,
+): boolean {
+  return (
+    createStatus === undefined ||
+    createStatus === 'OPEN' ||
+    createStatus === 'PLANNED' ||
+    createStatus === 'WAITING'
+  );
+}
+
+export function createScheduleTarget(
+  createStatus?: TaskStatus,
+): 'PLANNED' | 'WAITING' {
+  return createStatus === 'WAITING' ? 'WAITING' : 'PLANNED';
+}
+
+export function createHighlightedStatus(
+  createStatus: TaskStatus,
+  hasDate: boolean,
+): TaskStatus {
+  return hasDate ? createScheduleTarget(createStatus) : createStatus;
+}
+
+export function createSchedulePlansTask(
+  createStatus: TaskStatus | undefined,
+): boolean {
+  return createStatus === undefined || createStatus === 'OPEN';
+}
+
+export function createScheduleLabel(
+  date: string | null,
+  today: string,
+): string {
+  return date ? agendaDateLabel(date, today) : 'Not scheduled';
 }

@@ -18,7 +18,14 @@ import {
 } from '@/components/ui/dialog';
 import { AgendaDatePicker } from './AgendaDatePicker';
 import { CategoryPicker } from './CategoryPicker';
-import { browserCivilToday, taskScheduleOptions } from './task-schedule';
+import {
+  browserCivilToday,
+  createHighlightedStatus,
+  createScheduleLabel,
+  createSchedulePlansTask,
+  createScheduleVisible,
+  taskScheduleOptions,
+} from './task-schedule';
 import { isTitleValidated, persistTitleForSave } from './task-title-gate';
 import {
   useTitleClassification,
@@ -46,6 +53,7 @@ interface TaskFormValues {
   durationMinutes: number;
   priority: TaskPriority;
   difficulty: TaskDifficulty;
+  date?: string;
 }
 
 interface TaskModalProps {
@@ -96,6 +104,9 @@ const difficultyConfig: Record<TaskDifficulty, { label: string }> = {
   medium: { label: 'Medium' },
   hard: { label: 'Hard' },
 };
+
+const SCHEDULED_TRIGGER_CLASS =
+  'flex w-full items-center justify-between gap-2 rounded-xl border border-input bg-background px-4 py-3 text-left text-sm font-medium text-foreground transition-all hover:border-primary/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20 disabled:cursor-not-allowed disabled:opacity-50';
 
 // The board columns (ADR 0002 § Status model, ADR 0011 adds Waiting) —
 // friendly labels, never the raw OPEN/COMPLETED values, in the user-facing
@@ -157,6 +168,7 @@ export function TaskModal({
     setPriority(task?.priority || 'medium');
     setDifficulty(task?.difficulty || 'easy');
     setDuration(String(task?.duration_minutes || 15));
+    setCreateDate(null);
     setFormError(null);
     if (task) {
       const tracked = !task.category.is_untracked;
@@ -193,6 +205,7 @@ export function TaskModal({
   const [priority, setPriority] = useState<TaskPriority>('medium');
   const [difficulty, setDifficulty] = useState<TaskDifficulty>('easy');
   const [duration, setDuration] = useState('15');
+  const [createDate, setCreateDate] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   // A /move is in flight — pills and Save/Delete are disabled.
@@ -368,6 +381,7 @@ export function TaskModal({
       durationMinutes: parseInt(duration, 10) || 15,
       priority,
       difficulty,
+      date: isEditing ? undefined : (createDate ?? undefined),
     });
     setSaving(false);
     if (error) {
@@ -463,6 +477,10 @@ export function TaskModal({
 
   const scheduleToday = serverToday || browserCivilToday();
   const schedule = task ? taskScheduleOptions(task, scheduleToday) : null;
+  const showCreateSchedule = !isEditing && createScheduleVisible(createStatus);
+  const createDisplayStatus = createStatus
+    ? createHighlightedStatus(createStatus, createDate !== null)
+    : undefined;
 
   return (
     <>
@@ -698,6 +716,98 @@ export function TaskModal({
               </div>
             </div>
 
+            {/* Scheduled — above Status. Edit mode: immediate agenda change
+              (or the read-only box when no onReschedule). Create mode: local
+              form state until Create; reset on open; shown only when the
+              destination can carry a date. */}
+            {(isEditing ? schedule?.visible === true : showCreateSchedule) && (
+              <div className="space-y-2 mb-6">
+                <label className="text-sm font-medium text-foreground flex items-center gap-2">
+                  <CalendarDays className="h-4 w-4 text-muted-foreground" />
+                  Scheduled
+                  {rescheduling && (
+                    <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+                  )}
+                </label>
+                {isEditing ? (
+                  onReschedule ? (
+                    <AgendaDatePicker
+                      label={task!.display_title}
+                      currentDate={task!.agenda?.local_date ?? scheduleToday}
+                      currentLabel={schedule!.label}
+                      today={scheduleToday}
+                      triggerAriaLabel={`Change scheduled date for ${task!.display_title}`}
+                      triggerClassName={SCHEDULED_TRIGGER_CLASS}
+                      triggerContent={(busy) => (
+                        <>
+                          <span className="min-w-0 flex-1 truncate">
+                            {schedule!.label}
+                          </span>
+                          {busy ? (
+                            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />
+                          ) : (
+                            <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
+                          )}
+                        </>
+                      )}
+                      busy={rescheduling}
+                      disabled={
+                        Boolean(schedule!.disabledReason) ||
+                        movingStatus ||
+                        saving ||
+                        focusPending
+                      }
+                      showOpenTaskHint={task!.status === 'OPEN'}
+                      canBacklog={schedule!.canBacklog}
+                      canUnschedule={schedule!.canUnschedule}
+                      backlogLabel="Move to backlog"
+                      onSelectDate={(date) => void runReschedule({ date })}
+                      onMoveToBacklog={() =>
+                        void runReschedule({ backlog: true })
+                      }
+                      onUnschedule={() =>
+                        void runReschedule({ unschedule: true })
+                      }
+                    />
+                  ) : (
+                    <div className="w-full px-4 py-3 rounded-xl border border-input bg-muted/40 text-sm font-medium text-muted-foreground">
+                      {schedule!.label}
+                    </div>
+                  )
+                ) : (
+                  <AgendaDatePicker
+                    mode="schedule"
+                    currentDate={createDate ?? ''}
+                    currentLabel={createScheduleLabel(
+                      createDate,
+                      scheduleToday,
+                    )}
+                    today={scheduleToday}
+                    triggerAriaLabel="Set scheduled date"
+                    triggerClassName={SCHEDULED_TRIGGER_CLASS}
+                    triggerContent={() => (
+                      <>
+                        <span className="min-w-0 flex-1 truncate">
+                          {createScheduleLabel(createDate, scheduleToday)}
+                        </span>
+                        <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
+                      </>
+                    )}
+                    disabled={saving}
+                    showScheduleHint={createSchedulePlansTask(createStatus)}
+                    canClear={createDate !== null}
+                    onClear={() => setCreateDate(null)}
+                    onSelectDate={(date) => setCreateDate(date)}
+                  />
+                )}
+                {isEditing && schedule?.disabledReason && (
+                  <p className="text-xs text-muted-foreground">
+                    {schedule.disabledReason}
+                  </p>
+                )}
+              </div>
+            )}
+
             {/* Status — edit mode: with onMove, immediate column pills (a drop
               with no drop position: `sort_order` is omitted and the server
               applies the column default); without it, keep the old read-only
@@ -797,7 +907,7 @@ export function TaskModal({
                       aria-label={`New task lands in ${statusConfig[status].label}`}
                       className={cn(
                         'flex items-center gap-2 px-4 py-2 rounded-xl border-2 text-sm font-medium transition-all disabled:cursor-not-allowed',
-                        createStatus === status
+                        createDisplayStatus === status
                           ? 'bg-primary/10 border-primary text-primary'
                           : 'bg-background border-input text-muted-foreground',
                       )}
@@ -808,67 +918,6 @@ export function TaskModal({
                 </div>
               </div>
             ) : null}
-
-            {isEditing && schedule && schedule.visible && (
-              <div className="space-y-2 mb-6">
-                <label className="text-sm font-medium text-foreground flex items-center gap-2">
-                  <CalendarDays className="h-4 w-4 text-muted-foreground" />
-                  Scheduled
-                  {rescheduling && (
-                    <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
-                  )}
-                </label>
-                {onReschedule ? (
-                  <AgendaDatePicker
-                    label={task!.display_title}
-                    currentDate={task!.agenda?.local_date ?? scheduleToday}
-                    currentLabel={schedule.label}
-                    today={scheduleToday}
-                    triggerAriaLabel={`Change scheduled date for ${task!.display_title}`}
-                    triggerClassName="flex w-full items-center justify-between gap-2 rounded-xl border border-input bg-background px-4 py-3 text-left text-sm font-medium text-foreground transition-all hover:border-primary/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/20 disabled:cursor-not-allowed disabled:opacity-50"
-                    triggerContent={(busy) => (
-                      <>
-                        <span className="min-w-0 flex-1 truncate">
-                          {schedule.label}
-                        </span>
-                        {busy ? (
-                          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />
-                        ) : (
-                          <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
-                        )}
-                      </>
-                    )}
-                    busy={rescheduling}
-                    disabled={
-                      Boolean(schedule.disabledReason) ||
-                      movingStatus ||
-                      saving ||
-                      focusPending
-                    }
-                    showOpenTaskHint={task!.status === 'OPEN'}
-                    canBacklog={schedule.canBacklog}
-                    canUnschedule={schedule.canUnschedule}
-                    backlogLabel="Move to backlog"
-                    onSelectDate={(date) => void runReschedule({ date })}
-                    onMoveToBacklog={() =>
-                      void runReschedule({ backlog: true })
-                    }
-                    onUnschedule={() =>
-                      void runReschedule({ unschedule: true })
-                    }
-                  />
-                ) : (
-                  <div className="w-full px-4 py-3 rounded-xl border border-input bg-muted/40 text-sm font-medium text-muted-foreground">
-                    {schedule.label}
-                  </div>
-                )}
-                {schedule.disabledReason && (
-                  <p className="text-xs text-muted-foreground">
-                    {schedule.disabledReason}
-                  </p>
-                )}
-              </div>
-            )}
 
             {/* Category — the lock picker above owns the choice now; the old
                 static edit-only tag is gone in favor of it. */}
