@@ -753,7 +753,7 @@ export function TaskModal({
                         saving ||
                         focusPending
                       }
-                      showOpenTaskHint={task!.status === 'OPEN'}
+                      showPlansTaskHint={task!.status === 'OPEN'}
                       canBacklog={schedule!.canBacklog}
                       canUnschedule={schedule!.canUnschedule}
                       backlogLabel="Move to backlog"
@@ -790,7 +790,7 @@ export function TaskModal({
                       </>
                     )}
                     disabled={saving}
-                    showScheduleHint={createSchedulePlansTask(createStatus)}
+                    showPlansTaskHint={createSchedulePlansTask(createStatus)}
                     canClear={createDate !== null}
                     onClear={() => setCreateDate(null)}
                     onSelectDate={(date) => setCreateDate(date)}

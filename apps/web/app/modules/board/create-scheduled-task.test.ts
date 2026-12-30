@@ -84,12 +84,18 @@ function setup({
     cancel: 0,
     errors: [] as string[],
     invalidations: 0,
+    successInvalidations: 0,
+    successInvalidationsAtMove: null as number | null,
     move: [] as { id: string; input: MoveTaskInput }[],
     nextToMove: null as {
       tasks: TaskRecord[];
       planned: PlannedBoardResponse | undefined;
     } | null,
     nextAtInvalidate: null as {
+      tasks: TaskRecord[];
+      planned: PlannedBoardResponse | undefined;
+    } | null,
+    nextAtSuccessInvalidate: null as {
       tasks: TaskRecord[];
       planned: PlannedBoardResponse | undefined;
     } | null,
@@ -107,6 +113,7 @@ function setup({
     moveTask: async (id, input) => {
       calls.move.push({ id, input });
       calls.nextToMove = { tasks, planned };
+      calls.successInvalidationsAtMove = calls.successInvalidations;
       return moveTask(id, input, { tasks, planned });
     },
     setActionError: (message) => {
@@ -115,6 +122,10 @@ function setup({
     invalidateAfterFailure: () => {
       calls.invalidations += 1;
       calls.nextAtInvalidate = { tasks, planned };
+    },
+    invalidateAfterSuccess: () => {
+      calls.successInvalidations += 1;
+      calls.nextAtSuccessInvalidate = { tasks, planned };
     },
   };
   return {
@@ -180,6 +191,9 @@ test('createScheduledTask paints optimistically then merges the dated move', asy
   );
   assert.deepEqual(harness.calls.errors, []);
   assert.equal(harness.calls.invalidations, 0);
+  assert.equal(harness.calls.successInvalidations, 1);
+  assert.equal(harness.calls.successInvalidationsAtMove, 0);
+  assert.deepEqual(harness.calls.nextAtSuccessInvalidate, final);
 });
 
 test('createScheduledTask targets WAITING without touching Planned rows', async () => {
@@ -204,6 +218,37 @@ test('createScheduledTask targets WAITING without touching Planned rows', async 
     harness.read().tasks.find((t) => t.id === 'task-new'),
     moved,
   );
+  assert.equal(harness.calls.successInvalidations, 1);
+});
+
+test('createScheduledTask invalidates the planned read after the success write', async () => {
+  const moved = task({
+    status: 'PLANNED',
+    sort_order: 4,
+    agenda: { item_id: 'item-new', local_date: DATE, undated: false },
+  });
+  const harness = setup({
+    createStatus: 'OPEN',
+    moveTask: async () => ({ task: moved, event: null }),
+  });
+
+  await createScheduledTask(harness.deps, harness.input);
+
+  const after = harness.read();
+  assert.equal(harness.calls.successInvalidationsAtMove, 0);
+  assert.equal(harness.calls.successInvalidations, 1);
+  assert.deepEqual(harness.calls.nextAtSuccessInvalidate, after);
+  assert.deepEqual(
+    after.planned?.rows.find((row) => row.task_id === 'task-new'),
+    {
+      task_id: 'task-new',
+      item_id: 'item-new',
+      local_date: DATE,
+      agenda_sort_order: 3,
+      board_sort_order: 4,
+      undated: false,
+    },
+  );
 });
 
 test('createScheduledTask restores create state before invalidating on failure', async () => {
@@ -227,5 +272,6 @@ test('createScheduledTask restores create state before invalidating on failure',
   assert.deepEqual(after.planned, plannedBoard());
   assert.deepEqual(harness.calls.errors, ['date write failed']);
   assert.equal(harness.calls.invalidations, 1);
+  assert.equal(harness.calls.successInvalidations, 0);
   assert.deepEqual(harness.calls.nextAtInvalidate, after);
 });

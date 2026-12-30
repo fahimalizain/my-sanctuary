@@ -982,6 +982,11 @@ export function BoardPage() {
             queryKey: queryKeys.agenda.all,
           });
         },
+        invalidateAfterSuccess: () => {
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.agenda.boardPlanned(),
+          });
+        },
       },
       {
         task: data.task,

@@ -60,6 +60,7 @@ import {
 import { browserCivilToday } from '@/app/components/task-schedule';
 import {
   TASK_PRIORITY_LABELS,
+  type AgendaResponse,
   type MoveTaskInput,
   type NewTaskInput,
   type RescheduleAgendaItemInput,
@@ -104,6 +105,9 @@ export function ListsPage() {
   // BoardPage).
   const tasksRef = useRef<TaskRecord[]>([]);
   tasksRef.current = tasks;
+  const serverToday =
+    queryClient.getQueryData<AgendaResponse>(queryKeys.agenda.current())
+      ?.today || browserCivilToday();
   // Action failures (delete 409, etc.): rendered as a banner above the
   // still-visible grid — cards are never unmounted by an action error.
   const [actionError, setActionError] = useState<string | null>(null);
@@ -354,7 +358,7 @@ export function ListsPage() {
         id: agenda.item_id,
         input,
       });
-      const today = browserCivilToday();
+      const today = serverToday;
       const nextAgenda = taskAgendaFromItem(data.item, today);
       const fresh = data.item.task;
       setTasks((prev) =>
@@ -438,6 +442,11 @@ export function ListsPage() {
             });
             void queryClient.invalidateQueries({
               queryKey: queryKeys.agenda.all,
+            });
+          },
+          invalidateAfterSuccess: () => {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.agenda.boardPlanned(),
             });
           },
         },
@@ -677,6 +686,7 @@ export function ListsPage() {
         onDelete={handleTaskDelete}
         onMove={handleMoveTask}
         onReschedule={handleRescheduleTask}
+        serverToday={serverToday}
       />
     </div>
   );

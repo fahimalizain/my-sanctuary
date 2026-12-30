@@ -83,8 +83,7 @@ export interface AgendaDatePickerProps {
   triggerContent?: ReactNode | ((busy: boolean) => ReactNode);
   busy?: boolean;
   disabled?: boolean;
-  showOpenTaskHint?: boolean;
-  showScheduleHint?: boolean;
+  showPlansTaskHint?: boolean;
   canClear?: boolean;
   canBacklog?: boolean;
   canUnschedule?: boolean;
@@ -106,8 +105,7 @@ export function AgendaDatePicker({
   triggerContent,
   busy = false,
   disabled = false,
-  showOpenTaskHint = false,
-  showScheduleHint = false,
+  showPlansTaskHint = false,
   canClear = false,
   canBacklog = false,
   canUnschedule = false,
@@ -285,14 +283,11 @@ export function AgendaDatePicker({
               <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
             </button>
 
-            {showOpenTaskHint && (
+            {showPlansTaskHint && (
               <p className="px-1.5 pb-0.5 pt-1 text-[11px] leading-snug text-muted-foreground/80">
-                Moving to a day plans this task.
-              </p>
-            )}
-            {showScheduleHint && (
-              <p className="px-1.5 pb-0.5 pt-1 text-[11px] leading-snug text-muted-foreground/80">
-                Picking a day plans this task.
+                {isSchedule
+                  ? 'Picking a day plans this task.'
+                  : 'Moving to a day plans this task.'}
               </p>
             )}
 
@@ -491,11 +486,11 @@ function RescheduleCalendar({
         })}
       </div>
 
-      <p className="px-1 pb-0.5 text-[11px] text-muted-foreground">
-        {mode === 'schedule'
-          ? 'Pick a day to schedule it.'
-          : 'Pick a day to move it here.'}
-      </p>
+      {mode === 'move' && (
+        <p className="px-1 pb-0.5 text-[11px] text-muted-foreground">
+          Pick a day to move it here.
+        </p>
+      )}
     </div>
   );
 }

@@ -25,6 +25,7 @@ export interface CreateScheduledTaskDeps {
   moveTask: (id: string, input: MoveTaskInput) => Promise<MoveTaskResponse>;
   setActionError: (message: string) => void;
   invalidateAfterFailure: () => void;
+  invalidateAfterSuccess: () => void;
 }
 
 export interface CreateScheduledTaskInput {
@@ -42,6 +43,7 @@ export async function createScheduledTask(
     moveTask,
     setActionError,
     invalidateAfterFailure,
+    invalidateAfterSuccess,
   }: CreateScheduledTaskDeps,
   { task, date, createStatus, tasksBeforeMove }: CreateScheduledTaskInput,
 ): Promise<void> {
@@ -115,4 +117,5 @@ export async function createScheduledTask(
     );
   }
   setTasks((prev) => replaceCachedTask(prev, moveData.task));
+  invalidateAfterSuccess();
 }
