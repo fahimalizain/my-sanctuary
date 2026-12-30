@@ -803,9 +803,7 @@ pub(crate) fn planning_horizon_date(today: &str) -> Result<String, AgendaError> 
 // POST /api/agenda/items/:id/move — reorder within the date's pile
 // ──────────────────────────────────────────
 
-/// Reorders an existing row within its own date pile (the agenda `/move`
-/// rule): a named rank shifts that day's peers at/after it up one first; the
-/// same rank is a no-op.
+/// Reorders an existing row within its date pile (the agenda `/move` rule).
 async fn reorder_on_date(
     agenda_repo: &dyn AgendaItemRepo,
     user_id: &str,
@@ -1195,8 +1193,7 @@ fn reschedule_task_error(err: TasksError) -> AgendaError {
     }
 }
 
-/// Rejects an explicit placement target before civil today — shared by
-/// `reschedule`'s `date` and `/move`'s `date`.
+/// Rejects an explicit placement target before civil today.
 fn ensure_placement_not_past(date: &str, today: &str) -> Result<(), AgendaError> {
     if date < today {
         return Err(AgendaError::Invalid(
@@ -1206,8 +1203,7 @@ fn ensure_placement_not_past(date: &str, today: &str) -> Result<(), AgendaError>
     Ok(())
 }
 
-/// Rejects an explicit placement target at/after the exclusive 10-year line
-/// (ADR 0007) — shared by `reschedule`'s `date` and `/move`'s `date`.
+/// Rejects an explicit placement target at/after the exclusive 10-year line.
 fn ensure_placement_below_horizon(date: &str, today: &str) -> Result<(), AgendaError> {
     if date >= planning_horizon_date(today)?.as_str() {
         return Err(AgendaError::Invalid(
@@ -1217,7 +1213,7 @@ fn ensure_placement_below_horizon(date: &str, today: &str) -> Result<(), AgendaE
     Ok(())
 }
 
-/// Rejects a negative day rank — shared by `reschedule` and `/move`.
+/// Rejects a negative day rank.
 fn ensure_non_negative_day_rank(sort_order: Option<i64>) -> Result<(), AgendaError> {
     if let Some(rank) = sort_order {
         if rank < 0 {
@@ -1229,9 +1225,7 @@ fn ensure_non_negative_day_rank(sort_order: Option<i64>) -> Result<(), AgendaErr
     Ok(())
 }
 
-/// Validates `/move`'s optional `date` and day rank before any status write
-/// or Google call: reschedule's rules and messages (canonical `YYYY-MM-DD` in
-/// `[today, today + 10y)`, non-negative rank). Returns the canonical date.
+/// Validates `/move`'s `date` and day rank with reschedule's rules; returns the canonical date.
 pub(crate) async fn validate_move_date(
     calendars: &dyn CalendarRepo,
     user_id: &str,
@@ -1273,14 +1267,7 @@ pub(crate) async fn place_on_date(
     Ok(())
 }
 
-/// Places a task's single agenda row on `date` at an optional day rank — the
-/// `/move` `date` placement:
-/// - a row already on `date` takes the named rank with [`reorder_on_date`]
-///   (agenda `/move` semantics), or is left byte-for-byte untouched when no
-///   rank is named;
-/// - a row on another date moves via [`place_on_date`] (source pile untouched);
-/// - a rowless task inserts on `date` (named rank shifts that day's peers and
-///   lands on it; omitted appends at `max + 1`).
+/// Places a task's single agenda row on `date` at an optional day rank.
 pub(crate) async fn place_task_row_on_date(
     agenda_repo: &dyn AgendaItemRepo,
     user_id: &str,
@@ -1313,9 +1300,18 @@ pub(crate) async fn place_task_row_on_date(
             })
             .await?;
         if inserted.local_date != date {
-            // A racing row already existed on another date: the insert was
-            // ignored and returned it; relocate it onto the requested date.
-            place_on_date(agenda_repo, user_id, &inserted.id, date, None).await?;
+            // The insert was ignored by a racing row on another date. Any
+            // named rank's shift already happened above, so relocate directly.
+            match sort_order {
+                Some(rank) => agenda_repo.set_local_date(&inserted.id, date, rank).await?,
+                None => place_on_date(agenda_repo, user_id, &inserted.id, date, None).await?,
+            }
+        } else if let Some(rank) = sort_order {
+            if inserted.sort_order != rank {
+                // The insert was ignored by a racing row already on `date`;
+                // the pre-insert shift already made room for `rank`.
+                agenda_repo.set_sort_order(&inserted.id, rank).await?;
+            }
         }
         return Ok(());
     };

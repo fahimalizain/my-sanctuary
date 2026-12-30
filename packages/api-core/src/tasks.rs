@@ -114,12 +114,6 @@
 //! prepends, Done/Discarded/In Progress prepend; same-status omit is a no-op.
 //! A same-status cross-card drag (including IN_PROGRESS → IN_PROGRESS with a
 //! rank) is a pure reorder — In Progress is a real pile, not a singleton.
-//! One optional `date` (`YYYY-MM-DD`) schedules the task's agenda row on a
-//! move into `PLANNED` or `WAITING` (any other target → 400): the status
-//! dispatch runs first, then the row lands on that date; `sort_order` then
-//! means the position within that day (reschedule semantics) and the Board
-//! rank takes the column default. Same status + `date` writes no log and
-//! never re-ranks the Board. Without `date`, `/move` never touches the date.
 //!
 //! Agenda (ADR 0007, amended by ADR 0010; status and date are decoupled): a
 //! task owns **one** agenda row. Its `local_date` is scheduling intent; the
@@ -145,17 +139,14 @@
 //!
 //! Explicit date actions keep their own semantics: `reschedule {date}`,
 //! `reschedule {backlog: true}`, `reschedule {unschedule: true}`,
-//! `move-day-to-today`, `/move { date }`, create, and delete may still place
-//! or remove the row (reschedule may flip `OPEN` → `PLANNED`; that is a date
-//! action, not a status-only move). Status-default placement is **best-effort**
-//! and runs after the status/log writes: the `*/15` fill inserts a missing row
-//! and dates a warehoused `IN_PROGRESS`/`WAITING` row, but it never moves a
-//! dated row — including a dated `OPEN` row that `move-day-to-today`
-//! deliberately placed. A 500 on an already-committed transition would make
-//! the client retry a write that landed (and can never repair a half-written
-//! Google log). An explicitly requested `/move` date is **not** best-effort:
-//! a failed date write after the status committed is returned as an error
-//! (retrying is idempotent).
+//! `move-day-to-today`, create, and delete may still place or remove the row
+//! (reschedule may flip `OPEN` → `PLANNED`; that is a date action, not a
+//! status-only move). Placement is **best-effort** and runs after the
+//! status/log writes: the `*/15` fill inserts a missing row and dates a
+//! warehoused `IN_PROGRESS`/`WAITING` row, but it never moves a dated row —
+//! including a dated `OPEN` row that `move-day-to-today` deliberately placed.
+//! A 500 on an already-committed transition would make the client retry a
+//! write that landed (and can never repair a half-written Google log).
 
 use std::collections::HashMap;
 
@@ -335,8 +326,7 @@ pub struct TaskActionResponse {
     pub event: Option<CalendarEvent>,
 }
 
-/// Request body for `POST /api/tasks/:id/move`: the target `status` (ADR 0002
-/// § Move API) and an optional rank or agenda date.
+/// Request body for `POST /api/tasks/:id/move` (ADR 0002 § Move API).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct MoveTaskInput {
     /// One of `OPEN|PLANNED|IN_PROGRESS|WAITING|COMPLETED|DISCARDED` (the service
@@ -344,13 +334,11 @@ pub struct MoveTaskInput {
     pub status: String,
     /// Absolute rank in the target status. Omitted / null = no drop
     /// position: the server applies the column default (see
-    /// `default_move_rank`). With `date`, this is the position within that
-    /// day (`agenda_items.sort_order`) instead, and the Board column takes
-    /// its default rank.
+    /// `default_move_rank`).
+    /// With `date`, this is the position within that day instead.
     #[serde(default)]
     pub sort_order: Option<i64>,
-    /// Optional agenda date (`YYYY-MM-DD`), only for moves into `PLANNED` or
-    /// `WAITING`: schedules the task's single agenda row on that day.
+    /// Optional agenda date (`YYYY-MM-DD`, `PLANNED`/`WAITING` targets only).
     #[serde(default)]
     pub date: Option<String>,
 }
@@ -2947,15 +2935,13 @@ async fn reorder_in_place(
 ///   reopened).
 ///
 /// Plan, unplan, reopen, pause, stop, and hand-off all preserve an existing
-/// dated row. With `date` (target `PLANNED`/`WAITING` only), the status
-/// dispatch runs first and then the task's single agenda row is placed on
-/// that day: `sort_order` is the day rank (reschedule semantics) and the
-/// Board column takes its normal default rank. A same-status + date move
-/// writes no log and never re-ranks the Board; a row already on that day is
-/// untouched with no named rank, and takes the day rank with one. A rowless
-/// task's row ends up on that day. Unlike the best-effort default placement,
-/// a failed explicit date write is returned as an error after the committed
-/// status (a retry is idempotent).
+/// dated row. With `date`, the status dispatch runs first, then the task's
+/// single agenda row is placed on that day: `sort_order` is the day rank and
+/// the Board column takes its default rank. A same-status + date move writes
+/// no log and never re-ranks the Board; a row already on that day takes the
+/// named rank or, without one, is left untouched, and a rowless task's row
+/// ends up on that day. A failed explicit date write is returned as an error
+/// after the committed status (a retry is idempotent).
 pub async fn move_task(
     http: Option<&dyn HttpClient>,
     calendars: &dyn CalendarRepo,
@@ -4067,6 +4053,7 @@ mod tests {
         stored: Mutex<Vec<crate::models::AgendaItem>>,
         next_id: Mutex<u64>,
         fail_date_writes: Mutex<bool>,
+        race_next_insert: Mutex<Option<crate::models::AgendaItem>>,
     }
 
     impl FakeAgendaItemRepo {
@@ -4075,11 +4062,16 @@ mod tests {
                 stored: Mutex::new(Vec::new()),
                 next_id: Mutex::new(1),
                 fail_date_writes: Mutex::new(false),
+                race_next_insert: Mutex::new(None),
             }
         }
 
         fn fail_date_writes(&self, fail: bool) {
             *self.fail_date_writes.lock().unwrap() = fail;
+        }
+
+        fn race_insert_with(&self, row: crate::models::AgendaItem) {
+            *self.race_next_insert.lock().unwrap() = Some(row);
         }
 
         /// Every row of `user_id` in insertion order — the tests' direct
@@ -4224,7 +4216,11 @@ mod tests {
             &self,
             item: NewAgendaItem,
         ) -> Result<crate::models::AgendaItem, RepoError> {
+            let race = self.race_next_insert.lock().unwrap().take();
             let mut stored = self.stored.lock().unwrap();
+            if let Some(row) = race {
+                stored.push(row);
+            }
             // idx_agenda_items_one_per_task is `(user_id, ref_id) WHERE kind =
             // 'task'`: a task holds ONE row on ANY date, so a second insert for
             // the same task is ignored too — the stored date and rank win.
@@ -11934,6 +11930,19 @@ mod tests {
             .expect("task agenda row")
     }
 
+    fn racing_row(task_id: &str, local_date: &str, sort_order: i64) -> crate::models::AgendaItem {
+        crate::models::AgendaItem {
+            id: format!("race-{task_id}"),
+            user_id: "u-1".to_string(),
+            local_date: local_date.to_string(),
+            kind: AGENDA_KIND_TASK.to_string(),
+            ref_id: task_id.to_string(),
+            sort_order,
+            created_at: "2026-08-23T00:00:00Z".to_string(),
+            updated_at: "2026-08-23T00:00:00Z".to_string(),
+        }
+    }
+
     #[test]
     fn move_without_date_leaves_the_agenda_row_untouched() {
         let (lists, categories, tasks, agenda, calendars) = seeded();
@@ -12565,6 +12574,479 @@ mod tests {
                 undated: false,
             }))
         );
+    }
+
+    // ──────────────────────────────────────────
+    // move_task: terminal source and day-pile edge cases
+    // ──────────────────────────────────────────
+
+    #[test]
+    fn terminal_reopen_to_planned_with_date_and_rank() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let task = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let day_peer = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let target = "2026-08-25";
+        let peer_row = row_of(&agenda, &day_peer.id);
+        agenda.move_row(&peer_row.id, target, 0);
+        pollster::block_on(tasks.set_status(&task.id, TASK_STATUS_COMPLETED, NOW)).unwrap();
+        let calendars = FakeCalendarRepo::with(vec![calendar("primary@example.com", true)]);
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        let response = agenda_move_to_date(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &task.id, TASK_STATUS_PLANNED, Some(0), target,
+        )
+        .unwrap();
+
+        assert_eq!(response.task.status, TASK_STATUS_PLANNED);
+        let stored = row_of(&agenda, &task.id);
+        assert_eq!(stored.local_date, target);
+        assert_eq!(stored.sort_order, 0, "named day rank");
+        assert_eq!(row_of(&agenda, &day_peer.id).sort_order, 1);
+        assert_eq!(
+            response.task.agenda,
+            TaskAgenda::Loaded(Some(TaskAgendaView {
+                item_id: stored.id.clone(),
+                local_date: target.to_string(),
+                undated: false,
+            }))
+        );
+        let inserted = logs.inserted.lock().unwrap().clone();
+        assert_eq!(inserted.last().unwrap().r#type, TASK_LOG_REOPENED);
+    }
+
+    #[test]
+    fn terminal_reopen_to_planned_with_date_without_rank() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let task = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let day_peer = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let target = "2026-08-25";
+        let peer_row = row_of(&agenda, &day_peer.id);
+        agenda.move_row(&peer_row.id, target, 1);
+        pollster::block_on(tasks.set_status(&task.id, TASK_STATUS_COMPLETED, NOW)).unwrap();
+        let calendars = FakeCalendarRepo::with(vec![calendar("primary@example.com", true)]);
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        agenda_move_to_date(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &task.id, TASK_STATUS_PLANNED, None, target,
+        )
+        .unwrap();
+
+        let stored = row_of(&agenda, &task.id);
+        assert_eq!(stored.local_date, target);
+        assert_eq!(stored.sort_order, 2, "omitted day rank appends at max+1");
+        assert_eq!(row_of(&agenda, &day_peer.id).sort_order, 1);
+    }
+
+    #[test]
+    fn terminal_reopen_to_planned_on_today_keeps_the_dispatch_rank_without_rank() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let task = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let peer = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let peer_row = row_of(&agenda, &peer.id);
+        agenda.move_row(&peer_row.id, AGENDA_TODAY, 0);
+        pollster::block_on(tasks.set_status(&task.id, TASK_STATUS_COMPLETED, NOW)).unwrap();
+        let calendars = FakeCalendarRepo::with(vec![calendar("primary@example.com", true)]);
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        agenda_move_to_date(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &task.id, TASK_STATUS_PLANNED, None, AGENDA_TODAY,
+        )
+        .unwrap();
+
+        let stored = row_of(&agenda, &task.id);
+        assert_eq!(stored.local_date, AGENDA_TODAY);
+        assert_eq!(
+            stored.sort_order, 1,
+            "the reopen dispatch dates the undated row today, appended at 1"
+        );
+        assert_eq!(row_of(&agenda, &peer.id).sort_order, 0);
+        assert_eq!(
+            logs.inserted.lock().unwrap().last().unwrap().r#type,
+            TASK_LOG_REOPENED
+        );
+    }
+
+    #[test]
+    fn terminal_reopen_to_planned_on_today_with_rank_reorders_the_day() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let task = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let peer = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let peer_row = row_of(&agenda, &peer.id);
+        agenda.move_row(&peer_row.id, AGENDA_TODAY, 0);
+        pollster::block_on(tasks.set_status(&task.id, TASK_STATUS_COMPLETED, NOW)).unwrap();
+        let calendars = FakeCalendarRepo::with(vec![calendar("primary@example.com", true)]);
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        agenda_move_to_date(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &task.id, TASK_STATUS_PLANNED, Some(0), AGENDA_TODAY,
+        )
+        .unwrap();
+
+        assert_eq!(row_of(&agenda, &task.id).sort_order, 0, "named day rank");
+        assert_eq!(
+            row_of(&agenda, &peer.id).sort_order,
+            1,
+            "the dispatch-dated row lands on top and the old peer shifts down"
+        );
+    }
+
+    #[test]
+    fn terminal_hand_off_to_waiting_with_date_and_rank() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let task = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let day_peer = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let target = "2026-08-25";
+        let peer_row = row_of(&agenda, &day_peer.id);
+        agenda.move_row(&peer_row.id, target, 1);
+        pollster::block_on(tasks.set_status(&task.id, TASK_STATUS_DISCARDED, NOW)).unwrap();
+        let calendars = FakeCalendarRepo::with(vec![calendar("primary@example.com", true)]);
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        let response = agenda_move_to_date(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &task.id, TASK_STATUS_WAITING, Some(1), target,
+        )
+        .unwrap();
+
+        assert_eq!(response.task.status, TASK_STATUS_WAITING);
+        assert_eq!(response.task.sort_order, 0, "WAITING column default prepend");
+        let stored = row_of(&agenda, &task.id);
+        assert_eq!(stored.local_date, target);
+        assert_eq!(stored.sort_order, 1, "named day rank");
+        assert_eq!(row_of(&agenda, &day_peer.id).sort_order, 2);
+        let inserted = logs.inserted.lock().unwrap().clone();
+        assert_eq!(inserted.last().unwrap().r#type, TASK_LOG_HANDED_OFF);
+    }
+
+    #[test]
+    fn terminal_hand_off_to_waiting_with_date_without_rank() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let task = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let day_peer = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let target = "2026-08-25";
+        let peer_row = row_of(&agenda, &day_peer.id);
+        agenda.move_row(&peer_row.id, target, 1);
+        pollster::block_on(tasks.set_status(&task.id, TASK_STATUS_DISCARDED, NOW)).unwrap();
+        let calendars = FakeCalendarRepo::with(vec![calendar("primary@example.com", true)]);
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        agenda_move_to_date(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &task.id, TASK_STATUS_WAITING, None, target,
+        )
+        .unwrap();
+
+        let stored = row_of(&agenda, &task.id);
+        assert_eq!(stored.local_date, target);
+        assert_eq!(stored.sort_order, 2, "omitted day rank appends at max+1");
+        assert_eq!(row_of(&agenda, &day_peer.id).sort_order, 1);
+    }
+
+    #[test]
+    fn terminal_hand_off_to_waiting_on_today_keeps_the_dispatch_rank_without_rank() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let task = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let peer = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let peer_row = row_of(&agenda, &peer.id);
+        agenda.move_row(&peer_row.id, AGENDA_TODAY, 0);
+        pollster::block_on(tasks.set_status(&task.id, TASK_STATUS_DISCARDED, NOW)).unwrap();
+        let calendars = FakeCalendarRepo::with(vec![calendar("primary@example.com", true)]);
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        agenda_move_to_date(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &task.id, TASK_STATUS_WAITING, None, AGENDA_TODAY,
+        )
+        .unwrap();
+
+        let stored = row_of(&agenda, &task.id);
+        assert_eq!(stored.local_date, AGENDA_TODAY);
+        assert_eq!(
+            stored.sort_order, 1,
+            "the hand-off dispatch dates the undated row today, appended at 1"
+        );
+        assert_eq!(row_of(&agenda, &peer.id).sort_order, 0);
+        assert_eq!(
+            logs.inserted.lock().unwrap().last().unwrap().r#type,
+            TASK_LOG_HANDED_OFF
+        );
+    }
+
+    #[test]
+    fn terminal_hand_off_to_waiting_on_today_with_rank_reorders_the_day() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let task = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let peer = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let peer_row = row_of(&agenda, &peer.id);
+        agenda.move_row(&peer_row.id, AGENDA_TODAY, 0);
+        pollster::block_on(tasks.set_status(&task.id, TASK_STATUS_DISCARDED, NOW)).unwrap();
+        let calendars = FakeCalendarRepo::with(vec![calendar("primary@example.com", true)]);
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        agenda_move_to_date(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &task.id, TASK_STATUS_WAITING, Some(0), AGENDA_TODAY,
+        )
+        .unwrap();
+
+        assert_eq!(row_of(&agenda, &task.id).sort_order, 0, "named day rank");
+        assert_eq!(
+            row_of(&agenda, &peer.id).sort_order,
+            1,
+            "the dispatch-dated row lands on top and the old peer shifts down"
+        );
+    }
+
+    #[test]
+    fn move_status_change_with_named_rank_on_row_already_on_date() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let task = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let day_peer = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let target = "2026-08-25";
+        let task_row = row_of(&agenda, &task.id);
+        agenda.move_row(&task_row.id, target, 2);
+        let peer_row = row_of(&agenda, &day_peer.id);
+        agenda.move_row(&peer_row.id, target, 1);
+        let calendars = FakeCalendarRepo::with(vec![calendar("primary@example.com", true)]);
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        let response = agenda_move_to_date(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &task.id, TASK_STATUS_PLANNED, Some(0), target,
+        )
+        .unwrap();
+
+        assert_eq!(response.task.status, TASK_STATUS_PLANNED);
+        assert_eq!(
+            response.task.sort_order, 0,
+            "the named rank is the day rank, not the Board rank"
+        );
+        let stored = row_of(&agenda, &task.id);
+        assert_eq!(stored.local_date, target);
+        assert_eq!(stored.sort_order, 0);
+        assert_eq!(row_of(&agenda, &day_peer.id).sort_order, 2);
+        assert_eq!(
+            logs.inserted.lock().unwrap().last().unwrap().r#type,
+            TASK_LOG_PLANNED
+        );
+    }
+
+    #[test]
+    fn move_same_status_with_date_to_a_later_rank_reorders_the_day_pile() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let task = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let peer_a = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let peer_b = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let target = "2026-08-25";
+        for (task_id, rank) in [(&task.id, 0), (&peer_a.id, 1), (&peer_b.id, 2)] {
+            let row = row_of(&agenda, task_id);
+            agenda.move_row(&row.id, target, rank);
+        }
+        pollster::block_on(tasks.set_status(&task.id, TASK_STATUS_PLANNED, NOW)).unwrap();
+        let calendars = FakeCalendarRepo::with(vec![calendar("primary@example.com", true)]);
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        agenda_move_to_date(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &task.id, TASK_STATUS_PLANNED, Some(2), target,
+        )
+        .unwrap();
+
+        let mut pile: Vec<(String, i64)> = agenda
+            .rows("u-1")
+            .into_iter()
+            .filter(|row| row.local_date == target)
+            .map(|row| (row.ref_id, row.sort_order))
+            .collect();
+        pile.sort_by_key(|(_, rank)| *rank);
+        assert_eq!(
+            pile,
+            vec![
+                (peer_a.id.clone(), 1),
+                (task.id.clone(), 2),
+                (peer_b.id.clone(), 3),
+            ],
+            "moving 0 -> 2 lands after the row at 1 and pushes the row at 2 down"
+        );
+        let board_rank = pollster::block_on(tasks.get_by_id(&task.id))
+            .unwrap()
+            .unwrap()
+            .sort_order;
+        assert_eq!(board_rank, 0, "the Board rank is untouched");
+        assert!(logs.inserted.lock().unwrap().is_empty(), "no log");
+    }
+
+    // ──────────────────────────────────────────
+    // move_task: rowless date insert races
+    // ──────────────────────────────────────────
+
+    #[test]
+    fn move_rowless_date_insert_race_on_another_date_keeps_the_requested_rank() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let task = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let day_peer = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let target = "2026-08-25";
+        let task_row = row_of(&agenda, &task.id);
+        agenda
+            .stored
+            .lock()
+            .unwrap()
+            .retain(|row| row.id != task_row.id);
+        let peer_row = row_of(&agenda, &day_peer.id);
+        agenda.move_row(&peer_row.id, target, 1);
+        pollster::block_on(tasks.set_status(&task.id, TASK_STATUS_PLANNED, NOW)).unwrap();
+        agenda.race_insert_with(racing_row(&task.id, AGENDA_TODAY, 4));
+        let calendars = FakeCalendarRepo::with(vec![calendar("primary@example.com", true)]);
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        agenda_move_to_date(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &task.id, TASK_STATUS_PLANNED, Some(0), target,
+        )
+        .unwrap();
+
+        let stored = row_of(&agenda, &task.id);
+        assert_eq!(stored.id, format!("race-{}", task.id));
+        assert_eq!(stored.local_date, target, "relocated to the requested date");
+        assert_eq!(stored.sort_order, 0, "the requested rank is applied");
+        assert_eq!(
+            row_of(&agenda, &day_peer.id).sort_order,
+            2,
+            "the target-day peer shifts once, not twice"
+        );
+    }
+
+    #[test]
+    fn move_rowless_date_insert_race_on_same_date_keeps_the_requested_rank() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let task = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let day_peer = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let far_peer = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let target = "2026-08-25";
+        let task_row = row_of(&agenda, &task.id);
+        agenda
+            .stored
+            .lock()
+            .unwrap()
+            .retain(|row| row.id != task_row.id);
+        let peer_row = row_of(&agenda, &day_peer.id);
+        agenda.move_row(&peer_row.id, target, 1);
+        let far_row = row_of(&agenda, &far_peer.id);
+        agenda.move_row(&far_row.id, target, 4);
+        pollster::block_on(tasks.set_status(&task.id, TASK_STATUS_PLANNED, NOW)).unwrap();
+        agenda.race_insert_with(racing_row(&task.id, target, 3));
+        let calendars = FakeCalendarRepo::with(vec![calendar("primary@example.com", true)]);
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        agenda_move_to_date(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &task.id, TASK_STATUS_PLANNED, Some(0), target,
+        )
+        .unwrap();
+
+        let stored = row_of(&agenda, &task.id);
+        assert_eq!(stored.id, format!("race-{}", task.id));
+        assert_eq!(stored.local_date, target);
+        assert_eq!(stored.sort_order, 0, "the requested rank is applied");
+        assert_eq!(
+            row_of(&agenda, &day_peer.id).sort_order,
+            2,
+            "the peer at 1 shifted once"
+        );
+        assert_eq!(
+            row_of(&agenda, &far_peer.id).sort_order,
+            5,
+            "the peer above the requested rank shifted once"
+        );
+    }
+
+    #[test]
+    fn move_rowless_date_insert_race_without_rank_keeps_current_behavior() {
+        let (lists, categories, tasks, agenda, calendars) = seeded();
+        let on_other_date = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let on_same_date = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let day_peer = agenda_task(&lists, &categories, &tasks, &agenda, &calendars);
+        let target = "2026-08-25";
+        for task_id in [&on_other_date.id, &on_same_date.id] {
+            let row = row_of(&agenda, task_id);
+            agenda
+                .stored
+                .lock()
+                .unwrap()
+                .retain(|stored| stored.id != row.id);
+            pollster::block_on(tasks.set_status(task_id, TASK_STATUS_PLANNED, NOW)).unwrap();
+        }
+        let peer_row = row_of(&agenda, &day_peer.id);
+        agenda.move_row(&peer_row.id, target, 1);
+        let calendars = FakeCalendarRepo::with(vec![calendar("primary@example.com", true)]);
+        let events = FakeEventRepo::new();
+        let logs = FakeTaskLogRepo::default();
+        let users = FakeUserRepo::default();
+        let http = FakeHttp::new(vec![]);
+
+        // Racing row on another date: omitted rank still appends on the target day.
+        agenda.race_insert_with(racing_row(&on_other_date.id, AGENDA_TODAY, 4));
+        agenda_move_to_date(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &on_other_date.id, TASK_STATUS_PLANNED, None, target,
+        )
+        .unwrap();
+        let moved = row_of(&agenda, &on_other_date.id);
+        assert_eq!(moved.local_date, target);
+        assert_eq!(moved.sort_order, 2, "appended after the day peer");
+        assert_eq!(row_of(&agenda, &day_peer.id).sort_order, 1);
+
+        // Racing row already on the target day: omitted rank leaves its rank alone.
+        agenda.race_insert_with(racing_row(&on_same_date.id, target, 5));
+        agenda_move_to_date(
+            &http, &calendars, &events, &lists, &categories, &tasks, &logs, &users, &agenda,
+            None, &on_same_date.id, TASK_STATUS_PLANNED, None, target,
+        )
+        .unwrap();
+        let untouched = row_of(&agenda, &on_same_date.id);
+        assert_eq!(untouched.local_date, target);
+        assert_eq!(untouched.sort_order, 5, "the existing day rank is kept");
+        assert_eq!(row_of(&agenda, &day_peer.id).sort_order, 1);
     }
 
     // ──────────────────────────────────────────
