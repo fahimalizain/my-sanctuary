@@ -11,7 +11,6 @@ import type {
   AgendaItemRecord,
   MoveTaskInput,
   PlannedBoardRow,
-  TaskAgenda,
   TaskRecord,
   TaskStatus,
 } from '@/app/types';
@@ -358,28 +357,15 @@ export function plannedJoinMoveInput(
 }
 
 /** The day rank a cross-column drop into a dated Planned group sends and
- *  paints, or undefined to omit `sort_order`:
- *  - a hovered card's `targetRank` wins;
- *  - with no named rank, a source row already on `date` (or a source whose
- *    date is unknown: no `agenda`, or `null`) needs an explicit rank — the
- *    day's Planned max + 1 — because the server leaves a row already on the
- *    day untouched; an empty day omits it;
- *  - a source known on another date or undated omits it so the server
- *    appends. */
+ *  paints, or undefined to omit `sort_order`: a hovered card's `targetRank`
+ *  wins; a header/body drop takes the day's Planned max + 1 whatever the
+ *  source row's date, or omits it when the day has no Planned rows. */
 export function plannedJoinRankForDrop(
   rows: readonly PlannedBoardRow[],
   date: string,
   targetRank: number | undefined,
-  agenda: TaskAgenda | null | undefined,
 ): number | undefined {
   if (targetRank !== undefined) return targetRank;
-  const sourceDateUnknown = agenda === undefined || agenda === null;
-  const sourceOnDate =
-    agenda !== undefined &&
-    agenda !== null &&
-    !agenda.undated &&
-    agenda.local_date === date;
-  if (!sourceDateUnknown && !sourceOnDate) return undefined;
   let max: number | null = null;
   for (const row of rows) {
     if (

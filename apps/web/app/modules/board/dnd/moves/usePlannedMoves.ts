@@ -211,12 +211,7 @@ export function usePlannedMoves({
     const active = tasks.find((task) => task.id === taskId);
     const itemId = active?.agenda?.item_id;
     const beforeRows = readPlannedBoardCache()?.rows;
-    const rank = plannedJoinRankForDrop(
-      beforeRows ?? [],
-      date,
-      targetRank,
-      active?.agenda,
-    );
+    const rank = plannedJoinRankForDrop(beforeRows ?? [], date, targetRank);
     const input = plannedJoinMoveInput(date, rank);
 
     let addedRow = false;
