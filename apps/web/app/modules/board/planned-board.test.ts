@@ -11,8 +11,10 @@ import {
   PLANNED_UNDATED_GROUP_KEY,
   applyPlannedAgendaMove,
   applyPlannedBoardReorder,
+  applyPlannedJoinTask,
   buildPlannedGroups,
   findPlannedRow,
+  joinPlannedRowOnDate,
   markPlannedRowUndated,
   movePlannedRowToDate,
   plannedAgendaRankForDrop,
@@ -20,6 +22,7 @@ import {
   plannedGroupId,
   plannedGroupKeyFromId,
   plannedGroupOfTask,
+  plannedJoinMoveInput,
   plannedRowFromItem,
   plannedRowsByTaskId,
   removePlannedTask,
@@ -1127,4 +1130,226 @@ test('plannedRowFromItem: builds a dated row from the agenda item and its task r
     plannedRowFromItem(agendaItem({ ref_id: 'task-b' })).board_sort_order,
     0,
   );
+});
+
+// ── One-call dated join (cross-column drop onto a date group) ─────────────
+
+test('plannedJoinMoveInput: sort_order is the day rank only when named', () => {
+  const appended = plannedJoinMoveInput('2026-11-21');
+  assert.deepEqual(appended, { status: 'PLANNED', date: '2026-11-21' });
+  assert.equal('sort_order' in appended, false);
+  assert.deepEqual(plannedJoinMoveInput('2026-11-21', 0), {
+    status: 'PLANNED',
+    date: '2026-11-21',
+    sort_order: 0,
+  });
+});
+
+test('joinPlannedRowOnDate: a new row lands at the named rank and shifts target-day peers', () => {
+  const rows = [
+    row('b', { item_id: 'item-b', local_date: DATE, agenda_sort_order: 0 }),
+    row('c', { item_id: 'item-c', local_date: DATE, agenda_sort_order: 1 }),
+    row('x', {
+      item_id: 'item-x',
+      local_date: '2026-11-22',
+      agenda_sort_order: 0,
+    }),
+    row('u', {
+      item_id: 'item-u',
+      local_date: '2076-11-20',
+      agenda_sort_order: 4,
+      undated: true,
+    }),
+  ];
+  const before = JSON.parse(JSON.stringify(rows));
+
+  const next = joinPlannedRowOnDate(rows, 'a', 'item-a', DATE, 7, 1);
+
+  assert.deepEqual(
+    next.map((entry) => [
+      entry.task_id,
+      entry.local_date,
+      entry.undated,
+      entry.agenda_sort_order,
+      entry.board_sort_order,
+      entry.item_id,
+    ]),
+    [
+      ['b', DATE, false, 0, 0, 'item-b'],
+      ['c', DATE, false, 2, 0, 'item-c'],
+      ['x', '2026-11-22', false, 0, 0, 'item-x'],
+      ['u', '2076-11-20', true, 4, 0, 'item-u'],
+      ['a', DATE, false, 1, 7, 'item-a'],
+    ],
+  );
+  assert.deepEqual(rows, before);
+});
+
+test('joinPlannedRowOnDate: without a rank a new row appends after the day max, 0 on an empty day', () => {
+  const rows = [
+    row('b', { local_date: DATE, agenda_sort_order: 0 }),
+    row('c', { local_date: DATE, agenda_sort_order: 2 }),
+    row('n', { local_date: DATE, agenda_sort_order: null }),
+    row('x', { local_date: '2026-11-22', agenda_sort_order: 9 }),
+    row('u', {
+      local_date: '2076-11-20',
+      agenda_sort_order: 9,
+      undated: true,
+    }),
+  ];
+
+  const appended = joinPlannedRowOnDate(rows, 'a', 'item-a', DATE, 3);
+  const added = appended.find((entry) => entry.task_id === 'a');
+  assert.ok(added);
+  assert.deepEqual(added, {
+    task_id: 'a',
+    item_id: 'item-a',
+    local_date: DATE,
+    agenda_sort_order: 3,
+    board_sort_order: 3,
+    undated: false,
+  });
+  assert.deepEqual(
+    appended.filter((entry) => entry.task_id !== 'a'),
+    rows,
+  );
+
+  const empty = joinPlannedRowOnDate(rows, 'a', 'item-a', '2026-11-25', 3);
+  assert.equal(
+    empty.find((entry) => entry.task_id === 'a')?.agenda_sort_order,
+    0,
+  );
+});
+
+test('joinPlannedRowOnDate: a row already on the day keeps its rank without a rank, and the same rank never double-shifts', () => {
+  const rows = [
+    row('a', {
+      item_id: 'item-a',
+      local_date: DATE,
+      agenda_sort_order: 1,
+      board_sort_order: 0,
+    }),
+    row('b', {
+      item_id: 'item-b',
+      local_date: DATE,
+      agenda_sort_order: 2,
+      board_sort_order: 1,
+    }),
+  ];
+
+  assert.equal(joinPlannedRowOnDate(rows, 'a', 'item-a', DATE, 0), rows);
+  assert.equal(joinPlannedRowOnDate(rows, 'a', 'item-a', DATE, 0, 1), rows);
+
+  const synced = joinPlannedRowOnDate(rows, 'a', 'item-a', DATE, 4, 1);
+  assert.equal(synced[0].board_sort_order, 4);
+  assert.equal(synced[0].agenda_sort_order, 1);
+  assert.equal(synced[1].agenda_sort_order, 2);
+  assert.equal(synced[0].item_id, 'item-a');
+
+  const keptItem = joinPlannedRowOnDate(rows, 'a', null, DATE, 4, 1);
+  assert.equal(keptItem[0].item_id, 'item-a');
+});
+
+test('joinPlannedRowOnDate: a named rank moves a row already on the day and shifts the crossed peers', () => {
+  const rows = [
+    row('a', { item_id: 'item-a', local_date: DATE, agenda_sort_order: 0 }),
+    row('b', { item_id: 'item-b', local_date: DATE, agenda_sort_order: 1 }),
+    row('c', { item_id: 'item-c', local_date: DATE, agenda_sort_order: 2 }),
+  ];
+
+  const next = joinPlannedRowOnDate(rows, 'a', 'item-a', DATE, 5, 2);
+
+  assert.deepEqual(
+    next.map((entry) => [
+      entry.task_id,
+      entry.agenda_sort_order,
+      entry.board_sort_order,
+    ]),
+    [
+      ['a', 2, 5],
+      ['b', 1, 0],
+      ['c', 3, 0],
+    ],
+  );
+});
+
+test('joinPlannedRowOnDate: a row on another day or undated moves to the target day, old peers untouched', () => {
+  const rows = [
+    row('a', {
+      item_id: 'item-a',
+      local_date: '2026-11-20',
+      agenda_sort_order: 0,
+    }),
+    row('p', {
+      item_id: 'item-p',
+      local_date: '2026-11-20',
+      agenda_sort_order: 1,
+    }),
+    row('b', { item_id: 'item-b', local_date: DATE, agenda_sort_order: 0 }),
+    row('u', {
+      item_id: 'item-u',
+      local_date: '2076-11-21',
+      agenda_sort_order: 3,
+      undated: true,
+    }),
+  ];
+  const before = JSON.parse(JSON.stringify(rows));
+
+  const moved = joinPlannedRowOnDate(rows, 'a', 'item-a', DATE, 6, 0);
+  assert.equal(moved[0].local_date, DATE);
+  assert.equal(moved[0].undated, false);
+  assert.equal(moved[0].agenda_sort_order, 0);
+  assert.equal(moved[0].board_sort_order, 6);
+  assert.equal(moved[1].agenda_sort_order, 1);
+  assert.equal(moved[2].agenda_sort_order, 1);
+
+  const unshelved = joinPlannedRowOnDate(rows, 'u', 'item-u', DATE, 2);
+  const u = unshelved.find((entry) => entry.task_id === 'u');
+  assert.equal(u?.undated, false);
+  assert.equal(u?.local_date, DATE);
+  assert.equal(u?.agenda_sort_order, 1);
+  assert.deepEqual(rows, before);
+});
+
+test('applyPlannedJoinTask: paints PLANNED at the Board rank, repoints agenda and shifts dest peers', () => {
+  const tasks = [
+    task({
+      id: 'a',
+      status: 'IN_PROGRESS',
+      sort_order: 5,
+      agenda: {
+        item_id: 'item-a',
+        local_date: '2076-11-20',
+        undated: true,
+      },
+    }),
+    task({ id: 'b', status: 'PLANNED', sort_order: 0 }),
+    task({ id: 'c', status: 'OPEN', sort_order: 2 }),
+  ];
+  const before = JSON.parse(JSON.stringify(tasks));
+
+  const next = applyPlannedJoinTask(tasks, 'a', DATE, 0);
+
+  assert.equal(next[0].status, 'PLANNED');
+  assert.equal(next[0].sort_order, 0);
+  assert.deepEqual(next[0].agenda, {
+    item_id: 'item-a',
+    local_date: DATE,
+    undated: false,
+  });
+  assert.equal(next[1].sort_order, 1);
+  assert.equal(next[2].status, 'OPEN');
+  assert.equal(next[2].sort_order, 2);
+  assert.deepEqual(tasks, before);
+});
+
+test('applyPlannedJoinTask: a task without an agenda item id is left unchanged', () => {
+  const tasks = [
+    task({ id: 'rowless', status: 'OPEN', agenda: null }),
+    task({ id: 'omitted', status: 'COMPLETED' }),
+  ];
+
+  assert.equal(applyPlannedJoinTask(tasks, 'rowless', DATE, 0), tasks);
+  assert.equal(applyPlannedJoinTask(tasks, 'omitted', DATE, 0), tasks);
+  assert.equal(applyPlannedJoinTask(tasks, 'ghost', DATE, 0), tasks);
 });

@@ -111,16 +111,16 @@ living `PLANNED` tasks:
 The Planned column is the only Board column where a drag can change
 `local_date`.
 
-| From                | Drop target            | Write(s)                                                                                                                                                                               |
-| ------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| dated group         | same dated group       | `POST /api/agenda/items/:id/move { sort_order }`                                                                                                                                       |
-| dated group         | different dated group  | `POST /api/agenda/items/:id/reschedule { date, sort_order? }`                                                                                                                          |
-| dated group         | Undated group          | `POST /api/agenda/items/:id/reschedule { unschedule: true }`                                                                                                                           |
-| Undated             | dated group            | `POST /api/agenda/items/:id/reschedule { date, sort_order? }`                                                                                                                          |
-| Undated             | Undated (within)       | `POST /api/tasks/:id/move { status: 'PLANNED', sort_order }`                                                                                                                           |
-| another column      | dated group            | `POST /api/tasks/:id/move { status: 'PLANNED', date, sort_order? }` (one call; `sort_order` is the day rank, Board rank takes the column default)                       |
-| another column      | Undated or column body | `POST /api/tasks/:id/move { status: 'PLANNED', sort_order }`, then `POST /api/agenda/items/:id/reschedule { unschedule: true }` only when the arriving row was dated                   |
-| Planned (any group) | another column         | `POST /api/tasks/:id/move { status }`; no date write (ADR 0013)                                                                                                                        |
+| From                | Drop target            | Write(s)                                                                                                                                                             |
+| ------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| dated group         | same dated group       | `POST /api/agenda/items/:id/move { sort_order }`                                                                                                                     |
+| dated group         | different dated group  | `POST /api/agenda/items/:id/reschedule { date, sort_order? }`                                                                                                        |
+| dated group         | Undated group          | `POST /api/agenda/items/:id/reschedule { unschedule: true }`                                                                                                         |
+| Undated             | dated group            | `POST /api/agenda/items/:id/reschedule { date, sort_order? }`                                                                                                        |
+| Undated             | Undated (within)       | `POST /api/tasks/:id/move { status: 'PLANNED', sort_order }`                                                                                                         |
+| another column      | dated group            | `POST /api/tasks/:id/move { status: 'PLANNED', date, sort_order? }` (one call; `sort_order` is the day rank, Board rank takes the column default)                    |
+| another column      | Undated or column body | `POST /api/tasks/:id/move { status: 'PLANNED', sort_order }`, then `POST /api/agenda/items/:id/reschedule { unschedule: true }` only when the arriving row was dated |
+| Planned (any group) | another column         | `POST /api/tasks/:id/move { status }`; no date write (ADR 0013)                                                                                                      |
 
 - **The Undated group means Undated**, mirroring Home's Planned warehouse. A
   `PLANNED` card unschedules only by dropping on that group, never on the

@@ -39,7 +39,6 @@ export function useBoardMoves({
   });
   const planned = usePlannedMoves({
     setTasks,
-    plannedToday,
     moveTaskMutation,
     moveAgendaItemMutation,
     rescheduleAgendaItemMutation,

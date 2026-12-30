@@ -478,9 +478,16 @@ export interface UpdateTaskInput {
 // optional: drops send an absolute rank; no-drop callers (modal status pills,
 // column+ create-then-move) omit it and the server applies the column
 // default.
+// Optional `date` (`YYYY-MM-DD`, ADR 0013 § `/move` with a date) is accepted
+// only for a `PLANNED` or `WAITING` target: the status transition runs first,
+// then the task's single agenda row lands on `date`. With `date`,
+// `sort_order` is the position within that day (`agenda_items.sort_order`)
+// and the Board column rank takes the transition's default; omitted, the row
+// appends. Without `date`, `sort_order` ranks the target Board column.
 export interface MoveTaskInput {
   status: TaskStatus;
   sort_order?: number;
+  date?: string;
 }
 
 // The envelope returned by POST /api/tasks/:id/move: the moved task and the

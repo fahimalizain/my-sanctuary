@@ -9,11 +9,12 @@
 
 import type {
   AgendaItemRecord,
+  MoveTaskInput,
   PlannedBoardRow,
   TaskRecord,
   TaskStatus,
 } from '@/app/types';
-import { COLUMN_ID_PREFIX } from './board-model';
+import { COLUMN_ID_PREFIX, applyOptimisticMove } from './board-model';
 
 /** Every group's droppable id starts with this prefix, so a group id can
  *  never collide with a task id (mirrors `column:` on the flat Board). */
@@ -318,9 +319,9 @@ export type PlannedDropTarget =
 
 /** What one Planned-column drop should do. The caller performs the writes:
  *  `reorderDated` is the agenda `/move`, `moveToDate`/`unschedule` the agenda
- *  `/reschedule`, and the join/reorder Undated decisions the Board task
- *  `/move`. `joinDated` and `joinUndated` are the FIRST write of a
- *  cross-column drop (ADR 0014 § Two-write drops). */
+ *  `/reschedule`, `joinDated` the single Board task `/move { status, date }`
+ *  (ADR 0014 § One-call dated drops), and `joinUndated`/`reorderUndated` the
+ *  Board task `/move` (joinUndated is the first of its two writes). */
 export type PlannedDropDecision =
   | { kind: 'none' }
   | {
@@ -342,6 +343,18 @@ export type PlannedDropDecision =
   /** A PLANNED card dropped on another status's card: status-only move. The
    *  caller knows the destination status from the over target. */
   | { kind: 'leavePlanned' };
+
+/** The `/move` body for a cross-column drop into a dated Planned group:
+ *  `sort_order` is the day rank only when the hovered card names one, else
+ *  omitted so the server appends. */
+export function plannedJoinMoveInput(
+  date: string,
+  targetRank?: number,
+): MoveTaskInput {
+  return targetRank === undefined
+    ? { status: 'PLANNED', date }
+    : { status: 'PLANNED', date, sort_order: targetRank };
+}
 
 export interface ResolvePlannedDropInput {
   activeTaskId: string;
@@ -746,6 +759,121 @@ export function movePlannedRowToDate(
     return row;
   });
   return changed ? next : rows;
+}
+
+/** Optimistic mirror of `/move { status: 'PLANNED', date, sort_order? }` for a
+ *  task arriving from another column: the task's row lands on `date` at
+ *  `targetRank` (target-date peers ranked at/after it shift up one), or with
+ *  no rank appends at `max + 1` (0 on an empty day). A row already on `date`
+ *  keeps its rank when no rank is named, and a named rank equal to its own is
+ *  a no-op — matching the server's `place_task_row_on_date`. A task without a
+ *  row gains one. */
+export function joinPlannedRowOnDate(
+  rows: PlannedBoardRow[],
+  taskId: string,
+  itemId: string | null,
+  date: string,
+  boardSortOrder: number,
+  targetRank?: number,
+): PlannedBoardRow[] {
+  const moverIndex = rows.findIndex((row) => row.task_id === taskId);
+  const mover = moverIndex === -1 ? null : rows[moverIndex];
+  const onDate =
+    mover !== null &&
+    !mover.undated &&
+    mover.local_date === date &&
+    mover.agenda_sort_order !== null;
+  if (
+    onDate &&
+    (targetRank === undefined || mover.agenda_sort_order === targetRank)
+  ) {
+    const item = itemId ?? mover.item_id;
+    if (mover.item_id === item && mover.board_sort_order === boardSortOrder) {
+      return rows;
+    }
+    const next = rows.slice();
+    next[moverIndex] = {
+      ...mover,
+      item_id: item,
+      board_sort_order: boardSortOrder,
+    };
+    return next;
+  }
+
+  let rank: number;
+  if (targetRank !== undefined) {
+    rank = targetRank;
+  } else {
+    let max: number | null = null;
+    for (const row of rows) {
+      if (
+        row.task_id === taskId ||
+        row.undated ||
+        row.local_date !== date ||
+        row.agenda_sort_order === null
+      ) {
+        continue;
+      }
+      max =
+        max === null
+          ? row.agenda_sort_order
+          : Math.max(max, row.agenda_sort_order);
+    }
+    rank = max === null ? 0 : max + 1;
+  }
+
+  const placed: PlannedBoardRow = {
+    task_id: taskId,
+    item_id: itemId ?? mover?.item_id ?? null,
+    local_date: date,
+    agenda_sort_order: rank,
+    board_sort_order: boardSortOrder,
+    undated: false,
+  };
+  let changed = false;
+  const next = rows.map((row, index) => {
+    if (index === moverIndex) {
+      if (samePlannedRow(row, placed)) return row;
+      changed = true;
+      return placed;
+    }
+    if (
+      !row.undated &&
+      row.local_date === date &&
+      row.agenda_sort_order !== null &&
+      row.agenda_sort_order >= rank
+    ) {
+      changed = true;
+      return { ...row, agenda_sort_order: row.agenda_sort_order + 1 };
+    }
+    return row;
+  });
+  if (moverIndex === -1) return [...next, placed];
+  return changed ? next : rows;
+}
+
+/** Optimistic task paint for a card arriving from another column onto a dated
+ *  Planned group: the cross-column `/move` placement at `boardSortOrder` plus
+ *  its `agenda` repointed to `date`. A task with no agenda item id has no row
+ *  to place and is returned unchanged. */
+export function applyPlannedJoinTask(
+  tasks: TaskRecord[],
+  taskId: string,
+  date: string,
+  boardSortOrder: number,
+): TaskRecord[] {
+  const mover = tasks.find((task) => task.id === taskId);
+  const itemId = mover?.agenda?.item_id;
+  if (!mover || !itemId) return tasks;
+  const moved = applyOptimisticMove(tasks, taskId, 'PLANNED', boardSortOrder);
+  return moved.map((task) =>
+    task.id === taskId
+      ? {
+          ...task,
+          agenda: { item_id: itemId, local_date: date, undated: false },
+        }
+      : task,
+  );
 }
 
 /** Mirrors `reschedule { unschedule: true }` optimistically: the row parks in
