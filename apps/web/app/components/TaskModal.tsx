@@ -642,55 +642,57 @@ export function TaskModal({
               />
             </div>
 
-            {/* Priority Selection */}
-            <div className="space-y-2 mb-5">
-              <label className="text-sm font-medium text-foreground flex items-center gap-2">
-                <Flag className="h-4 w-4 text-muted-foreground" />
-                Priority
-              </label>
-              <div className="flex gap-2">
-                {TASK_PRIORITIES.map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => setPriority(p)}
-                    className={cn(
-                      'flex items-center gap-2 px-4 py-2 rounded-xl border-2 text-sm font-medium transition-all',
-                      priority === p
-                        ? 'bg-primary/10 border-primary text-primary'
-                        : 'bg-background border-input text-muted-foreground hover:border-primary/30',
-                    )}
-                  >
-                    {TASK_PRIORITY_LABELS[p]}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Difficulty Selection */}
-            <div className="space-y-2 mb-5">
-              <label className="text-sm font-medium text-foreground flex items-center gap-2">
-                <Gauge className="h-4 w-4 text-muted-foreground" />
-                Difficulty
-              </label>
-              <div className="flex gap-2">
-                {(Object.keys(difficultyConfig) as TaskDifficulty[]).map(
-                  (d) => (
+            <div className="mb-5 flex flex-wrap gap-x-6 gap-y-5">
+              {/* Priority Selection */}
+              <div className="space-y-2">
+                <label className="text-sm font-medium text-foreground flex items-center gap-2">
+                  <Flag className="h-4 w-4 text-muted-foreground" />
+                  Priority
+                </label>
+                <div className="flex gap-2">
+                  {TASK_PRIORITIES.map((p) => (
                     <button
-                      key={d}
+                      key={p}
                       type="button"
-                      onClick={() => setDifficulty(d)}
+                      onClick={() => setPriority(p)}
                       className={cn(
-                        'flex items-center gap-2 px-4 py-2 rounded-xl border-2 text-sm font-medium transition-all',
-                        difficulty === d
+                        'flex items-center gap-2 px-3 py-2 rounded-xl border-2 text-sm font-medium transition-all',
+                        priority === p
                           ? 'bg-primary/10 border-primary text-primary'
                           : 'bg-background border-input text-muted-foreground hover:border-primary/30',
                       )}
                     >
-                      {difficultyConfig[d].label}
+                      {TASK_PRIORITY_LABELS[p]}
                     </button>
-                  ),
-                )}
+                  ))}
+                </div>
+              </div>
+
+              {/* Difficulty Selection */}
+              <div className="space-y-2">
+                <label className="text-sm font-medium text-foreground flex items-center gap-2">
+                  <Gauge className="h-4 w-4 text-muted-foreground" />
+                  Difficulty
+                </label>
+                <div className="flex gap-2">
+                  {(Object.keys(difficultyConfig) as TaskDifficulty[]).map(
+                    (d) => (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => setDifficulty(d)}
+                        className={cn(
+                          'flex items-center gap-2 px-3 py-2 rounded-xl border-2 text-sm font-medium transition-all',
+                          difficulty === d
+                            ? 'bg-primary/10 border-primary text-primary'
+                            : 'bg-background border-input text-muted-foreground hover:border-primary/30',
+                        )}
+                      >
+                        {difficultyConfig[d].label}
+                      </button>
+                    ),
+                  )}
+                </div>
               </div>
             </div>
 
