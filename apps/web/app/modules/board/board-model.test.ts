@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import type { TaskRecord, TaskStatus } from '../../types';
 import {
   COLUMNS,
+  applyOptimisticCreate,
   applyOptimisticMove,
   defaultMoveRank,
   destIndexInRemaining,
   resolveSortOrder,
 } from './board-model';
+import { replaceCachedTask } from '../home/agenda-helpers';
+import { restoreTaskPatchesWithMeta } from './dnd/optimistic-move';
 
 // ── Fixtures (inline — never import mock-data) ───────────────────────────
 
@@ -369,6 +372,94 @@ test('applyOptimisticMove: same-status WAITING drop with a rank is a reorder', (
       ['A', 1],
       ['B', 2],
       ['C', 0],
+    ],
+  );
+});
+
+test('applyOptimisticCreate: new WAITING card paints on top and stays after merge', () => {
+  const old = task({
+    id: 'old',
+    status: 'WAITING',
+    sort_order: 0,
+    created_at: '2026-08-20T00:00:00Z',
+  });
+  const created = task({
+    id: 'new',
+    status: 'OPEN',
+    sort_order: 7,
+    created_at: '2026-08-21T00:00:00Z',
+  });
+  const paint = applyOptimisticCreate([old], created, 'WAITING', 0);
+  assert.deepEqual(displayIds(paint.tasks, 'WAITING'), ['new', 'old']);
+  assert.equal(paint.tasks.find((t) => t.id === 'old')?.sort_order, 1);
+  assert.equal(paint.tasks.find((t) => t.id === 'new')?.sort_order, 0);
+
+  const settled = replaceCachedTask(paint.tasks, {
+    ...created,
+    status: 'WAITING',
+    sort_order: 0,
+  });
+  assert.deepEqual(displayIds(settled, 'WAITING'), ['new', 'old']);
+  assert.equal(settled.find((t) => t.id === 'old')?.sort_order, 1);
+});
+
+test('applyOptimisticCreate: new IN_PROGRESS card paints on top and stays after merge', () => {
+  const old = task({
+    id: 'old',
+    status: 'IN_PROGRESS',
+    sort_order: 0,
+    created_at: '2026-08-20T00:00:00Z',
+  });
+  const created = task({
+    id: 'new',
+    status: 'OPEN',
+    sort_order: 3,
+    created_at: '2026-08-21T00:00:00Z',
+  });
+  const paint = applyOptimisticCreate([old], created, 'IN_PROGRESS', 0);
+  assert.deepEqual(displayIds(paint.tasks, 'IN_PROGRESS'), ['new', 'old']);
+  assert.equal(paint.tasks.find((t) => t.id === 'old')?.sort_order, 1);
+
+  const settled = replaceCachedTask(paint.tasks, {
+    ...created,
+    status: 'IN_PROGRESS',
+    sort_order: 0,
+  });
+  assert.deepEqual(displayIds(settled, 'IN_PROGRESS'), ['new', 'old']);
+});
+
+test('applyOptimisticCreate: failure patches restore peers and keep a concurrent change', () => {
+  const a = task({ id: 'a', status: 'WAITING', sort_order: 0 });
+  const b = task({ id: 'b', status: 'WAITING', sort_order: 1 });
+  const created = task({ id: 'new', status: 'OPEN', sort_order: 5 });
+  const paint = applyOptimisticCreate([a, b], created, 'WAITING', 0);
+  assert.deepEqual(
+    paint.tasks.map((t) => [t.id, t.status, t.sort_order]),
+    [
+      ['new', 'WAITING', 0],
+      ['a', 'WAITING', 1],
+      ['b', 'WAITING', 2],
+    ],
+  );
+
+  const concurrent = paint.tasks.map((t) =>
+    t.id === 'a' ? { ...t, sort_order: 9 } : t,
+  );
+  const skipped = restoreTaskPatchesWithMeta(concurrent, paint.patches);
+  assert.equal(skipped.skipped, true);
+  const byId = new Map(skipped.items.map((t) => [t.id, t]));
+  assert.deepEqual(byId.get('new'), created);
+  assert.equal(byId.get('a')?.sort_order, 9);
+  assert.equal(byId.get('b')?.sort_order, 1);
+
+  const clean = restoreTaskPatchesWithMeta(paint.tasks, paint.patches);
+  assert.equal(clean.skipped, false);
+  assert.deepEqual(
+    clean.items.map((t) => [t.id, t.status, t.sort_order]),
+    [
+      ['new', 'OPEN', 5],
+      ['a', 'WAITING', 0],
+      ['b', 'WAITING', 1],
     ],
   );
 });

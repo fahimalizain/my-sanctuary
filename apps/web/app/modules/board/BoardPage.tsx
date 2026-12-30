@@ -73,10 +73,15 @@ import {
 import {
   COLUMNS,
   TERMINAL_COLUMN_CAP,
+  applyOptimisticCreate,
   defaultMoveRank,
   resolveSortOrder,
 } from './board-model';
 import type { BoardSearch } from './board-model';
+import {
+  restoreTaskPatchesWithMeta,
+  type TaskPatch,
+} from './dnd/optimistic-move';
 import {
   buildPlannedGroups,
   plannedGroupOfTask,
@@ -935,10 +940,12 @@ export function BoardPage() {
         data.task.id,
       );
       const moveBody: MoveTaskInput = { status: dest };
-      setTasks((prev) => [
-        { ...data.task, status: dest, sort_order: destRank },
-        ...prev,
-      ]);
+      let patches: TaskPatch[] = [];
+      setTasks((prev) => {
+        const paint = applyOptimisticCreate(prev, data.task, dest, destRank);
+        patches = paint.patches;
+        return paint.tasks;
+      });
 
       let moveData: MoveTaskResponse;
       try {
@@ -947,12 +954,15 @@ export function BoardPage() {
           input: moveBody,
         });
       } catch (err) {
-        // Never wipe later successful moves: swap only the created card back
-        // to its server-returned OPEN/Backlog rank (the orphan stays).
-        setTasks((prev) => [
-          data.task,
-          ...prev.filter((entry) => entry.id !== data.task.id),
-        ]);
+        let skipped = false;
+        setTasks((prev) => {
+          const restored = restoreTaskPatchesWithMeta(prev, patches);
+          skipped = restored.skipped;
+          return restored.items;
+        });
+        if (skipped) {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
+        }
         const message = err instanceof Error ? err.message : 'Move failed';
         setActionError(message);
         closeTaskForm();
