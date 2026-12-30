@@ -19,7 +19,7 @@ import {
   setPlannedBoardCache,
   usePlannedBoardQuery,
 } from '@/app/queries/board';
-import { createScheduleTarget } from '@/app/components/task-schedule';
+import { createScheduledTask } from './create-scheduled-task';
 import {
   useMoveAgendaItem,
   useRescheduleAgendaItem,
@@ -79,7 +79,6 @@ import {
 import type { BoardSearch } from './board-model';
 import {
   buildPlannedGroups,
-  joinPlannedRowOnDate,
   plannedGroupOfTask,
   plannedRowsByTaskId,
   plannedTargetForOver,
@@ -967,80 +966,30 @@ export function BoardPage() {
 
     // Date picked: create lands OPEN on the sentinel, then ONE /move with
     // `{ status, date }` (sort_order omitted) plans or waits it on that day.
-    const date = values.date;
-    const target = createScheduleTarget(taskForm.createStatus);
-    const tasksBeforeMove = tasksRef.current;
-    const destRank = defaultMoveRank(
-      'OPEN',
-      target,
-      tasksBeforeMove,
-      data.task.id,
-    );
-    const itemId = data.task.agenda?.item_id ?? null;
-    await queryClient.cancelQueries({
-      queryKey: queryKeys.agenda.boardPlanned(),
-    });
-    if (target === 'PLANNED') {
-      setPlannedBoardCache((prev) =>
-        prev
-          ? {
-              ...prev,
-              rows: joinPlannedRowOnDate(
-                prev.rows,
-                data.task.id,
-                itemId,
-                date,
-                destRank,
-              ),
-            }
-          : prev,
-      );
-    }
-    setTasks((prev) => [
+    await createScheduledTask(
       {
-        ...data.task,
-        status: target,
-        sort_order: destRank,
-        agenda: itemId
-          ? { item_id: itemId, local_date: date, undated: false }
-          : data.task.agenda,
+        setTasks,
+        setPlannedBoardCache,
+        cancelPlannedRead: () =>
+          queryClient.cancelQueries({
+            queryKey: queryKeys.agenda.boardPlanned(),
+          }),
+        moveTask: (id, input) => moveTaskMutation.mutateAsync({ id, input }),
+        setActionError,
+        invalidateAfterFailure: () => {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.agenda.all,
+          });
+        },
       },
-      ...prev.filter((entry) => entry.id !== data.task.id),
-    ]);
-
-    let moveData: MoveTaskResponse;
-    try {
-      moveData = await moveTaskMutation.mutateAsync({
-        id: data.task.id,
-        input: { status: target, date },
-      });
-    } catch (err) {
-      // The task exists; the status/date may or may not have committed.
-      // Close (no duplicate retry) and refetch both reads to converge.
-      setActionError(err instanceof Error ? err.message : 'Move failed');
-      closeTaskForm();
-      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.agenda.all });
-      return null;
-    }
-    if (target === 'PLANNED') {
-      const agenda = moveData.task.agenda;
-      setPlannedBoardCache((prev) =>
-        prev
-          ? {
-              ...prev,
-              rows: joinPlannedRowOnDate(
-                prev.rows,
-                data.task.id,
-                agenda?.item_id ?? itemId,
-                agenda?.local_date ?? date,
-                moveData.task.sort_order,
-              ),
-            }
-          : prev,
-      );
-    }
-    setTasks((prev) => replaceCachedTask(prev, moveData.task));
+      {
+        task: data.task,
+        date: values.date,
+        createStatus: taskForm.createStatus,
+        tasksBeforeMove: tasksRef.current,
+      },
+    );
     closeTaskForm();
     return null;
   };

@@ -716,10 +716,6 @@ export function TaskModal({
               </div>
             </div>
 
-            {/* Scheduled — above Status. Edit mode: immediate agenda change
-              (or the read-only box when no onReschedule). Create mode: local
-              form state until Create; reset on open; shown only when the
-              destination can carry a date. */}
             {(isEditing ? schedule?.visible === true : showCreateSchedule) && (
               <div className="space-y-2 mb-6">
                 <label className="text-sm font-medium text-foreground flex items-center gap-2">

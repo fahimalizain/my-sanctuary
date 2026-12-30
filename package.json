@@ -1,6 +1,6 @@
 {
   "name": "@org/source",
-  "version": "0.0.520",
+  "version": "0.0.521",
   "license": "MIT",
   "scripts": {
     "prepare": "git config core.hooksPath .githooks || true"

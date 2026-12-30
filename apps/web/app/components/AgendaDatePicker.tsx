@@ -222,17 +222,9 @@ export function AgendaDatePicker({
           <div className="flex flex-col">
             <header className="px-1.5 pb-1.5 pt-0.5">
               {isSchedule ? (
-                <>
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
-                    Schedule
-                  </p>
-                  <p
-                    className="truncate text-[11px] text-muted-foreground"
-                    title={`Selected ${currentLabel}`}
-                  >
-                    Selected: {currentLabel}
-                  </p>
-                </>
+                <p className="text-[10px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
+                  Schedule
+                </p>
               ) : (
                 <>
                   <p className="text-[10px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
