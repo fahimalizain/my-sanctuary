@@ -14,6 +14,11 @@ Date: 2026-11-20
 > replaces the ghost with a same-height dashed placeholder at the drop
 > position, and hovering another group inserts a placeholder there without
 > collapsing the source group. The drop matches the placeholder.
+>
+> Amendment (2026-12-30): `/move` accepts an optional agenda `date` (ADR 0013
+> § `/move` with a date), so a cross-column drop into a dated group is one
+> call, and the task modal's create flow is create then
+> `move { status, date }`.
 
 ## Context
 
@@ -113,7 +118,7 @@ The Planned column is the only Board column where a drag can change
 | dated group         | Undated group          | `POST /api/agenda/items/:id/reschedule { unschedule: true }`                                                                                                                           |
 | Undated             | dated group            | `POST /api/agenda/items/:id/reschedule { date, sort_order? }`                                                                                                                          |
 | Undated             | Undated (within)       | `POST /api/tasks/:id/move { status: 'PLANNED', sort_order }`                                                                                                                           |
-| another column      | dated group            | `POST /api/tasks/:id/move { status: 'PLANNED' }`, then `POST /api/agenda/items/:id/reschedule { date, sort_order? }` (or `/move { sort_order }` when the row was already on that date) |
+| another column      | dated group            | `POST /api/tasks/:id/move { status: 'PLANNED', date, sort_order? }` (one call; `sort_order` is the day rank, Board rank takes the column default)                       |
 | another column      | Undated or column body | `POST /api/tasks/:id/move { status: 'PLANNED', sort_order }`, then `POST /api/agenda/items/:id/reschedule { unschedule: true }` only when the arriving row was dated                   |
 | Planned (any group) | another column         | `POST /api/tasks/:id/move { status }`; no date write (ADR 0013)                                                                                                                        |
 
@@ -131,19 +136,36 @@ The Planned column is the only Board column where a drag can change
 - Planned → another column is a status-only move: no date write. An existing
   dated row keeps its date and agenda rank (ADR 0013); an undated row may be
   dated today by the target status. The target column owns the new Board rank.
-- A cross-column drop first changes status, then applies the date. The status
-  move alone leaves an existing date untouched, which is the honest fallback
-  if the second write fails.
+- A cross-column drop into a dated group is a single `move { status, date }`:
+  the server runs the status transition first and then places the row on
+  `date`. A cross-column drop into Undated still first changes status, then
+  applies the unschedule; the status move alone leaves an existing date
+  untouched, which is the honest fallback if the second write fails.
 
-### Two-write drops
+### Task modal create
 
-- Cross-column drops into a dated group or into Undated need two writes:
-  status first, then date. A drop into a dated group whose row is already on
-  that date uses a same-date agenda `/move { sort_order }` as the second write
-  instead of a no-op reschedule.
-- If the second write fails, keep the honest state — `PLANNED` with its old
-  date — repaint from the server, and surface an error. Never paint the
-  intended date as if the reschedule had landed.
+The task modal's create flow with a status and date is `POST /api/tasks`
+(always `OPEN` on the warehouse sentinel, ADR 0013) and then
+`POST /api/tasks/:id/move { status, date }`. `create` does not take a date.
+
+### One-call dated drops and two-write Undated drops
+
+- A cross-column drop into a dated group is one call:
+  `POST /api/tasks/:id/move { status: 'PLANNED', date, sort_order? }`. The
+  status transition runs first, then the row lands on `date` (`sort_order` is
+  the day rank; the Board rank takes the column default). If the row is
+  already on that date and no rank is named the row is left untouched; a named
+  rank applies the agenda `/move` order. Retrying the same call is idempotent.
+- A cross-column drop into Undated is still two writes:
+  `move { status: 'PLANNED', sort_order }`, then
+  `reschedule { unschedule: true }` only when the arriving row was dated. A
+  rowless or already-undated arrival needs only the status move.
+- If a `/move { status, date }` date write fails after the status committed,
+  the server returns an error; the client refetches, picks up the committed
+  status with the old date, and surfaces the error.
+- If the `unschedule` write fails after the status committed, keep the honest
+  state — `PLANNED` with its old date — repaint from the server, and surface
+  an error. Never paint the intended date as if the reschedule had landed.
 - A same-group reorder and the dated ↔ Undated drags are one write.
 
 ## Consequences
@@ -153,8 +175,9 @@ The Planned column is the only Board column where a drag can change
   never reschedules an existing dated row.
 - Home and the Board agree on Planned order: dated work in agenda rank,
   undated work in Board rank.
-- Cross-column drops into Planned are two writes, so a partial failure is
-  visible as the honest intermediate state rather than an invented date.
+- Dated-group cross-column drops are one call; an Undated drop is two writes,
+  so its partial failure is visible as the honest intermediate state rather
+  than an invented date.
 - A dated `PLANNED` row keeps an invisible `tasks.sort_order` that no dated
   group renders. When the row is unscheduled, that rank decides where it
   re-enters Undated; a cross-column drop into a dated group takes the Planned
@@ -166,8 +189,10 @@ The Planned column is the only Board column where a drag can change
 
 ## Residual risks
 
-- A failed second write leaves the old date in place. The user sees the card
-  in its old group or in Undated, not at the intended target, until they retry.
+- A failed date write leaves the old date in place: a `/move { status, date }`
+  error returns the committed status with its old date, and a failed
+  `unschedule` leaves the card in its old group. The user sees that honest
+  state until they retry.
 - The invisible Board rank on dated rows can surprise: unscheduling is what
   reveals it, and there is no UI to edit it while the row is dated.
 - A past dated group renders but cannot receive a drop, which can read as an
