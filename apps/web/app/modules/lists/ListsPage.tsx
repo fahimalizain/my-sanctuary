@@ -49,8 +49,13 @@ import { queryClient } from '@/lib/queryClient';
 import { cn } from '@/lib/utils';
 // Lists is unlinked from the nav; one shared helper is fine to import across
 // modules — no new package.
-import { defaultMoveRank } from '../board/board-model';
+import { applyOptimisticMove, defaultMoveRank } from '../board/board-model';
 import { createScheduledTask } from '../board/create-scheduled-task';
+import {
+  captureTaskPatches,
+  restoreTaskPatchesWithMeta,
+  type TaskPatch,
+} from '../board/dnd/optimistic-move';
 import {
   preserveTaskAgenda,
   replaceCachedTask,
@@ -301,8 +306,8 @@ export function ListsPage() {
    *  optimistic frame), then one POST /api/tasks/:id/move. A pill to In
    *  Progress is a plain `/move` — it starts the card even while other tasks
    *  run (IN_PROGRESS is a column, not a singleton lock). Failure restores
-   *  the full snapshot. Sets the banner and returns the message for the form
-   *  (null on success). */
+   *  the painted fields that are still ours. Sets the banner and returns the
+   *  message for the form (null on success). */
   const handleMoveTask = async (
     taskId: string,
     status: TaskStatus,
@@ -316,13 +321,12 @@ export function ListsPage() {
       snapshot,
       taskId,
     );
-    setTasks((prev) =>
-      prev.map((entry) =>
-        entry.id === taskId
-          ? { ...entry, status, sort_order: destRank }
-          : entry,
-      ),
-    );
+    let patches: TaskPatch[] = [];
+    setTasks((prev) => {
+      const next = applyOptimisticMove(prev, taskId, status, destRank);
+      patches = captureTaskPatches(prev, next);
+      return next;
+    });
     const body: MoveTaskInput = { status };
     try {
       const data = await moveTaskMutation.mutateAsync({
@@ -339,7 +343,15 @@ export function ListsPage() {
       );
       return null;
     } catch (err) {
-      setTasks(snapshot);
+      let skipped = false;
+      setTasks((prev) => {
+        const restored = restoreTaskPatchesWithMeta(prev, patches);
+        skipped = restored.skipped;
+        return restored.items;
+      });
+      if (skipped) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
+      }
       const message = err instanceof Error ? err.message : 'Move failed';
       setActionError(message);
       return message;

@@ -38,7 +38,6 @@ import {
   type AgendaItemRecord,
   type FocusTaskResponse,
   type MoveTaskInput,
-  type MoveTaskResponse,
   type NewTaskInput,
   type PlannedBoardRow,
   type RescheduleAgendaItemInput,
@@ -73,10 +72,15 @@ import {
 import {
   COLUMNS,
   TERMINAL_COLUMN_CAP,
+  applyOptimisticCreate,
   defaultMoveRank,
   resolveSortOrder,
 } from './board-model';
 import type { BoardSearch } from './board-model';
+import {
+  restoreTaskPatchesWithMeta,
+  type TaskPatch,
+} from './dnd/optimistic-move';
 import {
   buildPlannedGroups,
   plannedGroupOfTask,
@@ -523,6 +527,9 @@ export function BoardPage() {
   const {
     actionError,
     setActionError,
+    addMoving,
+    removeMoving,
+    reconcileAfterSkipped,
     performMove,
     moveTaskToStatus,
     moveToDate,
@@ -861,7 +868,8 @@ export function BoardPage() {
   // column, not a singleton lock). The move failure path closes the modal,
   // raises the banner and leaves the orphan card OPEN in Backlog at the
   // server-assigned append rank (the server-owned create is never deleted);
-  // any failure full-restores the pre-move snapshot.
+  // only the fields this move painted are rolled back, so concurrent writes
+  // survive.
   const handleTaskSubmit = async (values: {
     title: string;
     description: string;
@@ -935,66 +943,73 @@ export function BoardPage() {
         data.task.id,
       );
       const moveBody: MoveTaskInput = { status: dest };
-      setTasks((prev) => [
-        { ...data.task, status: dest, sort_order: destRank },
-        ...prev,
-      ]);
+      let patches: TaskPatch[] = [];
+      setTasks((prev) => {
+        const paint = applyOptimisticCreate(prev, data.task, dest, destRank);
+        patches = paint.patches;
+        return paint.tasks;
+      });
 
-      let moveData: MoveTaskResponse;
+      addMoving(data.task.id);
       try {
-        moveData = await moveTaskMutation.mutateAsync({
+        const moveData = await moveTaskMutation.mutateAsync({
           id: data.task.id,
           input: moveBody,
         });
+        // Move success: merge the authoritative row.
+        setTasks((prev) => replaceCachedTask(prev, moveData.task));
+        closeTaskForm();
+        return null;
       } catch (err) {
-        // Never wipe later successful moves: swap only the created card back
-        // to its server-returned OPEN/Backlog rank (the orphan stays).
-        setTasks((prev) => [
-          data.task,
-          ...prev.filter((entry) => entry.id !== data.task.id),
-        ]);
+        let skipped = false;
+        setTasks((prev) => {
+          const restored = restoreTaskPatchesWithMeta(prev, patches);
+          skipped = restored.skipped;
+          return restored.items;
+        });
+        if (skipped) reconcileAfterSkipped({ tasks: true });
         const message = err instanceof Error ? err.message : 'Move failed';
         setActionError(message);
         closeTaskForm();
         return null;
+      } finally {
+        removeMoving(data.task.id);
       }
-      // Move success: merge the authoritative row.
-      setTasks((prev) => replaceCachedTask(prev, moveData.task));
-      closeTaskForm();
-      return null;
     }
 
     // Date picked: create lands OPEN on the sentinel, then ONE /move with
     // `{ status, date }` (sort_order omitted) plans or waits it on that day.
-    await createScheduledTask(
-      {
-        setTasks,
-        setPlannedBoardCache,
-        cancelPlannedRead: () =>
-          queryClient.cancelQueries({
-            queryKey: queryKeys.agenda.boardPlanned(),
-          }),
-        moveTask: (id, input) => moveTaskMutation.mutateAsync({ id, input }),
-        setActionError,
-        invalidateAfterFailure: () => {
-          void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.agenda.all,
-          });
+    addMoving(data.task.id);
+    try {
+      await createScheduledTask(
+        {
+          setTasks,
+          setPlannedBoardCache,
+          cancelPlannedRead: () =>
+            queryClient.cancelQueries({
+              queryKey: queryKeys.agenda.boardPlanned(),
+            }),
+          moveTask: (id, input) => moveTaskMutation.mutateAsync({ id, input }),
+          setActionError,
+          invalidateAfterFailure: () => {
+            reconcileAfterSkipped({ tasks: true, planned: true });
+          },
+          invalidateAfterSuccess: () => {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.agenda.boardPlanned(),
+            });
+          },
         },
-        invalidateAfterSuccess: () => {
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.agenda.boardPlanned(),
-          });
+        {
+          task: data.task,
+          date: values.date,
+          createStatus: taskForm.createStatus,
+          tasksBeforeMove: tasksRef.current,
         },
-      },
-      {
-        task: data.task,
-        date: values.date,
-        createStatus: taskForm.createStatus,
-        tasksBeforeMove: tasksRef.current,
-      },
-    );
+      );
+    } finally {
+      removeMoving(data.task.id);
+    }
     closeTaskForm();
     return null;
   };

@@ -23,7 +23,7 @@ import {
   plannedGroupKeyFromId,
   plannedGroupOfTask,
   plannedJoinMoveInput,
-  plannedJoinRankForDrop,
+  plannedDayRankForDrop,
   plannedRowFromItem,
   plannedRowsByTaskId,
   removePlannedTask,
@@ -1147,14 +1147,14 @@ test('plannedJoinMoveInput: sort_order is the day rank only when named', () => {
   });
 });
 
-test('plannedJoinRankForDrop: a named target rank wins', () => {
+test('plannedDayRankForDrop: a named target rank wins', () => {
   const rows = [row('b', { local_date: DATE, agenda_sort_order: 4 })];
 
-  assert.equal(plannedJoinRankForDrop(rows, DATE, 2, undefined), 2);
-  assert.equal(plannedJoinRankForDrop(rows, DATE, 0, null), 0);
+  assert.equal(plannedDayRankForDrop(rows, DATE, 2), 2);
+  assert.equal(plannedDayRankForDrop(rows, DATE, 0), 0);
 });
 
-test('plannedJoinRankForDrop: a source already on the day takes the day Planned max + 1', () => {
+test('plannedDayRankForDrop: a header/body drop takes the day Planned max + 1', () => {
   const rows = [
     row('b', { local_date: DATE, agenda_sort_order: 0 }),
     row('c', { local_date: DATE, agenda_sort_order: 2 }),
@@ -1166,29 +1166,11 @@ test('plannedJoinRankForDrop: a source already on the day takes the day Planned 
       undated: true,
     }),
   ];
-  const onDate = { item_id: 'item-a', local_date: DATE, undated: false };
 
-  assert.equal(plannedJoinRankForDrop(rows, DATE, undefined, onDate), 3);
-  // Another date or an undated row keeps omitting the rank.
-  assert.equal(
-    plannedJoinRankForDrop(rows, DATE, undefined, {
-      item_id: 'item-a',
-      local_date: '2026-11-20',
-      undated: false,
-    }),
-    undefined,
-  );
-  assert.equal(
-    plannedJoinRankForDrop(rows, DATE, undefined, {
-      item_id: 'item-a',
-      local_date: DATE,
-      undated: true,
-    }),
-    undefined,
-  );
+  assert.equal(plannedDayRankForDrop(rows, DATE, undefined), 3);
 });
 
-test('plannedJoinRankForDrop: a source on the day with no Planned cards omits the rank', () => {
+test('plannedDayRankForDrop: a header/body drop on a day with no Planned rows omits the rank', () => {
   const rows = [
     row('x', { local_date: '2026-11-22', agenda_sort_order: 1 }),
     row('u', {
@@ -1198,30 +1180,7 @@ test('plannedJoinRankForDrop: a source on the day with no Planned cards omits th
     }),
   ];
 
-  assert.equal(
-    plannedJoinRankForDrop(rows, DATE, undefined, {
-      item_id: 'item-a',
-      local_date: DATE,
-      undated: false,
-    }),
-    undefined,
-  );
-});
-
-test('plannedJoinRankForDrop: an unknown source date (missing or null agenda) takes max + 1 unless the day is empty', () => {
-  const rows = [row('b', { local_date: DATE, agenda_sort_order: 1 })];
-
-  assert.equal(plannedJoinRankForDrop(rows, DATE, undefined, undefined), 2);
-  assert.equal(plannedJoinRankForDrop(rows, DATE, undefined, null), 2);
-  assert.equal(
-    plannedJoinRankForDrop(
-      [row('x', { local_date: '2026-11-22', agenda_sort_order: 1 })],
-      DATE,
-      undefined,
-      undefined,
-    ),
-    undefined,
-  );
+  assert.equal(plannedDayRankForDrop(rows, DATE, undefined), undefined);
 });
 
 test('plannedJoin: a non-PLANNED mover already on the target date paints and requests the same body-drop rank', () => {
@@ -1236,7 +1195,7 @@ test('plannedJoin: a non-PLANNED mover already on the target date paints and req
     agenda: { item_id: 'item-mover', local_date: DATE, undated: false },
   });
 
-  const rank = plannedJoinRankForDrop(rows, DATE, undefined, mover.agenda);
+  const rank = plannedDayRankForDrop(rows, DATE, undefined);
   const input = plannedJoinMoveInput(DATE, rank);
   assert.deepEqual(input, {
     status: 'PLANNED',
@@ -1264,6 +1223,87 @@ test('plannedJoin: a non-PLANNED mover already on the target date paints and req
       ['mover', 3],
     ],
   );
+});
+
+test('two overlapping header drops keep their painted order and request ranks', () => {
+  const rows = [
+    row('a', { item_id: 'item-a', local_date: DATE, agenda_sort_order: 0 }),
+    row('b', { item_id: 'item-b', local_date: DATE, agenda_sort_order: 1 }),
+    row('c', { item_id: 'item-c', local_date: DATE, agenda_sort_order: 2 }),
+  ];
+  const backlog = task({
+    id: 'backlog',
+    status: 'OPEN',
+    agenda: {
+      item_id: 'item-backlog',
+      local_date: '2076-11-21',
+      undated: true,
+    },
+  });
+  const progress = task({
+    id: 'progress',
+    status: 'IN_PROGRESS',
+    agenda: { item_id: 'item-progress', local_date: DATE, undated: false },
+  });
+  let paintedTasks = [
+    task({ id: 'a' }),
+    task({ id: 'b' }),
+    task({ id: 'c' }),
+    backlog,
+    progress,
+  ];
+
+  const firstRank = plannedDayRankForDrop(rows, DATE, undefined);
+  const firstInput = plannedJoinMoveInput(DATE, firstRank);
+  const afterFirst = joinPlannedRowOnDate(
+    rows,
+    backlog.id,
+    'item-backlog',
+    DATE,
+    5,
+    firstRank,
+  );
+  paintedTasks = applyPlannedJoinTask(paintedTasks, backlog.id, DATE, 5);
+
+  const secondRank = plannedDayRankForDrop(afterFirst, DATE, undefined);
+  const secondInput = plannedJoinMoveInput(DATE, secondRank);
+  const afterSecond = joinPlannedRowOnDate(
+    afterFirst,
+    progress.id,
+    'item-progress',
+    DATE,
+    6,
+    secondRank,
+  );
+  paintedTasks = applyPlannedJoinTask(paintedTasks, progress.id, DATE, 6);
+
+  assert.deepEqual(firstInput, {
+    status: 'PLANNED',
+    date: DATE,
+    sort_order: 3,
+  });
+  assert.deepEqual(secondInput, {
+    status: 'PLANNED',
+    date: DATE,
+    sort_order: 4,
+  });
+  assert.equal(
+    afterFirst.find((entry) => entry.task_id === backlog.id)?.agenda_sort_order,
+    firstInput.sort_order,
+  );
+  assert.equal(
+    afterSecond.find((entry) => entry.task_id === progress.id)
+      ?.agenda_sort_order,
+    secondInput.sort_order,
+  );
+  const groups = buildPlannedGroups(paintedTasks, afterSecond, () => true);
+  assert.deepEqual(groups.find((group) => group.key === DATE)?.taskIds, [
+    'a',
+    'b',
+    'c',
+    'backlog',
+    'progress',
+  ]);
 });
 
 test('joinPlannedRowOnDate: a new row lands at the named rank and shifts target-day peers', () => {
@@ -1492,7 +1532,7 @@ test('a terminal mover paints a null item_id row into the target day group', () 
   const rows = [
     row('p', { item_id: 'item-p', local_date: DATE, agenda_sort_order: 0 }),
   ];
-  const rank = plannedJoinRankForDrop(rows, DATE, undefined, terminal.agenda);
+  const rank = plannedDayRankForDrop(rows, DATE, undefined);
   assert.equal(rank, 1);
 
   const paintedTasks = applyPlannedJoinTask(

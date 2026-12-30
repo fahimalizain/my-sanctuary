@@ -7,7 +7,11 @@ import type {
 } from '@/app/types';
 import { createScheduleTarget } from '@/app/components/task-schedule';
 import { replaceCachedTask } from '../home/agenda-helpers';
-import { defaultMoveRank } from './board-model';
+import { applyOptimisticCreate, defaultMoveRank } from './board-model';
+import {
+  restoreTaskPatchesWithMeta,
+  type TaskPatch,
+} from './dnd/optimistic-move';
 import { joinPlannedRowOnDate, removePlannedTask } from './planned-board';
 
 export interface CreateScheduledTaskDeps {
@@ -68,27 +72,22 @@ export async function createScheduledTask(
         : prev,
     );
   }
-  setTasks((prev) => [
-    {
-      ...task,
-      status: target,
-      sort_order: destRank,
+  let patches: TaskPatch[] = [];
+  setTasks((prev) => {
+    const paint = applyOptimisticCreate(prev, task, target, destRank, {
       agenda: itemId
         ? { item_id: itemId, local_date: date, undated: false }
         : task.agenda,
-    },
-    ...prev.filter((entry) => entry.id !== task.id),
-  ]);
+    });
+    patches = paint.patches;
+    return paint.tasks;
+  });
 
   let moveData: MoveTaskResponse;
   try {
     moveData = await moveTask(task.id, { status: target, date });
   } catch (err) {
-    setTasks((prev) =>
-      prev.some((entry) => entry.id === task.id)
-        ? prev.map((entry) => (entry.id === task.id ? task : entry))
-        : [task, ...prev],
-    );
+    setTasks((prev) => restoreTaskPatchesWithMeta(prev, patches).items);
     if (target === 'PLANNED') {
       setPlannedBoardCache((prev) =>
         prev ? { ...prev, rows: removePlannedTask(prev.rows, task.id) } : prev,

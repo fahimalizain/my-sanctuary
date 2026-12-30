@@ -4,6 +4,7 @@ import type {
   TaskRecord,
   TaskStatus,
 } from '@/app/types';
+import { captureTaskPatches, type TaskPatch } from './dnd/optimistic-move';
 
 /** The /board search params — locked by ADR 0002 § Filters. All fields are
  *  optional; missing params mean "all". `category` is a comma-separated list
@@ -159,6 +160,34 @@ export function applyOptimisticMove(
       ? { ...task, status: destStatus, sort_order: destSortOrder }
       : task,
   );
+}
+
+export interface OptimisticCreate {
+  tasks: TaskRecord[];
+  patches: TaskPatch[];
+}
+
+/** Paints a freshly created task into `status` at `rank`, shifting peers at
+ *  or after `rank` like `place_at`. `overrides` are fields painted on the
+ *  mover (e.g. its agenda date). Patches restore the create response state. */
+export function applyOptimisticCreate(
+  tasks: TaskRecord[],
+  task: TaskRecord,
+  status: TaskStatus,
+  rank: number,
+  overrides?: Partial<TaskRecord>,
+): OptimisticCreate {
+  const before = tasks.some((entry) => entry.id === task.id)
+    ? tasks
+    : [task, ...tasks];
+  const seed = overrides ? { ...task, ...overrides } : task;
+  const next = applyOptimisticMove(
+    [seed, ...tasks.filter((entry) => entry.id !== task.id)],
+    task.id,
+    status,
+    rank,
+  );
+  return { tasks: next, patches: captureTaskPatches(before, next) };
 }
 
 /** Mirrors the Rust `default_move_rank` (ADR 0002 § Move API): the column

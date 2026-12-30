@@ -43,6 +43,21 @@ function task(overrides: Partial<TaskRecord> = {}): TaskRecord {
   };
 }
 
+type TasksUpdater = TaskRecord[] | ((prev: TaskRecord[]) => TaskRecord[]);
+
+function columnIds(
+  tasks: TaskRecord[],
+  status: TaskRecord['status'],
+): string[] {
+  return tasks
+    .filter((entry) => entry.status === status)
+    .sort(
+      (a, b) =>
+        a.sort_order - b.sort_order || a.created_at.localeCompare(b.created_at),
+    )
+    .map((entry) => entry.id);
+}
+
 function plannedBoard(): PlannedBoardResponse {
   return {
     today: '2026-08-23',
@@ -62,13 +77,16 @@ function plannedBoard(): PlannedBoardResponse {
 
 function setup({
   createStatus,
+  extraTasks = [],
   moveTask,
 }: {
   createStatus?: Parameters<typeof createScheduledTask>[1]['createStatus'];
+  extraTasks?: TaskRecord[];
   moveTask: (
     id: string,
     input: MoveTaskInput,
     current: { tasks: TaskRecord[]; planned: PlannedBoardResponse | undefined },
+    mutateTasks: (updater: TasksUpdater) => void,
   ) => Promise<MoveTaskResponse>;
 }) {
   const created = task();
@@ -78,7 +96,7 @@ function setup({
     sort_order: 3,
     agenda: { item_id: 'item-other', local_date: DATE, undated: false },
   });
-  let tasks: TaskRecord[] = [other, created];
+  let tasks: TaskRecord[] = [other, ...extraTasks, created];
   let planned: PlannedBoardResponse | undefined = plannedBoard();
   const calls = {
     cancel: 0,
@@ -100,10 +118,11 @@ function setup({
       planned: PlannedBoardResponse | undefined;
     } | null,
   };
+  const mutateTasks = (updater: TasksUpdater) => {
+    tasks = typeof updater === 'function' ? updater(tasks) : updater;
+  };
   const deps: CreateScheduledTaskDeps = {
-    setTasks: (updater) => {
-      tasks = typeof updater === 'function' ? updater(tasks) : updater;
-    },
+    setTasks: mutateTasks,
     setPlannedBoardCache: (updater) => {
       planned = typeof updater === 'function' ? updater(planned) : updater;
     },
@@ -114,7 +133,7 @@ function setup({
       calls.move.push({ id, input });
       calls.nextToMove = { tasks, planned };
       calls.successInvalidationsAtMove = calls.successInvalidations;
-      return moveTask(id, input, { tasks, planned });
+      return moveTask(id, input, { tasks, planned }, mutateTasks);
     },
     setActionError: (message) => {
       calls.errors.push(message);
@@ -197,6 +216,12 @@ test('createScheduledTask paints optimistically then merges the dated move', asy
 });
 
 test('createScheduledTask targets WAITING without touching Planned rows', async () => {
+  const waitingPeer = task({
+    id: 'task-wait',
+    status: 'WAITING',
+    sort_order: 0,
+    created_at: '2026-08-20T00:00:00Z',
+  });
   const moved = task({
     status: 'WAITING',
     sort_order: 0,
@@ -204,6 +229,7 @@ test('createScheduledTask targets WAITING without touching Planned rows', async 
   });
   const harness = setup({
     createStatus: 'WAITING',
+    extraTasks: [waitingPeer],
     moveTask: async () => ({ task: moved, event: null }),
   });
 
@@ -212,10 +238,24 @@ test('createScheduledTask targets WAITING without touching Planned rows', async 
   assert.deepEqual(harness.calls.move, [
     { id: 'task-new', input: { status: 'WAITING', date: DATE } },
   ]);
-  assert.equal(harness.calls.nextToMove?.tasks[0].status, 'WAITING');
-  assert.deepEqual(harness.calls.nextToMove?.planned, plannedBoard());
+  const optimistic = harness.calls.nextToMove!;
+  assert.deepEqual(columnIds(optimistic.tasks, 'WAITING'), [
+    'task-new',
+    'task-wait',
+  ]);
+  assert.equal(
+    optimistic.tasks.find((t) => t.id === 'task-wait')?.sort_order,
+    1,
+  );
+  assert.deepEqual(optimistic.planned, plannedBoard());
+  const final = harness.read();
+  assert.deepEqual(columnIds(final.tasks, 'WAITING'), [
+    'task-new',
+    'task-wait',
+  ]);
+  assert.equal(final.tasks.find((t) => t.id === 'task-wait')?.sort_order, 1);
   assert.deepEqual(
-    harness.read().tasks.find((t) => t.id === 'task-new'),
+    final.tasks.find((t) => t.id === 'task-new'),
     moved,
   );
   assert.equal(harness.calls.successInvalidations, 1);
@@ -274,4 +314,32 @@ test('createScheduledTask restores create state before invalidating on failure',
   assert.equal(harness.calls.invalidations, 1);
   assert.equal(harness.calls.successInvalidations, 0);
   assert.deepEqual(harness.calls.nextAtInvalidate, after);
+});
+
+test('createScheduledTask failure restores peers and keeps a concurrent change', async () => {
+  const peerA = task({ id: 'wait-a', status: 'WAITING', sort_order: 0 });
+  const peerB = task({ id: 'wait-b', status: 'WAITING', sort_order: 1 });
+  const harness = setup({
+    createStatus: 'WAITING',
+    extraTasks: [peerA, peerB],
+    moveTask: async (_id, _input, _current, mutateTasks) => {
+      mutateTasks((prev) =>
+        prev.map((t) => (t.id === 'wait-a' ? { ...t, sort_order: 9 } : t)),
+      );
+      throw new Error('move failed');
+    },
+  });
+
+  await createScheduledTask(harness.deps, harness.input);
+
+  const after = harness.read();
+  assert.deepEqual(
+    after.tasks.find((t) => t.id === 'task-new'),
+    harness.created,
+  );
+  assert.equal(after.tasks.find((t) => t.id === 'wait-a')?.sort_order, 9);
+  assert.equal(after.tasks.find((t) => t.id === 'wait-b')?.sort_order, 1);
+  assert.deepEqual(harness.calls.errors, ['move failed']);
+  assert.equal(harness.calls.invalidations, 1);
+  assert.equal(harness.calls.successInvalidations, 0);
 });
