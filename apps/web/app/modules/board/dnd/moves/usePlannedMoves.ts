@@ -21,7 +21,9 @@ import {
   markPlannedRowUndated,
   movePlannedRowToDate,
   plannedJoinMoveInput,
+  plannedJoinRankForDrop,
   removePlannedTask,
+  settlePlannedJoinRow,
 } from '../../planned-board';
 import type { PlannedBoardGroup } from '../../planned-board';
 import type { PlannedRowPatch, TaskPatch } from '../optimistic-move';
@@ -204,16 +206,23 @@ export function usePlannedMoves({
     if (!core.beginPlannedMove(taskId)) return;
     await cancelPlannedRead();
     const date = group.date!;
-    const input = plannedJoinMoveInput(date, targetRank);
 
     const tasks = core.readTasksCache();
     const active = tasks.find((task) => task.id === taskId);
     const itemId = active?.agenda?.item_id;
     const beforeRows = readPlannedBoardCache()?.rows;
+    const rank = plannedJoinRankForDrop(
+      beforeRows ?? [],
+      date,
+      targetRank,
+      active?.agenda,
+    );
+    const input = plannedJoinMoveInput(date, rank);
+
     let addedRow = false;
     let rowPatches: PlannedRowPatch[] = [];
     let taskPatches: TaskPatch[] = [];
-    if (active && itemId && beforeRows) {
+    if (active && beforeRows) {
       const boardRank = defaultMoveRank(
         active.status,
         'PLANNED',
@@ -225,7 +234,14 @@ export function usePlannedMoves({
         applyPlannedJoinTask(prev, taskId, date, boardRank),
       );
       rowPatches = applyOptimisticPlannedRows((rows) =>
-        joinPlannedRowOnDate(rows, taskId, itemId, date, boardRank, targetRank),
+        joinPlannedRowOnDate(
+          rows,
+          taskId,
+          itemId ?? null,
+          date,
+          boardRank,
+          rank,
+        ),
       );
     }
 
@@ -236,17 +252,16 @@ export function usePlannedMoves({
       });
       const agenda = data.task.agenda;
       core.patchPlannedRows((rows) =>
-        joinPlannedRowOnDate(
+        settlePlannedJoinRow(
           rows,
           taskId,
           agenda?.item_id ?? itemId ?? null,
           agenda?.local_date ?? date,
           data.task.sort_order,
-          targetRank,
         ),
       );
       setTasks((prev) => replaceCachedTask(prev, data.task));
-      core.refreshPlannedBoard();
+      core.reconcileAfterSkipped({ planned: true });
     } catch (err) {
       rollback(rowPatches, taskPatches);
       if (addedRow) {
