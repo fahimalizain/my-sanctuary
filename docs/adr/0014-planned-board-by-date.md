@@ -156,9 +156,11 @@ The task modal's create flow with a status and date is `POST /api/tasks`
   the day rank; the Board rank takes the column default). If the row is
   already on that date and no rank is named the row is left untouched; a named
   rank applies the agenda `/move` order. Retrying the same call is idempotent.
-  The Board sends `sort_order` when a card is hovered, or for a header/body
-  drop the day's Planned max + 1 when that day has Planned cards (whatever the
-  source row's date); otherwise it omits it.
+  On drag drops the Board sends `sort_order` when a card is hovered, or for a
+  header/body drop the day's Planned max + 1 when that day has Planned cards
+  (whatever the source row's date); otherwise it omits it. This applies to
+  both `move` and `reschedule`; the task dialog's date change has no drop
+  position and omits it.
 - A cross-column drop into Undated is still two writes:
   `move { status: 'PLANNED', sort_order }`, then
   `reschedule { unschedule: true }` only when the arriving row was dated. A

@@ -20,8 +20,8 @@ import {
   joinPlannedRowOnDate,
   markPlannedRowUndated,
   movePlannedRowToDate,
+  plannedDayRankForDrop,
   plannedJoinMoveInput,
-  plannedJoinRankForDrop,
   removePlannedTask,
   settlePlannedJoinRow,
 } from '../../planned-board';
@@ -105,21 +105,29 @@ export function usePlannedMoves({
     }
   };
 
-  const moveToDate = async (
+  const writeToDate = async (
     taskId: string,
     date: string,
     itemId: string,
-    targetRank?: number,
+    targetRank: number | undefined,
+    forDrop: boolean,
   ): Promise<PlannedWriteResult> => {
     if (!core.beginPlannedMove(taskId)) {
       return { error: 'Another move is already in progress' };
     }
     await cancelPlannedRead();
+    const rank = forDrop
+      ? plannedDayRankForDrop(
+          readPlannedBoardCache()?.rows ?? [],
+          date,
+          targetRank,
+        )
+      : targetRank;
     const patches = applyOptimisticPlannedRows((rows) =>
-      movePlannedRowToDate(rows, itemId, date, targetRank),
+      movePlannedRowToDate(rows, itemId, date, rank),
     );
     const input: RescheduleAgendaItemInput =
-      targetRank === undefined ? { date } : { date, sort_order: targetRank };
+      rank === undefined ? { date } : { date, sort_order: rank };
     try {
       const data = await rescheduleAgendaItemMutation.mutateAsync({
         id: itemId,
@@ -136,6 +144,22 @@ export function usePlannedMoves({
       core.endPlannedMove(taskId);
     }
   };
+
+  const moveToDate = (
+    taskId: string,
+    date: string,
+    itemId: string,
+    targetRank?: number,
+  ): Promise<PlannedWriteResult> =>
+    writeToDate(taskId, date, itemId, targetRank, false);
+
+  const moveToDateForDrop = (
+    taskId: string,
+    date: string,
+    itemId: string,
+    targetRank?: number,
+  ): Promise<PlannedWriteResult> =>
+    writeToDate(taskId, date, itemId, targetRank, true);
 
   const unschedule = async (
     taskId: string,
@@ -211,7 +235,7 @@ export function usePlannedMoves({
     const active = tasks.find((task) => task.id === taskId);
     const itemId = active?.agenda?.item_id;
     const beforeRows = readPlannedBoardCache()?.rows;
-    const rank = plannedJoinRankForDrop(beforeRows ?? [], date, targetRank);
+    const rank = plannedDayRankForDrop(beforeRows ?? [], date, targetRank);
     const input = plannedJoinMoveInput(date, rank);
 
     let addedRow = false;
@@ -325,6 +349,7 @@ export function usePlannedMoves({
   return {
     reorderDated,
     moveToDate,
+    moveToDateForDrop,
     unschedule,
     reorderUndated,
     joinDated,

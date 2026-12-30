@@ -23,7 +23,7 @@ import {
   plannedGroupKeyFromId,
   plannedGroupOfTask,
   plannedJoinMoveInput,
-  plannedJoinRankForDrop,
+  plannedDayRankForDrop,
   plannedRowFromItem,
   plannedRowsByTaskId,
   removePlannedTask,
@@ -1147,14 +1147,14 @@ test('plannedJoinMoveInput: sort_order is the day rank only when named', () => {
   });
 });
 
-test('plannedJoinRankForDrop: a named target rank wins', () => {
+test('plannedDayRankForDrop: a named target rank wins', () => {
   const rows = [row('b', { local_date: DATE, agenda_sort_order: 4 })];
 
-  assert.equal(plannedJoinRankForDrop(rows, DATE, 2), 2);
-  assert.equal(plannedJoinRankForDrop(rows, DATE, 0), 0);
+  assert.equal(plannedDayRankForDrop(rows, DATE, 2), 2);
+  assert.equal(plannedDayRankForDrop(rows, DATE, 0), 0);
 });
 
-test('plannedJoinRankForDrop: a header/body drop takes the day Planned max + 1', () => {
+test('plannedDayRankForDrop: a header/body drop takes the day Planned max + 1', () => {
   const rows = [
     row('b', { local_date: DATE, agenda_sort_order: 0 }),
     row('c', { local_date: DATE, agenda_sort_order: 2 }),
@@ -1167,10 +1167,10 @@ test('plannedJoinRankForDrop: a header/body drop takes the day Planned max + 1',
     }),
   ];
 
-  assert.equal(plannedJoinRankForDrop(rows, DATE, undefined), 3);
+  assert.equal(plannedDayRankForDrop(rows, DATE, undefined), 3);
 });
 
-test('plannedJoinRankForDrop: a header/body drop on a day with no Planned rows omits the rank', () => {
+test('plannedDayRankForDrop: a header/body drop on a day with no Planned rows omits the rank', () => {
   const rows = [
     row('x', { local_date: '2026-11-22', agenda_sort_order: 1 }),
     row('u', {
@@ -1180,7 +1180,7 @@ test('plannedJoinRankForDrop: a header/body drop on a day with no Planned rows o
     }),
   ];
 
-  assert.equal(plannedJoinRankForDrop(rows, DATE, undefined), undefined);
+  assert.equal(plannedDayRankForDrop(rows, DATE, undefined), undefined);
 });
 
 test('plannedJoin: a non-PLANNED mover already on the target date paints and requests the same body-drop rank', () => {
@@ -1195,7 +1195,7 @@ test('plannedJoin: a non-PLANNED mover already on the target date paints and req
     agenda: { item_id: 'item-mover', local_date: DATE, undated: false },
   });
 
-  const rank = plannedJoinRankForDrop(rows, DATE, undefined);
+  const rank = plannedDayRankForDrop(rows, DATE, undefined);
   const input = plannedJoinMoveInput(DATE, rank);
   assert.deepEqual(input, {
     status: 'PLANNED',
@@ -1253,7 +1253,7 @@ test('two overlapping header drops keep their painted order and request ranks', 
     progress,
   ];
 
-  const firstRank = plannedJoinRankForDrop(rows, DATE, undefined);
+  const firstRank = plannedDayRankForDrop(rows, DATE, undefined);
   const firstInput = plannedJoinMoveInput(DATE, firstRank);
   const afterFirst = joinPlannedRowOnDate(
     rows,
@@ -1265,7 +1265,7 @@ test('two overlapping header drops keep their painted order and request ranks', 
   );
   paintedTasks = applyPlannedJoinTask(paintedTasks, backlog.id, DATE, 5);
 
-  const secondRank = plannedJoinRankForDrop(afterFirst, DATE, undefined);
+  const secondRank = plannedDayRankForDrop(afterFirst, DATE, undefined);
   const secondInput = plannedJoinMoveInput(DATE, secondRank);
   const afterSecond = joinPlannedRowOnDate(
     afterFirst,
@@ -1532,7 +1532,7 @@ test('a terminal mover paints a null item_id row into the target day group', () 
   const rows = [
     row('p', { item_id: 'item-p', local_date: DATE, agenda_sort_order: 0 }),
   ];
-  const rank = plannedJoinRankForDrop(rows, DATE, undefined);
+  const rank = plannedDayRankForDrop(rows, DATE, undefined);
   assert.equal(rank, 1);
 
   const paintedTasks = applyPlannedJoinTask(

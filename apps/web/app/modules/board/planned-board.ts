@@ -356,11 +356,11 @@ export function plannedJoinMoveInput(
     : { status: 'PLANNED', date, sort_order: sortOrder };
 }
 
-/** The day rank a cross-column drop into a dated Planned group sends and
- *  paints, or undefined to omit `sort_order`: a hovered card's `targetRank`
- *  wins; a header/body drop takes the day's Planned max + 1 whatever the
- *  source row's date, or omits it when the day has no Planned rows. */
-export function plannedJoinRankForDrop(
+/** The day rank a dated drag drop sends and paints, or undefined to omit
+ *  `sort_order`: a hovered card's `targetRank` wins; a header/body drop takes
+ *  the day's Planned max + 1 whatever the source row's date, or omits it when
+ *  the day has no Planned rows. */
+export function plannedDayRankForDrop(
   rows: readonly PlannedBoardRow[],
   date: string,
   targetRank: number | undefined,

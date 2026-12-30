@@ -59,7 +59,7 @@ export function useBoardMoves({
         );
         return;
       case 'moveToDate':
-        await planned.moveToDate(
+        await planned.moveToDateForDrop(
           taskId,
           decision.group.date!,
           decision.itemId,
@@ -87,6 +87,9 @@ export function useBoardMoves({
   return {
     actionError: core.actionError,
     setActionError: core.setActionError,
+    addMoving: core.addMoving,
+    removeMoving: core.removeMoving,
+    reconcileAfterSkipped: core.reconcileAfterSkipped,
     performMove: flat.performMove,
     moveTaskToStatus: flat.moveTaskToStatus,
     moveToDate: planned.moveToDate,
