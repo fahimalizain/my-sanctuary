@@ -7,33 +7,36 @@ import type {
   TaskStatus,
 } from '../../types';
 import {
-  PLANNED_GROUP_PREFIX,
-  PLANNED_UNDATED_GROUP_KEY,
+  UNDATED_GROUP_KEY,
   applyPlannedAgendaMove,
   applyPlannedBoardReorder,
-  applyPlannedJoinTask,
-  buildPlannedGroups,
+  applyDatedJoinTask,
+  buildDateGroups,
   findPlannedRow,
   joinPlannedRowOnDate,
   markPlannedRowUndated,
   movePlannedRowToDate,
-  plannedAgendaRankForDrop,
-  plannedBoardRankForDrop,
-  plannedGroupId,
-  plannedGroupKeyFromId,
-  plannedGroupOfTask,
-  plannedJoinMoveInput,
-  plannedDayRankForDrop,
+  agendaRankForDrop,
+  boardRankForDrop,
+  dateGroupId,
+  dateGroupKeyFromId,
+  dateGroupOfTask,
+  dateHoverForDecision,
+  dateTargetForOver,
+  dateTargetGroup,
+  datedJoinMoveInput,
+  dayRankForDrop,
   plannedRowFromItem,
   plannedRowsByTaskId,
   removePlannedTask,
-  resolvePlannedDrop,
+  resolveDateDrop,
+  resolveDatedDrop,
   settlePlannedJoinRow,
   upsertPlannedRow,
-  visiblePlannedPreviewIndex,
-  visiblePlannedTaskIds,
-} from './planned-board';
-import type { PlannedBoardGroup, PlannedDropTarget } from './planned-board';
+  visibleGroupPreviewIndex,
+  visibleGroupTaskIds,
+} from './dated-column';
+import type { DateGroup, DateDropTarget } from './dated-column';
 
 // ── Fixtures (inline — never import mock-data) ───────────────────────────
 
@@ -86,6 +89,10 @@ function row(
   };
 }
 
+function idsOf(rows: readonly PlannedBoardRow[]): Set<string> {
+  return new Set(rows.map((entry) => entry.task_id));
+}
+
 function taskMap(tasks: TaskRecord[]): Map<string, TaskRecord> {
   return new Map(tasks.map((entry) => [entry.id, entry]));
 }
@@ -107,24 +114,26 @@ function agendaItem(
 
 // ── Group ids ────────────────────────────────────────────────────────────
 
-test('plannedGroupId / plannedGroupKeyFromId round-trip a date and Undated', () => {
-  assert.equal(PLANNED_GROUP_PREFIX, 'planned-group:');
-  assert.equal(PLANNED_UNDATED_GROUP_KEY, 'undated');
-  assert.equal(plannedGroupId('2026-11-21'), 'planned-group:2026-11-21');
-  assert.equal(plannedGroupId('undated'), 'planned-group:undated');
-  assert.equal(plannedGroupKeyFromId('planned-group:2026-11-21'), '2026-11-21');
-  assert.equal(plannedGroupKeyFromId('planned-group:undated'), 'undated');
+test('dateGroupId / dateGroupKeyFromId round-trip a date and Undated', () => {
+  assert.equal(UNDATED_GROUP_KEY, 'undated');
+  assert.equal(
+    dateGroupId('PLANNED', '2026-11-21'),
+    'planned-group:2026-11-21',
+  );
+  assert.equal(dateGroupId('PLANNED', 'undated'), 'planned-group:undated');
+  assert.equal(dateGroupKeyFromId('planned-group:2026-11-21'), '2026-11-21');
+  assert.equal(dateGroupKeyFromId('planned-group:undated'), 'undated');
 });
 
-test('plannedGroupKeyFromId: non-group ids and an empty key return null', () => {
-  assert.equal(plannedGroupKeyFromId('column:PLANNED'), null);
-  assert.equal(plannedGroupKeyFromId('2026-11-21'), null);
-  assert.equal(plannedGroupKeyFromId(PLANNED_GROUP_PREFIX), null);
+test('dateGroupKeyFromId: non-group ids and an empty key return null', () => {
+  assert.equal(dateGroupKeyFromId('column:PLANNED'), null);
+  assert.equal(dateGroupKeyFromId('2026-11-21'), null);
+  assert.equal(dateGroupKeyFromId('planned-group:'), null);
 });
 
-// ── buildPlannedGroups: dated groups ─────────────────────────────────────
+// ── buildDateGroups: dated groups ─────────────────────────────────────
 
-test('buildPlannedGroups: dated groups sort by date, members by agenda rank then id', () => {
+test('buildDateGroups: dated groups sort by date, members by agenda rank then id', () => {
   const tasks = [
     task({ id: 'b-task' }),
     task({ id: 'a-task' }),
@@ -143,14 +152,15 @@ test('buildPlannedGroups: dated groups sort by date, members by agenda rank then
     row('done', { local_date: '2026-11-19' }),
   ];
 
-  const groups = buildPlannedGroups(tasks, rows, () => true);
+  const groups = buildDateGroups('PLANNED', tasks, rows, () => true, TODAY);
 
   assert.deepEqual(
     groups.map((group) => group.key),
-    ['2026-11-21', '2026-11-25', PLANNED_UNDATED_GROUP_KEY],
+    ['2026-11-21', '2026-11-25', UNDATED_GROUP_KEY],
   );
   assert.deepEqual(groups[0], {
     id: 'planned-group:2026-11-21',
+    status: 'PLANNED',
     key: '2026-11-21',
     date: '2026-11-21',
     undated: false,
@@ -169,9 +179,9 @@ test('buildPlannedGroups: dated groups sort by date, members by agenda rank then
   );
 });
 
-// ── buildPlannedGroups: Undated fallback and Board order ──────────────────
+// ── buildDateGroups: Undated fallback and Board order ──────────────────
 
-test('buildPlannedGroups: rowless / undated / null-date rows fall into Undated last, in task order', () => {
+test('buildDateGroups: rowless / undated / null-date rows fall into Undated last, in task order', () => {
   const tasks = [
     task({ id: 'rowless', sort_order: 1 }),
     task({
@@ -212,21 +222,22 @@ test('buildPlannedGroups: rowless / undated / null-date rows fall into Undated l
     }),
   ];
 
-  const groups = buildPlannedGroups(tasks, rows, () => true);
+  const groups = buildDateGroups('PLANNED', tasks, rows, () => true, TODAY);
 
   assert.equal(groups.length, 1);
   assert.deepEqual(groups[0], {
     id: 'planned-group:undated',
-    key: PLANNED_UNDATED_GROUP_KEY,
+    status: 'PLANNED',
+    key: UNDATED_GROUP_KEY,
     date: null,
     undated: true,
     taskIds: ['rowless', 'sentinel', 'horizon', 'nulldate'],
   });
 });
 
-// ── buildPlannedGroups: filters ──────────────────────────────────────────
+// ── buildDateGroups: filters ──────────────────────────────────────────
 
-test('buildPlannedGroups: a filter hides its tasks and any emptied dated group, but Undated stays', () => {
+test('buildDateGroups: a filter hides its tasks and any emptied dated group, but Undated stays', () => {
   const tasks = [
     task({ id: 'keep' }),
     task({ id: 'hidden-dated' }),
@@ -238,11 +249,11 @@ test('buildPlannedGroups: a filter hides its tasks and any emptied dated group, 
   ];
   const isVisible = (entry: TaskRecord) => !entry.id.startsWith('hidden');
 
-  const groups = buildPlannedGroups(tasks, rows, isVisible);
+  const groups = buildDateGroups('PLANNED', tasks, rows, isVisible, TODAY);
 
   assert.deepEqual(
     groups.map((group) => group.key),
-    ['2026-11-21', PLANNED_UNDATED_GROUP_KEY],
+    ['2026-11-21', UNDATED_GROUP_KEY],
   );
   assert.deepEqual(groups[0].taskIds, ['keep']);
   // The Undated target survives an empty visible pile; a dated group never
@@ -250,11 +261,12 @@ test('buildPlannedGroups: a filter hides its tasks and any emptied dated group, 
   assert.deepEqual(groups[1].taskIds, []);
   assert.equal(groups[1].undated, true);
   assert.deepEqual(
-    buildPlannedGroups(tasks, rows, () => false),
+    buildDateGroups('PLANNED', tasks, rows, () => false, TODAY),
     [
       {
         id: 'planned-group:undated',
-        key: PLANNED_UNDATED_GROUP_KEY,
+        status: 'PLANNED',
+        key: UNDATED_GROUP_KEY,
         date: null,
         undated: true,
         taskIds: [],
@@ -278,63 +290,64 @@ test('findPlannedRow / plannedRowsByTaskId find the row and keep the first dupli
   assert.equal(plannedRowsByTaskId(rows).get('ghost'), undefined);
 });
 
-test('plannedGroupOfTask returns the owning group or null', () => {
+test('dateGroupOfTask returns the owning group or null', () => {
   const tasks = [task({ id: 'a' }), task({ id: 'u' })];
   const rows = [
     row('a', { local_date: '2026-11-21' }),
     row('u', { local_date: '2076-11-20', undated: true }),
   ];
-  const groups = buildPlannedGroups(tasks, rows, () => true);
+  const groups = buildDateGroups('PLANNED', tasks, rows, () => true, TODAY);
 
-  assert.equal(plannedGroupOfTask(groups, 'a')?.key, '2026-11-21');
-  assert.equal(plannedGroupOfTask(groups, 'u')?.key, 'undated');
-  assert.equal(plannedGroupOfTask(groups, 'ghost'), null);
+  assert.equal(dateGroupOfTask(groups, 'a')?.key, '2026-11-21');
+  assert.equal(dateGroupOfTask(groups, 'u')?.key, 'undated');
+  assert.equal(dateGroupOfTask(groups, 'ghost'), null);
 });
 
 // ── Hiding the lifted card inside its committed group ────────────────────
 
-test('visiblePlannedTaskIds: hides only the lifted card and keeps the group', () => {
+test('visibleGroupTaskIds: hides only the lifted card and keeps the group', () => {
   const group = datedGroup(['a', 'b', 'c']);
 
-  assert.deepEqual(visiblePlannedTaskIds(group, 'b'), ['a', 'c']);
+  assert.deepEqual(visibleGroupTaskIds(group, 'b'), ['a', 'c']);
   // A single-card group keeps its identity (and therefore its droppable body)
   // while its only card is lifted.
-  assert.deepEqual(visiblePlannedTaskIds(datedGroup(['only']), 'only'), []);
+  assert.deepEqual(visibleGroupTaskIds(datedGroup(['only']), 'only'), []);
   // Absent / null keeps the same array reference.
-  assert.equal(visiblePlannedTaskIds(group, 'ghost'), group.taskIds);
-  assert.equal(visiblePlannedTaskIds(group, null), group.taskIds);
+  assert.equal(visibleGroupTaskIds(group, 'ghost'), group.taskIds);
+  assert.equal(visibleGroupTaskIds(group, null), group.taskIds);
 });
 
-test('visiblePlannedPreviewIndex: the committed hover slot is already visible-relative', () => {
+test('visibleGroupPreviewIndex: the committed hover slot is already visible-relative', () => {
   const group = datedGroup(['a', 'b', 'c']);
 
   // Hovering a (its own slot), b, c or the body. Clamped to the two visible
   // cards still present after a is hidden.
-  assert.equal(visiblePlannedPreviewIndex(group, 'a', 0), 0);
-  assert.equal(visiblePlannedPreviewIndex(group, 'a', 1), 1);
-  assert.equal(visiblePlannedPreviewIndex(group, 'a', 2), 2);
-  assert.equal(visiblePlannedPreviewIndex(group, 'a', 3), 2);
+  assert.equal(visibleGroupPreviewIndex(group, 'a', 0), 0);
+  assert.equal(visibleGroupPreviewIndex(group, 'a', 1), 1);
+  assert.equal(visibleGroupPreviewIndex(group, 'a', 2), 2);
+  assert.equal(visibleGroupPreviewIndex(group, 'a', 3), 2);
   // Downward [A, B]: hovering B keeps index 1, which is AFTER B once A is
   // hidden — matching the rank math's `B.rank + 1`.
-  assert.equal(visiblePlannedPreviewIndex(datedGroup(['A', 'B']), 'A', 1), 1);
+  assert.equal(visibleGroupPreviewIndex(datedGroup(['A', 'B']), 'A', 1), 1);
   // Upward [A, B]: hovering A keeps index 0, before A.
-  assert.equal(visiblePlannedPreviewIndex(datedGroup(['A', 'B']), 'B', 0), 0);
+  assert.equal(visibleGroupPreviewIndex(datedGroup(['A', 'B']), 'B', 0), 0);
   // Hovering another card in a multi-card group keeps its committed index.
-  assert.equal(visiblePlannedPreviewIndex(group, 'b', 2), 2);
+  assert.equal(visibleGroupPreviewIndex(group, 'b', 2), 2);
   // Absent / null hidden ids leave the index alone.
-  assert.equal(visiblePlannedPreviewIndex(group, 'ghost', 2), 2);
-  assert.equal(visiblePlannedPreviewIndex(group, null, 2), 2);
-  assert.equal(visiblePlannedPreviewIndex(group, 'a', null), null);
+  assert.equal(visibleGroupPreviewIndex(group, 'ghost', 2), 2);
+  assert.equal(visibleGroupPreviewIndex(group, null, 2), 2);
+  assert.equal(visibleGroupPreviewIndex(group, 'a', null), null);
   // Clamped to the visible pile (a single hidden card leaves two).
-  assert.equal(visiblePlannedPreviewIndex(group, 'a', 9), 2);
-  assert.equal(visiblePlannedPreviewIndex(datedGroup(['only']), 'only', 1), 0);
+  assert.equal(visibleGroupPreviewIndex(group, 'a', 9), 2);
+  assert.equal(visibleGroupPreviewIndex(datedGroup(['only']), 'only', 1), 0);
 });
 
 // ── Dated rank math (mirrors agendaMoveTargetAt) ─────────────────────────
 
-function datedGroup(taskIds: string[]): PlannedBoardGroup {
+function datedGroup(taskIds: string[]): DateGroup {
   return {
-    id: plannedGroupId('2026-11-21'),
+    id: dateGroupId('PLANNED', '2026-11-21'),
+    status: 'PLANNED',
     key: '2026-11-21',
     date: '2026-11-21',
     undated: false,
@@ -342,7 +355,7 @@ function datedGroup(taskIds: string[]): PlannedBoardGroup {
   };
 }
 
-test('plannedAgendaRankForDrop: below the target takes rank + 1', () => {
+test('agendaRankForDrop: below the target takes rank + 1', () => {
   const group = datedGroup(['a', 'b', 'c']);
   const rows = plannedRowsByTaskId([
     row('a', { agenda_sort_order: 0 }),
@@ -350,11 +363,11 @@ test('plannedAgendaRankForDrop: below the target takes rank + 1', () => {
     row('c', { agenda_sort_order: 5 }),
   ]);
 
-  assert.equal(plannedAgendaRankForDrop(group, rows, 'c', 'a'), 6);
-  assert.equal(plannedAgendaRankForDrop(group, rows, 'b', 'a'), 3);
+  assert.equal(agendaRankForDrop(group, rows, 'c', 'a'), 6);
+  assert.equal(agendaRankForDrop(group, rows, 'b', 'a'), 3);
 });
 
-test('plannedAgendaRankForDrop: above the target or from another group takes its rank', () => {
+test('agendaRankForDrop: above the target or from another group takes its rank', () => {
   const group = datedGroup(['a', 'b', 'c']);
   const rows = plannedRowsByTaskId([
     row('a', { agenda_sort_order: 0 }),
@@ -362,59 +375,54 @@ test('plannedAgendaRankForDrop: above the target or from another group takes its
     row('c', { agenda_sort_order: 5 }),
   ]);
 
-  assert.equal(plannedAgendaRankForDrop(group, rows, 'a', 'c'), 0);
-  assert.equal(plannedAgendaRankForDrop(group, rows, 'b', 'c'), 2);
-  assert.equal(plannedAgendaRankForDrop(group, rows, 'b', 'outsider'), 2);
+  assert.equal(agendaRankForDrop(group, rows, 'a', 'c'), 0);
+  assert.equal(agendaRankForDrop(group, rows, 'b', 'c'), 2);
+  assert.equal(agendaRankForDrop(group, rows, 'b', 'outsider'), 2);
 });
 
-test('plannedAgendaRankForDrop: body / self / missing rank / Undated return undefined', () => {
+test('agendaRankForDrop: body / self / missing rank / Undated return undefined', () => {
   const group = datedGroup(['a', 'b']);
   const rows = plannedRowsByTaskId([row('a', { agenda_sort_order: 0 })]);
 
-  assert.equal(plannedAgendaRankForDrop(group, rows, null, 'a'), undefined);
-  assert.equal(plannedAgendaRankForDrop(group, rows, 'a', 'a'), undefined);
-  assert.equal(plannedAgendaRankForDrop(group, rows, 'b', 'a'), undefined);
+  assert.equal(agendaRankForDrop(group, rows, null, 'a'), undefined);
+  assert.equal(agendaRankForDrop(group, rows, 'a', 'a'), undefined);
+  assert.equal(agendaRankForDrop(group, rows, 'b', 'a'), undefined);
   assert.equal(
-    plannedAgendaRankForDrop(
-      { ...group, undated: true, date: null },
-      rows,
-      'a',
-      'b',
-    ),
+    agendaRankForDrop({ ...group, undated: true, date: null }, rows, 'a', 'b'),
     undefined,
   );
 });
 
 // ── Undated rank math (mirrors resolveSortOrder) ─────────────────────────
 
-test('plannedBoardRankForDrop: the hovered card rank in both directions', () => {
+test('boardRankForDrop: the hovered card rank in both directions', () => {
   const tasks = [
     task({ id: 'a', sort_order: 0 }),
     task({ id: 'b', sort_order: 2 }),
     task({ id: 'c', sort_order: 5 }),
   ];
 
-  assert.equal(plannedBoardRankForDrop(tasks, 'b', 'c'), 2);
-  assert.equal(plannedBoardRankForDrop(tasks, 'b', 'a'), 2);
+  assert.equal(boardRankForDrop(tasks, 'b', 'c'), 2);
+  assert.equal(boardRankForDrop(tasks, 'b', 'a'), 2);
 });
 
-test('plannedBoardRankForDrop: group body appends last + 1, empty pile is 0', () => {
+test('boardRankForDrop: group body appends last + 1, empty pile is 0', () => {
   const tasks = [
     task({ id: 'a', sort_order: 0 }),
     task({ id: 'b', sort_order: 2 }),
     task({ id: 'c', sort_order: 5 }),
   ];
 
-  assert.equal(plannedBoardRankForDrop(tasks, null, null), 6);
+  assert.equal(boardRankForDrop(tasks, null, null), 6);
   // The mover is excluded from the append target, like the Board's `remaining`.
-  assert.equal(plannedBoardRankForDrop(tasks, null, 'c'), 3);
-  assert.equal(plannedBoardRankForDrop([], null, null), 0);
-  assert.equal(plannedBoardRankForDrop(tasks, null, 'a'), 6);
+  assert.equal(boardRankForDrop(tasks, null, 'c'), 3);
+  assert.equal(boardRankForDrop([], null, null), 0);
+  assert.equal(boardRankForDrop(tasks, null, 'a'), 6);
 });
 
-test('plannedBoardRankForDrop: an unknown target falls back to append', () => {
+test('boardRankForDrop: an unknown target falls back to append', () => {
   const tasks = [task({ id: 'a', sort_order: 4 })];
-  assert.equal(plannedBoardRankForDrop(tasks, 'ghost', null), 5);
+  assert.equal(boardRankForDrop(tasks, 'ghost', null), 5);
 });
 
 // ── Drop decisions ───────────────────────────────────────────────────────
@@ -465,25 +473,23 @@ function decisionFixture() {
     }),
     row('done', { local_date: '2026-11-19', agenda_sort_order: 0 }),
   ];
-  const groups = buildPlannedGroups(tasks, rows, () => true);
+  const groups = buildDateGroups('PLANNED', tasks, rows, () => true, TODAY);
   const byKey = new Map(groups.map((group) => [group.key, group]));
   const rowsByTask = plannedRowsByTaskId(rows);
   const byTask = taskMap(tasks);
-  const group = (key: string): PlannedBoardGroup => {
+  const group = (key: string): DateGroup => {
     const found = byKey.get(key);
     assert.ok(found, `missing group ${key}`);
     return found;
   };
   const resolve = (
     activeTaskId: string,
-    over: PlannedDropTarget,
+    over: DateDropTarget,
     activeStatus: TaskStatus = 'PLANNED',
-    activeGroup: PlannedBoardGroup | null = plannedGroupOfTask(
-      groups,
-      activeTaskId,
-    ),
+    activeGroup: DateGroup | null = dateGroupOfTask(groups, activeTaskId),
   ) =>
-    resolvePlannedDrop({
+    resolveDateDrop({
+      status: 'PLANNED',
       activeTaskId,
       activeStatus,
       activeGroup,
@@ -496,7 +502,7 @@ function decisionFixture() {
   return { tasks, rows, groups, group, resolve };
 }
 
-test('resolvePlannedDrop: PLANNED same dated group card reorders with agenda rank', () => {
+test('resolveDateDrop: PLANNED same dated group card reorders with agenda rank', () => {
   const { group, resolve } = decisionFixture();
 
   assert.deepEqual(resolve('a', { kind: 'card', taskId: 'c' }), {
@@ -507,7 +513,7 @@ test('resolvePlannedDrop: PLANNED same dated group card reorders with agenda ran
   });
 });
 
-test('resolvePlannedDrop: PLANNED card in another dated group moves to that date', () => {
+test('resolveDateDrop: PLANNED card in another dated group moves to that date', () => {
   const { group, resolve } = decisionFixture();
 
   assert.deepEqual(resolve('a', { kind: 'card', taskId: 'x' }), {
@@ -525,7 +531,7 @@ test('resolvePlannedDrop: PLANNED card in another dated group moves to that date
   });
 });
 
-test('resolvePlannedDrop: a dated group body appends (no targetRank)', () => {
+test('resolveDateDrop: a dated group body appends (no targetRank)', () => {
   const { group, resolve } = decisionFixture();
 
   assert.deepEqual(
@@ -538,7 +544,7 @@ test('resolvePlannedDrop: a dated group body appends (no targetRank)', () => {
   );
 });
 
-test('resolvePlannedDrop: dropping on itself or its own group body is none', () => {
+test('resolveDateDrop: dropping on itself or its own group body is none', () => {
   const { group, resolve } = decisionFixture();
 
   assert.deepEqual(resolve('a', { kind: 'card', taskId: 'a' }), {
@@ -558,7 +564,7 @@ test('resolvePlannedDrop: dropping on itself or its own group body is none', () 
   );
 });
 
-test('resolvePlannedDrop: PLANNED dated → Undated card/group unschedules, column body is inert', () => {
+test('resolveDateDrop: PLANNED dated → Undated card/group unschedules, column body is inert', () => {
   const { group, resolve } = decisionFixture();
 
   assert.deepEqual(resolve('a', { kind: 'card', taskId: 'u' }), {
@@ -574,7 +580,7 @@ test('resolvePlannedDrop: PLANNED dated → Undated card/group unschedules, colu
   assert.deepEqual(resolve('a', { kind: 'column' }), { kind: 'none' });
 });
 
-test('resolvePlannedDrop: PLANNED Undated card reorders, Undated body/column is none', () => {
+test('resolveDateDrop: PLANNED Undated card reorders, Undated body/column is none', () => {
   const { resolve } = decisionFixture();
 
   assert.deepEqual(resolve('u', { kind: 'card', taskId: 'v' }), {
@@ -585,19 +591,19 @@ test('resolvePlannedDrop: PLANNED Undated card reorders, Undated body/column is 
   assert.deepEqual(resolve('u', { kind: 'column' }), { kind: 'none' });
 });
 
-test('resolvePlannedDrop: PLANNED on another status card leaves the column', () => {
+test('resolveDateDrop: PLANNED on another status card leaves the column', () => {
   const { resolve } = decisionFixture();
 
   assert.deepEqual(resolve('a', { kind: 'card', taskId: 'done' }), {
-    kind: 'leavePlanned',
+    kind: 'leaveColumn',
   });
   // An OPEN card is another column's card too.
   assert.deepEqual(resolve('u', { kind: 'card', taskId: 'open' }), {
-    kind: 'leavePlanned',
+    kind: 'leaveColumn',
   });
 });
 
-test('resolvePlannedDrop: non-PLANNED joins a dated card or body', () => {
+test('resolveDateDrop: non-PLANNED joins a dated card or body', () => {
   const { group, resolve } = decisionFixture();
 
   assert.deepEqual(
@@ -619,7 +625,7 @@ test('resolvePlannedDrop: non-PLANNED joins a dated card or body', () => {
   );
 });
 
-test('resolvePlannedDrop: non-PLANNED joins Undated by card rank or append', () => {
+test('resolveDateDrop: non-PLANNED joins Undated by card rank or append', () => {
   const { group, resolve } = decisionFixture();
 
   assert.deepEqual(
@@ -644,7 +650,7 @@ test('resolvePlannedDrop: non-PLANNED joins Undated by card rank or append', () 
   });
 });
 
-test('resolvePlannedDrop: non-PLANNED on a non-Planned card is none', () => {
+test('resolveDateDrop: non-PLANNED on a non-Planned card is none', () => {
   const { resolve } = decisionFixture();
 
   assert.deepEqual(
@@ -661,7 +667,7 @@ test('resolvePlannedDrop: non-PLANNED on a non-Planned card is none', () => {
   );
 });
 
-test('resolvePlannedDrop: past dated targets are inert in every direction', () => {
+test('resolveDateDrop: past dated targets are inert in every direction', () => {
   const { group, resolve } = decisionFixture();
   const pastGroup = group('2026-11-19');
 
@@ -685,7 +691,7 @@ test('resolvePlannedDrop: past dated targets are inert in every direction', () =
   );
 });
 
-test('resolvePlannedDrop: a past dated group still reorders inside itself', () => {
+test('resolveDateDrop: a past dated group still reorders inside itself', () => {
   const { group, resolve } = decisionFixture();
   const pastGroup = group('2026-11-19');
 
@@ -711,7 +717,7 @@ test('resolvePlannedDrop: a past dated group still reorders inside itself', () =
   });
 });
 
-test('resolvePlannedDrop: today itself is a valid dated target', () => {
+test('resolveDateDrop: today itself is a valid dated target', () => {
   const tasks = [
     task({ id: 'a', sort_order: 0 }),
     task({ id: 'today', sort_order: 1 }),
@@ -720,15 +726,16 @@ test('resolvePlannedDrop: today itself is a valid dated target', () => {
     row('a', { local_date: '2026-11-21', agenda_sort_order: 0 }),
     row('today', { local_date: TODAY, agenda_sort_order: 0 }),
   ];
-  const groups = buildPlannedGroups(tasks, rows, () => true);
+  const groups = buildDateGroups('PLANNED', tasks, rows, () => true, TODAY);
   const todayGroup = groups.find((group) => group.key === TODAY);
   assert.ok(todayGroup);
 
   assert.deepEqual(
-    resolvePlannedDrop({
+    resolveDateDrop({
+      status: 'PLANNED',
       activeTaskId: 'a',
       activeStatus: 'PLANNED',
-      activeGroup: plannedGroupOfTask(groups, 'a'),
+      activeGroup: dateGroupOfTask(groups, 'a'),
       over: { kind: 'group', groupId: todayGroup.id },
       groups,
       rows: plannedRowsByTaskId(rows),
@@ -739,7 +746,7 @@ test('resolvePlannedDrop: today itself is a valid dated target', () => {
   );
 });
 
-test('resolvePlannedDrop: a rowless PLANNED task has no item id, so date writes are refused', () => {
+test('resolveDateDrop: a rowless PLANNED task has no item id, so date writes are refused', () => {
   const { resolve } = decisionFixture();
 
   // `noitem` is dated but its row has no item_id; `rowless` has no row at all.
@@ -752,7 +759,7 @@ test('resolvePlannedDrop: a rowless PLANNED task has no item id, so date writes 
   });
 });
 
-test('resolvePlannedDrop: unknown or malformed group ids are none', () => {
+test('resolveDateDrop: unknown or malformed group ids are none', () => {
   const { resolve } = decisionFixture();
 
   assert.deepEqual(resolve('a', { kind: 'group', groupId: '2026-11-22' }), {
@@ -766,7 +773,7 @@ test('resolvePlannedDrop: unknown or malformed group ids are none', () => {
 
 // ── No mutation of inputs ────────────────────────────────────────────────
 
-test('buildPlannedGroups and resolvePlannedDrop never mutate their inputs', () => {
+test('buildDateGroups and resolveDateDrop never mutate their inputs', () => {
   const tasks = [
     task({ id: 'b', sort_order: 1 }),
     task({ id: 'a', sort_order: 0 }),
@@ -780,22 +787,24 @@ test('buildPlannedGroups and resolvePlannedDrop never mutate their inputs', () =
   const tasksBefore = JSON.parse(JSON.stringify(tasks));
   const rowsBefore = JSON.parse(JSON.stringify(rows));
 
-  const groups = buildPlannedGroups(tasks, rows, () => true);
+  const groups = buildDateGroups('PLANNED', tasks, rows, () => true, TODAY);
   const groupsBefore = JSON.parse(JSON.stringify(groups));
-  resolvePlannedDrop({
+  resolveDateDrop({
+    status: 'PLANNED',
     activeTaskId: 'a',
     activeStatus: 'PLANNED',
-    activeGroup: plannedGroupOfTask(groups, 'a'),
+    activeGroup: dateGroupOfTask(groups, 'a'),
     over: { kind: 'card', taskId: 'b' },
     groups,
     rows: plannedRowsByTaskId(rows),
     tasks: taskMap(tasks),
     today: TODAY,
   });
-  resolvePlannedDrop({
+  resolveDateDrop({
+    status: 'PLANNED',
     activeTaskId: 'a',
     activeStatus: 'PLANNED',
-    activeGroup: plannedGroupOfTask(groups, 'a'),
+    activeGroup: dateGroupOfTask(groups, 'a'),
     over: { kind: 'group', groupId: groups[0].id },
     groups,
     rows: plannedRowsByTaskId(rows),
@@ -886,7 +895,7 @@ test('applyPlannedBoardReorder: an upward move shifts the crossed peers down', (
   ];
   const before = JSON.parse(JSON.stringify(rows));
 
-  const next = applyPlannedBoardReorder(rows, 'u', 0);
+  const next = applyPlannedBoardReorder(rows, 'u', 0, idsOf(rows));
 
   assert.deepEqual(
     next.map((entry) => [entry.task_id, entry.board_sort_order]),
@@ -909,7 +918,7 @@ test('applyPlannedBoardReorder: a downward move mirrors reorder_in_place', () =>
 
   // A dropped onto C sends C's own rank; the crossed peers (B, C) shift up
   // one, so the visible order is [B, C, A], not [B, A, C].
-  const next = applyPlannedBoardReorder(rows, 'a', 2);
+  const next = applyPlannedBoardReorder(rows, 'a', 2, idsOf(rows));
 
   assert.deepEqual(
     next.map((entry) => [entry.task_id, entry.board_sort_order]),
@@ -927,8 +936,8 @@ test('applyPlannedBoardReorder: a no-op and a missing task keep the reference', 
     row('b', { board_sort_order: 1 }),
   ];
 
-  assert.equal(applyPlannedBoardReorder(rows, 'b', 1), rows);
-  assert.equal(applyPlannedBoardReorder(rows, 'ghost', 0), rows);
+  assert.equal(applyPlannedBoardReorder(rows, 'b', 1, idsOf(rows)), rows);
+  assert.equal(applyPlannedBoardReorder(rows, 'ghost', 0, idsOf(rows)), rows);
 });
 
 test('movePlannedRowToDate: an explicit rank shifts target peers and keeps ids/Board rank', () => {
@@ -1136,25 +1145,25 @@ test('plannedRowFromItem: builds a dated row from the agenda item and its task r
 
 // ── One-call dated join (cross-column drop onto a date group) ─────────────
 
-test('plannedJoinMoveInput: sort_order is the day rank only when named', () => {
-  const appended = plannedJoinMoveInput('2026-11-21');
+test('datedJoinMoveInput: sort_order is the day rank only when named', () => {
+  const appended = datedJoinMoveInput('PLANNED', '2026-11-21');
   assert.deepEqual(appended, { status: 'PLANNED', date: '2026-11-21' });
   assert.equal('sort_order' in appended, false);
-  assert.deepEqual(plannedJoinMoveInput('2026-11-21', 0), {
+  assert.deepEqual(datedJoinMoveInput('PLANNED', '2026-11-21', 0), {
     status: 'PLANNED',
     date: '2026-11-21',
     sort_order: 0,
   });
 });
 
-test('plannedDayRankForDrop: a named target rank wins', () => {
+test('dayRankForDrop: a named target rank wins', () => {
   const rows = [row('b', { local_date: DATE, agenda_sort_order: 4 })];
 
-  assert.equal(plannedDayRankForDrop(rows, DATE, 2), 2);
-  assert.equal(plannedDayRankForDrop(rows, DATE, 0), 0);
+  assert.equal(dayRankForDrop(rows, DATE, 2, idsOf(rows)), 2);
+  assert.equal(dayRankForDrop(rows, DATE, 0, idsOf(rows)), 0);
 });
 
-test('plannedDayRankForDrop: a header/body drop takes the day Planned max + 1', () => {
+test('dayRankForDrop: a header/body drop takes the day Planned max + 1', () => {
   const rows = [
     row('b', { local_date: DATE, agenda_sort_order: 0 }),
     row('c', { local_date: DATE, agenda_sort_order: 2 }),
@@ -1167,10 +1176,10 @@ test('plannedDayRankForDrop: a header/body drop takes the day Planned max + 1', 
     }),
   ];
 
-  assert.equal(plannedDayRankForDrop(rows, DATE, undefined), 3);
+  assert.equal(dayRankForDrop(rows, DATE, undefined, idsOf(rows)), 3);
 });
 
-test('plannedDayRankForDrop: a header/body drop on a day with no Planned rows omits the rank', () => {
+test('dayRankForDrop: a header/body drop on a day with no Planned rows omits the rank', () => {
   const rows = [
     row('x', { local_date: '2026-11-22', agenda_sort_order: 1 }),
     row('u', {
@@ -1180,7 +1189,7 @@ test('plannedDayRankForDrop: a header/body drop on a day with no Planned rows om
     }),
   ];
 
-  assert.equal(plannedDayRankForDrop(rows, DATE, undefined), undefined);
+  assert.equal(dayRankForDrop(rows, DATE, undefined, idsOf(rows)), undefined);
 });
 
 test('plannedJoin: a non-PLANNED mover already on the target date paints and requests the same body-drop rank', () => {
@@ -1195,8 +1204,8 @@ test('plannedJoin: a non-PLANNED mover already on the target date paints and req
     agenda: { item_id: 'item-mover', local_date: DATE, undated: false },
   });
 
-  const rank = plannedDayRankForDrop(rows, DATE, undefined);
-  const input = plannedJoinMoveInput(DATE, rank);
+  const rank = dayRankForDrop(rows, DATE, undefined, idsOf(rows));
+  const input = datedJoinMoveInput('PLANNED', DATE, rank);
   assert.deepEqual(input, {
     status: 'PLANNED',
     date: DATE,
@@ -1253,8 +1262,8 @@ test('two overlapping header drops keep their painted order and request ranks', 
     progress,
   ];
 
-  const firstRank = plannedDayRankForDrop(rows, DATE, undefined);
-  const firstInput = plannedJoinMoveInput(DATE, firstRank);
+  const firstRank = dayRankForDrop(rows, DATE, undefined, idsOf(rows));
+  const firstInput = datedJoinMoveInput('PLANNED', DATE, firstRank);
   const afterFirst = joinPlannedRowOnDate(
     rows,
     backlog.id,
@@ -1263,10 +1272,21 @@ test('two overlapping header drops keep their painted order and request ranks', 
     5,
     firstRank,
   );
-  paintedTasks = applyPlannedJoinTask(paintedTasks, backlog.id, DATE, 5);
+  paintedTasks = applyDatedJoinTask(
+    'PLANNED',
+    paintedTasks,
+    backlog.id,
+    DATE,
+    5,
+  );
 
-  const secondRank = plannedDayRankForDrop(afterFirst, DATE, undefined);
-  const secondInput = plannedJoinMoveInput(DATE, secondRank);
+  const secondRank = dayRankForDrop(
+    afterFirst,
+    DATE,
+    undefined,
+    idsOf(afterFirst),
+  );
+  const secondInput = datedJoinMoveInput('PLANNED', DATE, secondRank);
   const afterSecond = joinPlannedRowOnDate(
     afterFirst,
     progress.id,
@@ -1275,7 +1295,13 @@ test('two overlapping header drops keep their painted order and request ranks', 
     6,
     secondRank,
   );
-  paintedTasks = applyPlannedJoinTask(paintedTasks, progress.id, DATE, 6);
+  paintedTasks = applyDatedJoinTask(
+    'PLANNED',
+    paintedTasks,
+    progress.id,
+    DATE,
+    6,
+  );
 
   assert.deepEqual(firstInput, {
     status: 'PLANNED',
@@ -1296,7 +1322,13 @@ test('two overlapping header drops keep their painted order and request ranks', 
       ?.agenda_sort_order,
     secondInput.sort_order,
   );
-  const groups = buildPlannedGroups(paintedTasks, afterSecond, () => true);
+  const groups = buildDateGroups(
+    'PLANNED',
+    paintedTasks,
+    afterSecond,
+    () => true,
+    TODAY,
+  );
   assert.deepEqual(groups.find((group) => group.key === DATE)?.taskIds, [
     'a',
     'b',
@@ -1472,7 +1504,7 @@ test('joinPlannedRowOnDate: a row on another day or undated moves to the target 
   assert.deepEqual(rows, before);
 });
 
-test('applyPlannedJoinTask: paints PLANNED at the Board rank, repoints agenda and shifts dest peers', () => {
+test('applyDatedJoinTask: paints PLANNED at the Board rank, repoints agenda and shifts dest peers', () => {
   const tasks = [
     task({
       id: 'a',
@@ -1489,7 +1521,7 @@ test('applyPlannedJoinTask: paints PLANNED at the Board rank, repoints agenda an
   ];
   const before = JSON.parse(JSON.stringify(tasks));
 
-  const next = applyPlannedJoinTask(tasks, 'a', DATE, 0);
+  const next = applyDatedJoinTask('PLANNED', tasks, 'a', DATE, 0);
 
   assert.equal(next[0].status, 'PLANNED');
   assert.equal(next[0].sort_order, 0);
@@ -1504,14 +1536,14 @@ test('applyPlannedJoinTask: paints PLANNED at the Board rank, repoints agenda an
   assert.deepEqual(tasks, before);
 });
 
-test('applyPlannedJoinTask: a terminal mover paints PLANNED and keeps its missing agenda', () => {
+test('applyDatedJoinTask: a terminal mover paints PLANNED and keeps its missing agenda', () => {
   const tasks = [
     task({ id: 'done', status: 'COMPLETED', sort_order: 2 }),
     task({ id: 'planned', status: 'PLANNED', sort_order: 0 }),
   ];
   const before = JSON.parse(JSON.stringify(tasks));
 
-  const next = applyPlannedJoinTask(tasks, 'done', DATE, 3);
+  const next = applyDatedJoinTask('PLANNED', tasks, 'done', DATE, 3);
 
   assert.equal(next[0].status, 'PLANNED');
   assert.equal(next[0].sort_order, 3);
@@ -1519,11 +1551,11 @@ test('applyPlannedJoinTask: a terminal mover paints PLANNED and keeps its missin
   assert.deepEqual(tasks, before);
 
   const rowless = [task({ id: 'rowless', status: 'OPEN', agenda: null })];
-  const painted = applyPlannedJoinTask(rowless, 'rowless', DATE, 1);
+  const painted = applyDatedJoinTask('PLANNED', rowless, 'rowless', DATE, 1);
   assert.equal(painted[0].status, 'PLANNED');
   assert.equal(painted[0].sort_order, 1);
   assert.equal(painted[0].agenda, null);
-  assert.equal(applyPlannedJoinTask(tasks, 'ghost', DATE, 0), tasks);
+  assert.equal(applyDatedJoinTask('PLANNED', tasks, 'ghost', DATE, 0), tasks);
 });
 
 test('a terminal mover paints a null item_id row into the target day group', () => {
@@ -1532,10 +1564,11 @@ test('a terminal mover paints a null item_id row into the target day group', () 
   const rows = [
     row('p', { item_id: 'item-p', local_date: DATE, agenda_sort_order: 0 }),
   ];
-  const rank = plannedDayRankForDrop(rows, DATE, undefined);
+  const rank = dayRankForDrop(rows, DATE, undefined, idsOf(rows));
   assert.equal(rank, 1);
 
-  const paintedTasks = applyPlannedJoinTask(
+  const paintedTasks = applyDatedJoinTask(
+    'PLANNED',
     [terminal, plannedPeer],
     'done',
     DATE,
@@ -1550,7 +1583,13 @@ test('a terminal mover paints a null item_id row into the target day group', () 
   assert.equal(rowDone.agenda_sort_order, rank);
   assert.equal(paintedTasks[0].status, 'PLANNED');
 
-  const groups = buildPlannedGroups(paintedTasks, paintedRows, () => true);
+  const groups = buildDateGroups(
+    'PLANNED',
+    paintedTasks,
+    paintedRows,
+    () => true,
+    TODAY,
+  );
   const dated = groups.find((group) => group.key === DATE);
   assert.deepEqual(dated?.taskIds, ['p', 'done']);
 });
@@ -1605,4 +1644,427 @@ test('settlePlannedJoinRow: a missing or undated row falls back to an unranked j
       ['a', DATE, 3, 'item-a'],
     ],
   );
+});
+
+// ── WAITING column (ADR 0017) ────────────────────────────────────────────
+
+function waiting(id: string, overrides: Partial<TaskRecord> = {}): TaskRecord {
+  return task({ id, status: 'WAITING', ...overrides });
+}
+
+function agendaOn(id: string, date: string, undated = false) {
+  return { item_id: `item-${id}`, local_date: date, undated };
+}
+
+test('date group ids are unique per column and both prefixes parse', () => {
+  assert.equal(dateGroupId('WAITING', TODAY), `waiting-group:${TODAY}`);
+  assert.notEqual(dateGroupId('WAITING', TODAY), dateGroupId('PLANNED', TODAY));
+  assert.equal(dateGroupKeyFromId(`waiting-group:${TODAY}`), TODAY);
+  assert.equal(dateGroupKeyFromId('waiting-group:'), null);
+  assert.equal(dateGroupKeyFromId('column:WAITING'), null);
+});
+
+test('buildDateGroups WAITING: row date, then agenda date, then Today; past first, no Undated', () => {
+  const tasks = [
+    waiting('future', { agenda: agendaOn('future', '2026-11-19') }),
+    waiting('past'),
+    waiting('by-agenda', { agenda: agendaOn('by-agenda', '2026-11-25') }),
+    waiting('agenda-undated', {
+      agenda: agendaOn('agenda-undated', '2076-11-20', true),
+    }),
+    waiting('nothing'),
+    waiting('row-undated', {
+      agenda: agendaOn('row-undated', '2026-11-25'),
+    }),
+    task({ id: 'planned' }),
+  ];
+  const rows = [
+    // The row wins over the task's own agenda date.
+    row('future', { local_date: '2026-11-22' }),
+    row('past', { local_date: '2026-11-18' }),
+    row('row-undated', { local_date: '2076-11-20', undated: true }),
+    row('planned', { local_date: '2026-11-23' }),
+  ];
+
+  const groups = buildDateGroups('WAITING', tasks, rows, () => true, TODAY);
+
+  assert.deepEqual(
+    groups.map((group) => [group.id, group.undated, group.taskIds]),
+    [
+      ['waiting-group:2026-11-18', false, ['past']],
+      [
+        `waiting-group:${TODAY}`,
+        false,
+        ['agenda-undated', 'nothing', 'row-undated'],
+      ],
+      ['waiting-group:2026-11-22', false, ['future']],
+      ['waiting-group:2026-11-25', false, ['by-agenda']],
+    ],
+  );
+  assert.equal(
+    groups.every((group) => group.status === 'WAITING'),
+    true,
+  );
+});
+
+test('buildDateGroups WAITING: Today stays when empty or filtered out; no groups without today', () => {
+  const tasks = [waiting('a')];
+  const rows = [row('a', { local_date: '2026-11-22' })];
+
+  for (const list of [[], tasks]) {
+    const groups = buildDateGroups('WAITING', list, rows, () => false, TODAY);
+    assert.deepEqual(
+      groups.map((group) => [group.key, group.taskIds]),
+      [[TODAY, []]],
+    );
+  }
+  assert.deepEqual(
+    buildDateGroups('WAITING', tasks, rows, () => true, ''),
+    [],
+  );
+});
+
+test('buildDateGroups WAITING: unknown ranks sort last, ties by id; a sentinel rank is ignored', () => {
+  const tasks = [
+    waiting('z-undated'),
+    waiting('b-missing'),
+    waiting('ranked-late'),
+    waiting('ranked-early'),
+  ];
+  const rows = [
+    row('z-undated', {
+      local_date: '2076-11-20',
+      undated: true,
+      agenda_sort_order: 0,
+    }),
+    row('ranked-late', { local_date: TODAY, agenda_sort_order: 9 }),
+    row('ranked-early', { local_date: TODAY, agenda_sort_order: 2 }),
+  ];
+
+  const [today] = buildDateGroups('WAITING', tasks, rows, () => true, TODAY);
+
+  assert.deepEqual(today.taskIds, [
+    'ranked-early',
+    'ranked-late',
+    'b-missing',
+    'z-undated',
+  ]);
+});
+
+function waitingFixture() {
+  const tasks = [
+    waiting('past'),
+    waiting('past2'),
+    waiting('older'),
+    waiting('a'),
+    waiting('b'),
+    waiting('undated'),
+    waiting('rowless'),
+    waiting('noitem'),
+    waiting('x'),
+    task({ id: 'planned' }),
+    task({ id: 'open', status: 'OPEN' }),
+  ];
+  const rows = [
+    row('older', { local_date: '2026-11-18' }),
+    row('past', { local_date: '2026-11-19', agenda_sort_order: 0 }),
+    row('past2', { local_date: '2026-11-19', agenda_sort_order: 1 }),
+    row('a', { local_date: TODAY, agenda_sort_order: 0 }),
+    row('b', { local_date: TODAY, agenda_sort_order: 1 }),
+    row('undated', {
+      local_date: '2076-11-20',
+      undated: true,
+      agenda_sort_order: 0,
+    }),
+    row('noitem', { local_date: '2026-11-22', item_id: null }),
+    row('x', { local_date: '2026-11-21', agenda_sort_order: 4 }),
+    row('planned', { local_date: TODAY, agenda_sort_order: 5 }),
+  ];
+  const groups = buildDateGroups('WAITING', tasks, rows, () => true, TODAY);
+  const group = (key: string): DateGroup => {
+    const found = groups.find((entry) => entry.key === key);
+    assert.ok(found, `missing group ${key}`);
+    return found;
+  };
+  const header = (key: string): DateDropTarget => ({
+    kind: 'group',
+    groupId: group(key).id,
+  });
+  const card = (taskId: string): DateDropTarget => ({ kind: 'card', taskId });
+  const rowsByTask = plannedRowsByTaskId(rows);
+  const resolve = (
+    activeTaskId: string,
+    over: DateDropTarget,
+    activeStatus: TaskStatus = 'WAITING',
+  ) =>
+    resolveDateDrop({
+      status: 'WAITING',
+      activeTaskId,
+      activeStatus,
+      activeGroup: dateGroupOfTask(groups, activeTaskId),
+      over,
+      groups,
+      rows: rowsByTask,
+      tasks: taskMap(tasks),
+      today: TODAY,
+    });
+  return { groups, group, header, card, resolve, rowsByTask };
+}
+
+test('resolveDateDrop WAITING: same group card reorders, its own past group included', () => {
+  const { group, card, header, resolve } = waitingFixture();
+
+  assert.deepEqual(resolve('a', card('b')), {
+    kind: 'reorderDated',
+    group: group(TODAY),
+    itemId: 'item-a',
+    targetRank: 2,
+  });
+  assert.deepEqual(resolve('past2', card('past')), {
+    kind: 'reorderDated',
+    group: group('2026-11-19'),
+    itemId: 'item-past2',
+    targetRank: 0,
+  });
+  assert.deepEqual(resolve('a', header(TODAY)), { kind: 'none' });
+  assert.deepEqual(resolve('past', header('2026-11-19')), { kind: 'none' });
+  assert.deepEqual(resolve('a', card('undated')), { kind: 'none' });
+});
+
+test('resolveDateDrop WAITING: a fallback card dropped inside Today is a date write', () => {
+  const { group, card, header, resolve } = waitingFixture();
+  const move = {
+    kind: 'moveToDate',
+    group: group(TODAY),
+    itemId: 'item-undated',
+  };
+
+  assert.deepEqual(resolve('undated', card('a')), { ...move, targetRank: 0 });
+  assert.deepEqual(resolve('undated', card('rowless')), move);
+  assert.deepEqual(resolve('undated', header(TODAY)), move);
+});
+
+test('resolveDateDrop WAITING: a card with no row item id joins today or later', () => {
+  const { group, card, header, resolve } = waitingFixture();
+  const join = { kind: 'joinDated', group: group(TODAY) };
+
+  assert.deepEqual(resolve('rowless', card('a')), { ...join, targetRank: 0 });
+  assert.deepEqual(resolve('rowless', card('undated')), join);
+  assert.deepEqual(resolve('rowless', header(TODAY)), join);
+  assert.deepEqual(resolve('noitem', header(TODAY)), join);
+  assert.deepEqual(resolve('noitem', header('2026-11-22')), {
+    kind: 'joinDated',
+    group: group('2026-11-22'),
+  });
+  assert.deepEqual(resolve('rowless', card('x')), {
+    kind: 'joinDated',
+    group: group('2026-11-21'),
+    targetRank: 4,
+  });
+  for (const over of [
+    card('rowless'),
+    card('past'),
+    header('2026-11-19'),
+    { kind: 'column' } as const,
+  ]) {
+    assert.deepEqual(resolve('rowless', over), { kind: 'none' });
+  }
+});
+
+test('resolveDateDrop WAITING: other groups move today or later, never into the past', () => {
+  const { group, card, header, resolve } = waitingFixture();
+
+  assert.deepEqual(resolve('a', card('x')), {
+    kind: 'moveToDate',
+    group: group('2026-11-21'),
+    itemId: 'item-a',
+    targetRank: 4,
+  });
+  assert.deepEqual(resolve('past', header(TODAY)), {
+    kind: 'moveToDate',
+    group: group(TODAY),
+    itemId: 'item-past',
+  });
+  assert.deepEqual(resolve('a', card('past')), { kind: 'none' });
+  assert.deepEqual(resolve('past', card('older')), { kind: 'none' });
+  assert.deepEqual(resolve('a', header('2026-11-19')), { kind: 'none' });
+  assert.deepEqual(resolve('a', { kind: 'column' }), { kind: 'none' });
+});
+
+test('resolveDateDrop WAITING: an arriving card joins a date, or hands off with no date', () => {
+  const { group, card, header, resolve } = waitingFixture();
+
+  for (const status of ['OPEN', 'PLANNED'] as const) {
+    const id = status === 'OPEN' ? 'open' : 'planned';
+    assert.deepEqual(resolve(id, card('x'), status), {
+      kind: 'joinDated',
+      group: group('2026-11-21'),
+      targetRank: 4,
+    });
+    assert.deepEqual(resolve(id, card('rowless'), status), {
+      kind: 'joinDated',
+      group: group(TODAY),
+    });
+    assert.deepEqual(resolve(id, header(TODAY), status), {
+      kind: 'joinDated',
+      group: group(TODAY),
+    });
+    for (const over of [
+      card('past'),
+      header('2026-11-19'),
+      { kind: 'column' } as const,
+    ]) {
+      assert.deepEqual(resolve(id, over, status), { kind: 'joinDefault' });
+    }
+  }
+});
+
+test('resolveDateDrop: a card of another status means leaving the column', () => {
+  const { resolve } = waitingFixture();
+
+  assert.deepEqual(resolve('a', { kind: 'card', taskId: 'planned' }), {
+    kind: 'leaveColumn',
+  });
+});
+
+test('dateHoverForDecision WAITING: previews only the drops that write a position', () => {
+  const { groups, group, card, header, resolve, rowsByTask } = waitingFixture();
+  const hover = (id: string, over: DateDropTarget, status?: TaskStatus) =>
+    dateHoverForDecision(
+      resolve(id, over, status),
+      over,
+      groups,
+      rowsByTask,
+      id,
+    );
+
+  assert.deepEqual(hover('a', card('b')), {
+    groupId: group(TODAY).id,
+    index: 1,
+  });
+  // Ahead of the unranked `rowless` and `undated`.
+  for (const id of ['undated', 'rowless', 'past']) {
+    assert.deepEqual(hover(id, header(TODAY)), {
+      groupId: group(TODAY).id,
+      index: 2,
+    });
+  }
+  assert.deepEqual(hover('open', header(TODAY), 'OPEN'), {
+    groupId: group(TODAY).id,
+    index: 2,
+  });
+  assert.deepEqual(hover('past', card('rowless')), {
+    groupId: group(TODAY).id,
+    index: 2,
+  });
+  // A dragged ranked card above the slot does not shift it.
+  assert.deepEqual(
+    dateHoverForDecision(
+      { kind: 'joinDated', group: group(TODAY) },
+      header(TODAY),
+      groups,
+      rowsByTask,
+      'a',
+    ),
+    { groupId: group(TODAY).id, index: 1 },
+  );
+  assert.deepEqual(hover('open', card('x'), 'OPEN'), {
+    groupId: group('2026-11-21').id,
+    index: 0,
+  });
+  assert.equal(hover('open', card('past'), 'OPEN'), null);
+  assert.equal(hover('open', header('2026-11-19'), 'OPEN'), null);
+  assert.equal(hover('open', { kind: 'column' }, 'OPEN'), null);
+});
+
+test('dateTargetForOver: each column only claims its own ids', () => {
+  const { groups, group } = waitingFixture();
+
+  assert.deepEqual(dateTargetForOver('WAITING', 'column:WAITING', groups), {
+    kind: 'column',
+  });
+  assert.equal(dateTargetForOver('WAITING', 'column:PLANNED', groups), null);
+  assert.equal(
+    dateTargetForOver('WAITING', `planned-group:${TODAY}`, groups),
+    null,
+  );
+  assert.deepEqual(dateTargetForOver('WAITING', group(TODAY).id, groups), {
+    kind: 'group',
+    groupId: group(TODAY).id,
+  });
+  assert.equal(dateTargetGroup({ kind: 'column' }, groups), null);
+});
+
+test('WAITING joins send and paint the WAITING status', () => {
+  assert.deepEqual(datedJoinMoveInput('WAITING', TODAY, 2), {
+    status: 'WAITING',
+    date: TODAY,
+    sort_order: 2,
+  });
+  const tasks = [task({ id: 'a', agenda: agendaOn('a', '2026-11-25') })];
+  const [painted] = applyDatedJoinTask('WAITING', tasks, 'a', TODAY, 0);
+  assert.equal(painted.status, 'WAITING');
+  assert.deepEqual(painted.agenda, agendaOn('a', TODAY));
+});
+
+test('rank helpers scope to the column; day shifts cross both statuses', () => {
+  const rows = [
+    row('w', { agenda_sort_order: 1, board_sort_order: 0 }),
+    row('p', { agenda_sort_order: 7, board_sort_order: 0 }),
+    row('w2', { agenda_sort_order: 0, board_sort_order: 1 }),
+  ];
+  const waitingIds = new Set(['w', 'w2']);
+
+  assert.equal(dayRankForDrop(rows, '2026-11-21', undefined, waitingIds), 2);
+  assert.equal(
+    dayRankForDrop(rows, '2026-11-21', undefined, new Set(['p'])),
+    8,
+  );
+  assert.equal(
+    dayRankForDrop(rows, '2026-11-21', undefined, new Set()),
+    undefined,
+  );
+  assert.deepEqual(
+    applyPlannedBoardReorder(rows, 'w2', 0, waitingIds).map(
+      (entry) => entry.board_sort_order,
+    ),
+    [1, 0, 0],
+  );
+  assert.deepEqual(
+    applyPlannedAgendaMove(rows, '2026-11-21', 'item-w2', 1).map(
+      (entry) => entry.agenda_sort_order,
+    ),
+    [2, 8, 1],
+  );
+});
+
+test('resolveDatedDrop: picks the one dated column the over id targets', () => {
+  const tasks = [
+    task({ id: 'p' }),
+    task({ id: 'w', status: 'WAITING' }),
+    task({ id: 'o', status: 'OPEN' }),
+  ];
+  const rows = [row('p'), row('w', { agenda_sort_order: 1 })];
+  const groupsByStatus = {
+    PLANNED: buildDateGroups('PLANNED', tasks, rows, () => true, TODAY),
+    WAITING: buildDateGroups('WAITING', tasks, rows, () => true, TODAY),
+  };
+  const drop = (activeTaskId: string, overId: string) =>
+    resolveDatedDrop({
+      activeTaskId,
+      activeStatus: taskMap(tasks).get(activeTaskId)!.status,
+      overId,
+      groupsByStatus,
+      rows: plannedRowsByTaskId(rows),
+      tasks: taskMap(tasks),
+      today: TODAY,
+    });
+
+  assert.equal(drop('w', 'p')?.status, 'PLANNED');
+  assert.equal(drop('w', 'p')?.decision.kind, 'joinDated');
+  assert.equal(drop('p', 'w')?.status, 'WAITING');
+  assert.equal(drop('p', 'w')?.decision.kind, 'joinDated');
+  assert.equal(drop('o', 'column:WAITING')?.decision.kind, 'joinDefault');
+  assert.equal(drop('o', 'column:OPEN'), null);
+  assert.equal(drop('w', 'o'), null);
 });

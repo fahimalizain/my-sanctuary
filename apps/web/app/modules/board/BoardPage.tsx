@@ -82,13 +82,12 @@ import {
   type TaskPatch,
 } from './dnd/optimistic-move';
 import {
-  buildPlannedGroups,
-  plannedGroupOfTask,
+  buildDateGroups,
   plannedRowsByTaskId,
-  plannedTargetForOver,
-  plannedTargetGroup,
-  resolvePlannedDrop,
-} from './planned-board';
+  dateTargetGroup,
+  resolveDatedDrop,
+} from './dated-column';
+import type { DatedStatus } from './dated-column';
 import { pickVisibleColumn } from './board-scroll';
 import { BoardDndProvider } from './dnd/BoardDndProvider';
 import {
@@ -160,7 +159,7 @@ export function BoardPage() {
   const tasks = tasksQuery.data?.tasks ?? [];
   const setTasks = setTasksCache;
   tasksRef.current = tasks;
-  // The Planned column's placement read (ADR 0014). Seed-gated like tasks:
+  // The dated columns' placement read (ADR 0014, ADR 0017). Seed-gated like tasks:
   // the first `/api/lists` read owns the first-visit seed, so this must not
   // race it. `today` is the SERVER's civil day — never a browser clock.
   const plannedQuery = usePlannedBoardQuery({
@@ -169,7 +168,7 @@ export function BoardPage() {
   });
   const plannedRows = plannedQuery.data?.rows ?? EMPTY_PLANNED_ROWS;
   const plannedToday = plannedQuery.data?.today ?? '';
-  const plannedReady = plannedQuery.data !== undefined;
+  const datesReady = plannedQuery.data !== undefined;
   const plannedRowsByTask = useMemo(
     () => plannedRowsByTaskId(plannedRows),
     [plannedRows],
@@ -196,7 +195,7 @@ export function BoardPage() {
     firstErrorMessage(listsQuery.error, 'Failed to load board') ??
     firstErrorMessage(tasksQuery.error, 'Failed to load tasks') ??
     firstErrorMessage(categoriesQuery.error, 'Failed to load categories') ??
-    firstErrorMessage(plannedQuery.error, 'Failed to load Planned dates');
+    firstErrorMessage(plannedQuery.error, 'Failed to load Board dates');
   // The board (mobile tab row + scroller) is hidden only when there is
   // nothing to show: first load in flight, or a load error that replaced
   // the board. One boolean, so the scroller, the tabs and the observer can
@@ -317,7 +316,7 @@ export function BoardPage() {
   // any in-flight `['tasks']` refetch on mutate. The optimistic paint and
   // per-task rollback live in `dnd/useBoardMoves`.
   const moveTaskMutation = useMoveTask();
-  // Agenda writes for the date-grouped Planned column (ADR 0014): a reorder
+  // Agenda writes for the date-grouped columns (ADR 0014, ADR 0017): a reorder
   // inside one dated group is `/move`, a date change/unschedule is
   // `/reschedule`.
   const moveAgendaItemMutation = useMoveAgendaItem();
@@ -516,13 +515,14 @@ export function BoardPage() {
     return items;
   }, [tasksForColumn]);
 
-  // The Planned column's date groups (ADR 0014), built from the COMMITTED
-  // filtered tasks — never the drag preview. A lifted card keeps its source
-  // slot (ghost/placeholder) until the preview moves it elsewhere.
-  const plannedGroups = useMemo(
-    () => buildPlannedGroups(tasks, plannedRows, matchesFilters),
-    [tasks, plannedRows, matchesFilters],
-  );
+  // Date groups (ADR 0014, ADR 0017), built from the COMMITTED filtered tasks —
+  // never the drag preview. A lifted card keeps its source slot
+  // (ghost/placeholder) until the preview moves it elsewhere.
+  const dateGroups = useMemo(() => {
+    const build = (status: DatedStatus) =>
+      buildDateGroups(status, tasks, plannedRows, matchesFilters, plannedToday);
+    return { PLANNED: build('PLANNED'), WAITING: build('WAITING') };
+  }, [tasks, plannedRows, matchesFilters, plannedToday]);
 
   const {
     actionError,
@@ -530,11 +530,13 @@ export function BoardPage() {
     addMoving,
     removeMoving,
     reconcileAfterSkipped,
+    cancelPlannedRead,
+    settleWrite,
     performMove,
     moveTaskToStatus,
     moveToDate,
     unschedule,
-    executePlannedDecision,
+    executeDateDecision,
   } = useBoardMoves({
     tasksRef,
     setTasks,
@@ -545,16 +547,16 @@ export function BoardPage() {
     rescheduleAgendaItemMutation,
   });
 
-  const { previewItems: displayItems, plannedPreview } = useBoardDragPreview({
+  const { previewItems: displayItems, datePreview } = useBoardDragPreview({
     activeId: drag.activeId,
     activeTask: drag.activeTask,
     hoverTarget: drag.hoverTarget,
     itemsByColumn,
-    plannedGroups,
+    dateGroups,
     plannedRowsByTask,
     taskById,
-    plannedToday,
-    plannedReady,
+    today: plannedToday,
+    datesReady,
   });
 
   // During a drag the columns render the derived PREVIEW ids. Running those
@@ -571,26 +573,25 @@ export function BoardPage() {
   /** Resolves one drop and starts the matching optimistic move. */
   const handleBoardDrop = (drop: BoardDrop) => {
     const { activeId, activeTask, overId, overIsSelf, preview } = drop;
-    const plannedTarget =
-      !overIsSelf && plannedReady
-        ? plannedTargetForOver(overId, plannedGroups)
+    const dated =
+      !overIsSelf && datesReady
+        ? resolveDatedDrop({
+            activeTaskId: activeId,
+            activeStatus: activeTask.status,
+            overId,
+            groupsByStatus: dateGroups,
+            rows: plannedRowsByTask,
+            tasks: taskById,
+            today: plannedToday,
+          })
         : null;
-    if (plannedTarget) {
-      const activeGroup = plannedGroupOfTask(plannedGroups, activeId);
-      const decision = resolvePlannedDrop({
-        activeTaskId: activeId,
-        activeStatus: activeTask.status,
-        activeGroup,
-        over: plannedTarget,
-        groups: plannedGroups,
-        rows: plannedRowsByTask,
-        tasks: taskById,
-        today: plannedToday,
-      });
+    if (dated) {
+      const { decision, activeGroup } = dated;
       if (decision.kind === 'none') {
-        const targetGroup = plannedTargetGroup(plannedTarget, plannedGroups);
+        const targetGroup = dateTargetGroup(dated.over, dated.groups);
         const rowless =
           targetGroup?.date != null &&
+          dated.status === 'PLANNED' &&
           activeTask.status === 'PLANNED' &&
           plannedRowsByTask.get(activeId)?.item_id == null;
         if (rowless) {
@@ -607,8 +608,8 @@ export function BoardPage() {
         }
         return;
       }
-      if (decision.kind !== 'leavePlanned') {
-        void executePlannedDecision(activeId, decision);
+      if (decision.kind !== 'leaveColumn') {
+        void executeDateDecision(activeId, decision);
         return;
       }
     }
@@ -649,11 +650,11 @@ export function BoardPage() {
       activeTask: completion.activeTask,
       hoverTarget: completion.lastTarget,
       itemsByColumn,
-      plannedGroups,
+      dateGroups,
       plannedRowsByTask,
       taskById,
-      plannedToday,
-      plannedReady,
+      today: plannedToday,
+      datesReady,
     }).previewItems;
     handleBoardDrop({
       activeId: completion.activeId,
@@ -684,8 +685,8 @@ export function BoardPage() {
       );
     });
 
-  /** TaskModal's immediate agenda change. PLANNED date/unschedule reuse the
-   *  Planned column's optimistic flows; every other move is one mutation plus
+  /** TaskModal's immediate agenda change. A PLANNED or WAITING date, and a
+   *  PLANNED unschedule, reuse the dated columns' optimistic flows; every other move is one mutation plus
    *  the agenda/tasks invalidations. Always refreshes the tasks read so the
    *  task's `agenda` field catches up. */
   const handleRescheduleTask = async (
@@ -697,7 +698,10 @@ export function BoardPage() {
     setActionError(null);
     let item: AgendaItemRecord | null = null;
     let error: string | null = null;
-    if (task.status === 'PLANNED' && input.date) {
+    if (
+      (task.status === 'PLANNED' || task.status === 'WAITING') &&
+      input.date
+    ) {
       const result = await moveToDate(task.id, input.date, agenda.item_id);
       if ('error' in result) error = result.error;
       else item = result.item;
@@ -738,9 +742,7 @@ export function BoardPage() {
     void queryClient.invalidateQueries({
       queryKey: queryKeys.agenda.current(),
     });
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.agenda.boardPlanned(),
-    });
+    reconcileAfterSkipped({ planned: true });
     return null;
   };
 
@@ -952,10 +954,9 @@ export function BoardPage() {
 
       addMoving(data.task.id);
       try {
-        const moveData = await moveTaskMutation.mutateAsync({
-          id: data.task.id,
-          input: moveBody,
-        });
+        const moveData = await settleWrite(
+          moveTaskMutation.mutateAsync({ id: data.task.id, input: moveBody }),
+        );
         // Move success: merge the authoritative row.
         setTasks((prev) => replaceCachedTask(prev, moveData.task));
         closeTaskForm();
@@ -985,19 +986,15 @@ export function BoardPage() {
         {
           setTasks,
           setPlannedBoardCache,
-          cancelPlannedRead: () =>
-            queryClient.cancelQueries({
-              queryKey: queryKeys.agenda.boardPlanned(),
-            }),
-          moveTask: (id, input) => moveTaskMutation.mutateAsync({ id, input }),
+          cancelPlannedRead,
+          moveTask: (id, input) =>
+            settleWrite(moveTaskMutation.mutateAsync({ id, input })),
           setActionError,
           invalidateAfterFailure: () => {
             reconcileAfterSkipped({ tasks: true, planned: true });
           },
           invalidateAfterSuccess: () => {
-            void queryClient.invalidateQueries({
-              queryKey: queryKeys.agenda.boardPlanned(),
-            });
+            reconcileAfterSkipped({ planned: true });
           },
         },
         {
@@ -1259,16 +1256,14 @@ export function BoardPage() {
                   onToggleFocus={handleToggleFocus}
                   focusDisabled={focusInFlight}
                   onAddTask={openCreateTask}
-                  plannedGroups={
-                    column.status === 'PLANNED' && plannedReady
-                      ? plannedGroups
+                  dateGroups={
+                    datesReady &&
+                    (column.status === 'PLANNED' || column.status === 'WAITING')
+                      ? dateGroups[column.status]
                       : undefined
                   }
-                  plannedToday={plannedToday}
-                  plannedPreview={
-                    column.status === 'PLANNED' ? plannedPreview : null
-                  }
-                  plannedReady={plannedReady}
+                  today={plannedToday}
+                  datePreview={datePreview}
                   draggingTaskId={drag.activeId}
                   draggingTask={drag.activeTask}
                 />

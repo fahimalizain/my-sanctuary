@@ -732,11 +732,11 @@ export interface OccurrenceActionResponse {
 }
 
 // ──────────────────────────────────────────
-// Planned Board (ADR 0014) — the date-grouped Planned column, mirroring
-// `packages/api-core/src/board.rs`.
+// Board date read (ADR 0014, ADR 0017) — the date-grouped Planned and Waiting
+// columns, mirroring `packages/api-core/src/board.rs`.
 //
-// `GET /api/board/planned` returns one row per **living `PLANNED` task only**
-// (never another status, never a terminal or soft-deleted row). A task is
+// `GET /api/board/planned` returns one row per **living `PLANNED` or `WAITING`
+// task** (never a terminal or soft-deleted one). Rows carry no status. A task is
 // either dated (it holds an agenda row before the planning horizon) or
 // undated. `undated` is **server-computed** with the 10-year horizon: `true`
 // when the task has no agenda row, or its row's `local_date` is at/after
@@ -768,7 +768,7 @@ export interface PlannedBoardResponse {
   today: string;
   /** IANA zone that produced `today` (primary calendar's zone, else "UTC"). */
   time_zone: string;
-  /** One row per living `PLANNED` task, dated first then undated. */
+  /** One row per living `PLANNED` or `WAITING` task, dated first. */
   rows: PlannedBoardRow[];
 }
 

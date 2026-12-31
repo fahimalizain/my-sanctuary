@@ -111,11 +111,11 @@ export function useBoardDragPreview(input: BoardDragPreviewInput) {
     activeTask,
     hoverTarget,
     itemsByColumn,
-    plannedGroups,
+    dateGroups,
     plannedRowsByTask,
     taskById,
-    plannedToday,
-    plannedReady,
+    today,
+    datesReady,
   } = input;
   return useMemo(
     () =>
@@ -124,22 +124,22 @@ export function useBoardDragPreview(input: BoardDragPreviewInput) {
         activeTask,
         hoverTarget,
         itemsByColumn,
-        plannedGroups,
+        dateGroups,
         plannedRowsByTask,
         taskById,
-        plannedToday,
-        plannedReady,
+        today,
+        datesReady,
       }),
     [
       activeId,
       activeTask,
       hoverTarget,
       itemsByColumn,
-      plannedGroups,
+      dateGroups,
       plannedRowsByTask,
       taskById,
-      plannedToday,
-      plannedReady,
+      today,
+      datesReady,
     ],
   );
 }

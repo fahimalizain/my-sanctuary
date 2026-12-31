@@ -1,5 +1,5 @@
 import type { TaskRecord } from '@/app/types';
-import type { PlannedDropDecision } from '../planned-board';
+import type { DateDropDecision } from '../dated-column';
 import { useFlatMoves } from './moves/useFlatMoves';
 import { useMoveCore } from './moves/useMoveCore';
 import type {
@@ -7,7 +7,7 @@ import type {
   MoveTaskMutation,
   RescheduleAgendaItemMutation,
 } from './moves/useMoveCore';
-import { usePlannedMoves } from './moves/usePlannedMoves';
+import { useDatedMoves } from './moves/useDatedMoves';
 
 export function useBoardMoves({
   tasksRef,
@@ -37,7 +37,7 @@ export function useBoardMoves({
     moveTaskMutation,
     core,
   });
-  const planned = usePlannedMoves({
+  const dated = useDatedMoves({
     setTasks,
     moveTaskMutation,
     moveAgendaItemMutation,
@@ -45,13 +45,13 @@ export function useBoardMoves({
     core,
   });
 
-  const executePlannedDecision = async (
+  const executeDateDecision = async (
     taskId: string,
-    decision: PlannedDropDecision,
+    decision: DateDropDecision,
   ): Promise<void> => {
     switch (decision.kind) {
       case 'reorderDated':
-        await planned.reorderDated(
+        await dated.reorderDated(
           taskId,
           decision.group,
           decision.itemId,
@@ -59,7 +59,8 @@ export function useBoardMoves({
         );
         return;
       case 'moveToDate':
-        await planned.moveToDateForDrop(
+        await dated.moveToDateForDrop(
+          decision.group.status,
           taskId,
           decision.group.date!,
           decision.itemId,
@@ -67,19 +68,22 @@ export function useBoardMoves({
         );
         return;
       case 'unschedule':
-        await planned.unschedule(taskId, decision.itemId);
+        await dated.unschedule(taskId, decision.itemId);
         return;
       case 'reorderUndated':
-        await planned.reorderUndated(decision.taskId, decision.targetRank);
+        await dated.reorderUndated(decision.taskId, decision.targetRank);
         return;
       case 'joinDated':
-        await planned.joinDated(taskId, decision.group, decision.targetRank);
+        await dated.joinDated(taskId, decision.group, decision.targetRank);
         return;
       case 'joinUndated':
-        await planned.joinUndated(taskId, decision.targetRank);
+        await dated.joinUndated(taskId, decision.targetRank);
+        return;
+      case 'joinDefault':
+        await flat.moveTaskToStatus(taskId, 'WAITING');
         return;
       case 'none':
-      case 'leavePlanned':
+      case 'leaveColumn':
         return;
     }
   };
@@ -90,10 +94,12 @@ export function useBoardMoves({
     addMoving: core.addMoving,
     removeMoving: core.removeMoving,
     reconcileAfterSkipped: core.reconcileAfterSkipped,
+    cancelPlannedRead: core.cancelPlannedRead,
+    settleWrite: core.settleWrite,
     performMove: flat.performMove,
     moveTaskToStatus: flat.moveTaskToStatus,
-    moveToDate: planned.moveToDate,
-    unschedule: planned.unschedule,
-    executePlannedDecision,
+    moveToDate: dated.moveToDate,
+    unschedule: dated.unschedule,
+    executeDateDecision,
   };
 }

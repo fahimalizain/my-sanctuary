@@ -1,30 +1,25 @@
 import type { PlannedBoardRow, TaskRecord } from '@/app/types';
 import { previewBoardItems } from '../board-dnd';
 import type { BoardColumnItems } from '../board-dnd';
-import {
-  plannedGroupOfTask,
-  plannedHoverForDecision,
-  plannedTargetForOver,
-  resolvePlannedDrop,
-} from '../planned-board';
-import type { PlannedBoardGroup, PlannedHoverPreview } from '../planned-board';
+import { dateHoverForDecision, resolveDatedDrop } from '../dated-column';
+import type { DateGroup, DateHoverPreview, DatedStatus } from '../dated-column';
 
 export interface BoardDragPreviewInput {
   activeId: string | null;
   activeTask: TaskRecord | null;
   hoverTarget: string | null;
   itemsByColumn: BoardColumnItems;
-  plannedGroups: PlannedBoardGroup[];
+  dateGroups: Record<DatedStatus, DateGroup[]>;
   plannedRowsByTask: ReadonlyMap<string, PlannedBoardRow>;
   taskById: ReadonlyMap<string, TaskRecord>;
-  plannedToday: string;
-  plannedReady: boolean;
+  today: string;
+  datesReady: boolean;
 }
 
 export interface BoardDragPreview {
   previewItems: BoardColumnItems;
-  plannedPreview: PlannedHoverPreview | null;
-  isPlannedTarget: boolean;
+  datePreview: DateHoverPreview | null;
+  isDatedTarget: boolean;
 }
 
 export function resolveBoardDragPreview({
@@ -32,59 +27,50 @@ export function resolveBoardDragPreview({
   activeTask,
   hoverTarget,
   itemsByColumn,
-  plannedGroups,
+  dateGroups,
   plannedRowsByTask,
   taskById,
-  plannedToday,
-  plannedReady,
+  today,
+  datesReady,
 }: BoardDragPreviewInput): BoardDragPreview {
   if (!activeId) {
     return {
       previewItems: itemsByColumn,
-      plannedPreview: null,
-      isPlannedTarget: false,
+      datePreview: null,
+      isDatedTarget: false,
     };
   }
 
-  const plannedTarget =
-    activeTask &&
-    hoverTarget !== null &&
-    hoverTarget !== activeId &&
-    plannedReady
-      ? plannedTargetForOver(hoverTarget, plannedGroups)
+  const drop =
+    activeTask && hoverTarget !== null && hoverTarget !== activeId && datesReady
+      ? resolveDatedDrop({
+          activeTaskId: activeTask.id,
+          activeStatus: activeTask.status,
+          overId: hoverTarget,
+          groupsByStatus: dateGroups,
+          rows: plannedRowsByTask,
+          tasks: taskById,
+          today,
+        })
       : null;
-  const isPlannedTarget = plannedTarget !== null;
-
-  let plannedPreview: PlannedHoverPreview | null = null;
-  if (plannedTarget && activeTask) {
-    const activeGroup = plannedGroupOfTask(plannedGroups, activeTask.id);
-    const decision = resolvePlannedDrop({
-      activeTaskId: activeTask.id,
-      activeStatus: activeTask.status,
-      activeGroup,
-      over: plannedTarget,
-      groups: plannedGroups,
-      rows: plannedRowsByTask,
-      tasks: taskById,
-      today: plannedToday,
-    });
-    plannedPreview = plannedHoverForDecision(
-      decision,
-      plannedTarget,
-      plannedGroups,
-    );
-  }
-
-  const previewItems = previewBoardItems(
-    itemsByColumn,
-    activeId,
-    hoverTarget,
-    isPlannedTarget,
-  );
+  const isDatedTarget = drop !== null;
 
   return {
-    previewItems,
-    plannedPreview,
-    isPlannedTarget,
+    previewItems: previewBoardItems(
+      itemsByColumn,
+      activeId,
+      hoverTarget,
+      isDatedTarget,
+    ),
+    datePreview: drop
+      ? dateHoverForDecision(
+          drop.decision,
+          drop.over,
+          drop.groups,
+          plannedRowsByTask,
+          activeTask!.id,
+        )
+      : null,
+    isDatedTarget,
   };
 }

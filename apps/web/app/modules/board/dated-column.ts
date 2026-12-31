@@ -1,11 +1,6 @@
-// Pure model for the Board's date-grouped Planned column (ADR 0014).
-// React-free so `node:test` can cover the grouping and the drop matrix:
-// - dated groups mirror Home's day piles (`agenda_sort_order`);
-// - the single Undated group mirrors the Board's flat Planned column
-//   (`tasks.sort_order`, with `created_at` breaking rank ties);
-// - drops resolve to one of the writes ADR 0014 § DnD matrix names.
-// The server owns "today" and the 10-year horizon; this module only groups the
-// rows it is given and never compares a date to a browser clock.
+// Pure, React-free model for the Board's date-grouped PLANNED and WAITING
+// columns (ADR 0014, ADR 0017). The server owns "today" and the 10-year
+// horizon; nothing here reads the browser clock.
 
 import type {
   AgendaItemRecord,
@@ -16,27 +11,32 @@ import type {
 } from '@/app/types';
 import { COLUMN_ID_PREFIX, applyOptimisticMove } from './board-model';
 
-/** Every group's droppable id starts with this prefix, so a group id can
- *  never collide with a task id (mirrors `column:` on the flat Board). */
-export const PLANNED_GROUP_PREFIX = 'planned-group:';
-/** The single Undated group's key (never a civil date, never the sentinel
- *  date itself — the API would reject a reschedule that implies a real day). */
-export const PLANNED_UNDATED_GROUP_KEY = 'undated';
+export type DatedStatus = 'PLANNED' | 'WAITING';
 
-export function plannedGroupId(key: string): string {
-  return `${PLANNED_GROUP_PREFIX}${key}`;
+// Droppable ids are global and both columns can hold the same date.
+const GROUP_PREFIXES: Record<DatedStatus, string> = {
+  PLANNED: 'planned-group:',
+  WAITING: 'waiting-group:',
+};
+
+/** PLANNED only; never a civil date. */
+export const UNDATED_GROUP_KEY = 'undated';
+
+export function dateGroupId(status: DatedStatus, key: string): string {
+  return `${GROUP_PREFIXES[status]}${key}`;
 }
 
-/** The group key (`YYYY-MM-DD` or `undated`) from a droppable id, or null when
- *  the id is not a Planned group id. */
-export function plannedGroupKeyFromId(id: string): string | null {
-  if (!id.startsWith(PLANNED_GROUP_PREFIX)) return null;
-  const key = id.slice(PLANNED_GROUP_PREFIX.length);
-  return key.length > 0 ? key : null;
+/** The group key (`YYYY-MM-DD` or `undated`), or null when the id is not a
+ *  date group id. */
+export function dateGroupKeyFromId(id: string): string | null {
+  const prefix = Object.values(GROUP_PREFIXES).find((p) => id.startsWith(p));
+  if (!prefix) return null;
+  return id.slice(prefix.length) || null;
 }
 
-export interface PlannedBoardGroup {
+export interface DateGroup {
   id: string;
+  status: DatedStatus;
   /** `YYYY-MM-DD` or `undated`. */
   key: string;
   /** The civil date, or null for the Undated group. */
@@ -68,91 +68,114 @@ export function findPlannedRow(
 
 interface DatedEntry {
   task: TaskRecord;
-  row: PlannedBoardRow;
+  rank: number | null;
 }
 
-/** Dated members: `agenda_sort_order` asc, ties by task id. A row with no
- *  agenda rank (which a dated row should never have) sinks to the end. */
+/** The row's day rank, or null when the row is not dated on `date` (an undated
+ *  row's rank belongs to the sentinel day). */
+function rankOnDate(
+  row: PlannedBoardRow | undefined,
+  date: string | null,
+): number | null {
+  if (!row || row.undated || row.local_date !== date) return null;
+  return row.agenda_sort_order;
+}
+
+/** Rank asc, unknown ranks last, ties by task id. */
 function byAgendaRank(a: DatedEntry, b: DatedEntry): number {
-  const aRank = a.row.agenda_sort_order;
-  const bRank = b.row.agenda_sort_order;
-  if (aRank !== bRank) {
-    if (aRank === null) return 1;
-    if (bRank === null) return -1;
-    return aRank - bRank;
+  if (a.rank !== b.rank) {
+    if (a.rank === null) return 1;
+    if (b.rank === null) return -1;
+    return a.rank - b.rank;
   }
   return a.task.id.localeCompare(b.task.id);
 }
 
-/** Builds the date groups from the Planned Board read, in display order.
- *
- *  - Only living `PLANNED` tasks that `isVisible` accepts are considered.
- *  - A missing row, `row.undated === true`, or a row without a date joins the
- *    single Undated group (the server also treats those as undated).
- *  - Dated groups sort by `local_date` ascending; their members by
- *    `agenda_sort_order` asc, ties by task id.
- *  - Undated sorts by the task's own `sort_order` asc, ties by `created_at`
- *    asc then task id — the Board's flat Planned order. The row's
- *    `board_sort_order` may stay in the payload for the optimistic helpers,
- *    but it never decides display order. Undated always comes last.
- *  - Empty DATED groups are omitted (a filter never leaves an empty day), but
- *    the Undated group is ALWAYS present, even with no cards: it is the
- *    column body's drop target and must never disappear. Inputs are never
- *    mutated. */
-export function buildPlannedGroups(
+/** The group date for a task, or null for PLANNED's Undated group. */
+function groupDate(
+  status: DatedStatus,
+  task: TaskRecord,
+  row: PlannedBoardRow | undefined,
+  today: string,
+): string | null {
+  if (row && !row.undated && row.local_date !== null) return row.local_date;
+  if (status === 'PLANNED') return null;
+  if (!row && task.agenda && !task.agenda.undated) {
+    return task.agenda.local_date;
+  }
+  return today;
+}
+
+/** The column's groups in display order: dated groups ascending, then (PLANNED
+ *  only) the Undated group, ordered by `tasks.sort_order`. Empty groups are
+ *  omitted except PLANNED's Undated and WAITING's Today, which stay as drop
+ *  targets. WAITING returns no groups while `today` is unknown (''), so the
+ *  column must stay flat. */
+export function buildDateGroups(
+  status: DatedStatus,
   tasks: TaskRecord[],
   rows: PlannedBoardRow[],
   isVisible: (task: TaskRecord) => boolean,
-): PlannedBoardGroup[] {
+  today: string,
+): DateGroup[] {
+  if (status === 'WAITING' && today === '') return [];
+
   const rowsByTask = plannedRowsByTaskId(rows);
   const dated = new Map<string, DatedEntry[]>();
+  if (status === 'WAITING') dated.set(today, []);
   const undated: TaskRecord[] = [];
 
   for (const task of tasks) {
-    if (task.status !== 'PLANNED' || !isVisible(task)) continue;
+    if (task.status !== status || !isVisible(task)) continue;
     const row = rowsByTask.get(task.id);
-    if (!row || row.undated || row.local_date === null) {
+    const date = groupDate(status, task, row, today);
+    if (date === null) {
       undated.push(task);
       continue;
     }
-    const bucket = dated.get(row.local_date);
-    if (bucket) bucket.push({ task, row });
-    else dated.set(row.local_date, [{ task, row }]);
+    const entry = { task, rank: rankOnDate(row, date) };
+    const bucket = dated.get(date);
+    if (bucket) bucket.push(entry);
+    else dated.set(date, [entry]);
   }
 
-  const groups: PlannedBoardGroup[] = [...dated.entries()]
+  const groups: DateGroup[] = [...dated.entries()]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([date, entries]) => ({
-      id: plannedGroupId(date),
+      id: dateGroupId(status, date),
+      status,
       key: date,
       date,
       undated: false,
       taskIds: entries.sort(byAgendaRank).map((entry) => entry.task.id),
     }));
 
-  undated.sort(
-    (a, b) =>
-      a.sort_order - b.sort_order ||
-      a.created_at.localeCompare(b.created_at) ||
-      a.id.localeCompare(b.id),
-  );
-  groups.push({
-    id: plannedGroupId(PLANNED_UNDATED_GROUP_KEY),
-    key: PLANNED_UNDATED_GROUP_KEY,
-    date: null,
-    undated: true,
-    taskIds: undated.map((task) => task.id),
-  });
+  if (status === 'PLANNED') {
+    undated.sort(
+      (a, b) =>
+        a.sort_order - b.sort_order ||
+        a.created_at.localeCompare(b.created_at) ||
+        a.id.localeCompare(b.id),
+    );
+    groups.push({
+      id: dateGroupId(status, UNDATED_GROUP_KEY),
+      status,
+      key: UNDATED_GROUP_KEY,
+      date: null,
+      undated: true,
+      taskIds: undated.map((task) => task.id),
+    });
+  }
 
   return groups;
 }
 
 /** The group that currently holds a task, or null when it is not displayed
- *  (not PLANNED, filtered out, or unknown). */
-export function plannedGroupOfTask(
-  groups: PlannedBoardGroup[],
+ *  (wrong status, filtered out, or unknown). */
+export function dateGroupOfTask(
+  groups: DateGroup[],
   taskId: string,
-): PlannedBoardGroup | null {
+): DateGroup | null {
   for (const group of groups) {
     if (group.taskIds.includes(taskId)) return group;
   }
@@ -163,8 +186,8 @@ export function plannedGroupOfTask(
  *  keeps the active card, so the group (and its droppable body) survives even
  *  when that card was its only member; the renderer hides just the card.
  *  Returns the same array reference when the id is absent. */
-export function visiblePlannedTaskIds(
-  group: PlannedBoardGroup,
+export function visibleGroupTaskIds(
+  group: DateGroup,
   hiddenTaskId: string | null,
 ): string[] {
   if (hiddenTaskId === null) return group.taskIds;
@@ -180,38 +203,38 @@ export function visiblePlannedTaskIds(
  *  removing the hidden mover from before that card shifts the card up into
  *  exactly the same index. Upward / foreign drops hover the card whose slot
  *  they insert before, so no shift is needed there either. */
-export function visiblePlannedPreviewIndex(
-  group: PlannedBoardGroup,
+export function visibleGroupPreviewIndex(
+  group: DateGroup,
   hiddenTaskId: string | null,
   previewIndex: number | null,
 ): number | null {
   if (previewIndex === null) return null;
-  const visibleLength = visiblePlannedTaskIds(group, hiddenTaskId).length;
+  const visibleLength = visibleGroupTaskIds(group, hiddenTaskId).length;
   return Math.min(Math.max(previewIndex, 0), visibleLength);
 }
 
-export type PlannedGroupSlot =
+export type DateGroupSlot =
   | { kind: 'task'; taskId: string }
   | { kind: 'ghost'; taskId: string }
   | { kind: 'placeholder' };
 
-/** Slot plan for one Planned group while a drag is live. A lifted card keeps
+/** Slot plan for one date group while a drag is live. A lifted card keeps
  *  a same-height ghost in its source slot while another group/column is
  *  previewed (only placeholder insertion moves layout); hovering its own
  *  group replaces that ghost with a same-height dashed placeholder at the
  *  target slot. */
-export function planPlannedGroupSlots({
+export function planDateGroupSlots({
   group,
   draggingTaskId,
   previewIndex,
 }: {
-  group: PlannedBoardGroup;
+  group: DateGroup;
   draggingTaskId: string | null;
   previewIndex: number | null;
-}): PlannedGroupSlot[] {
+}): DateGroupSlot[] {
   const inGroup =
     draggingTaskId !== null && group.taskIds.includes(draggingTaskId);
-  const slots: PlannedGroupSlot[] = [];
+  const slots: DateGroupSlot[] = [];
 
   if (!inGroup) {
     for (const taskId of group.taskIds) slots.push({ kind: 'task', taskId });
@@ -237,13 +260,13 @@ export function planPlannedGroupSlots({
   return slots;
 }
 
-function insertPlaceholder(slots: PlannedGroupSlot[], index: number): void {
+function insertPlaceholder(slots: DateGroupSlot[], index: number): void {
   const at = Math.min(Math.max(index, 0), slots.length);
   slots.splice(at, 0, { kind: 'placeholder' });
 }
 
 function tasksOfGroup(
-  group: PlannedBoardGroup | null,
+  group: DateGroup | null,
   tasks: ReadonlyMap<string, TaskRecord>,
 ): TaskRecord[] {
   if (!group) return [];
@@ -263,18 +286,18 @@ function tasksOfGroup(
  *  - dropped above it, or arriving from another group: the target's own rank.
  *
  *  `undefined` means "no rank": the group body (`targetTaskId` null), the
- *  mover dropped on itself, a missing rank, or an Undated group (which uses
+ *  mover dropped on itself, an unknown rank, or an Undated group (which uses
  *  the Board rank instead). */
-export function plannedAgendaRankForDrop(
-  group: PlannedBoardGroup,
+export function agendaRankForDrop(
+  group: DateGroup,
   rows: ReadonlyMap<string, PlannedBoardRow>,
   targetTaskId: string | null,
   movingTaskId: string | null,
 ): number | undefined {
   if (group.undated || targetTaskId === null) return undefined;
   if (movingTaskId === targetTaskId) return undefined;
-  const targetRank = rows.get(targetTaskId)?.agenda_sort_order;
-  if (targetRank === null || targetRank === undefined) return undefined;
+  const targetRank = rankOnDate(rows.get(targetTaskId), group.date);
+  if (targetRank === null) return undefined;
   if (movingTaskId === null) return targetRank;
   const fromIndex = group.taskIds.indexOf(movingTaskId);
   const toIndex = group.taskIds.indexOf(targetTaskId);
@@ -292,7 +315,7 @@ export function plannedAgendaRankForDrop(
  *  directions, or the last visible peer's rank + 1 (0 on an empty pile) for a
  *  group-body drop. The mover is excluded from the append target, like the
  *  Board's `remaining`. */
-export function plannedBoardRankForDrop(
+export function boardRankForDrop(
   tasksInGroup: TaskRecord[],
   targetTaskId: string | null,
   movingTaskId: string | null,
@@ -309,122 +332,94 @@ export function plannedBoardRankForDrop(
   return peers[peers.length - 1].sort_order + 1;
 }
 
-export type PlannedDropTarget =
+export type DateDropTarget =
   | { kind: 'card'; taskId: string }
   | { kind: 'group'; groupId: string }
-  /** The Planned column's own body. Only a non-PLANNED card joins Undated
-   *  here; a PLANNED card has no date write to make (the explicit Undated
-   *  group is its unschedule target). */
+  /** The column's own body, outside every group. */
   | { kind: 'column' };
 
-/** What one Planned-column drop should do. The caller performs the writes:
- *  `reorderDated` is the agenda `/move`, `moveToDate`/`unschedule` the agenda
- *  `/reschedule`, `joinDated` the single Board task `/move { status, date }`
- *  (ADR 0014 § One-call dated drops), and `joinUndated`/`reorderUndated` the
- *  Board task `/move` (joinUndated is the first of its two writes). */
-export type PlannedDropDecision =
+/** What one drop on a dated column should do; the caller performs the writes
+ *  (ADR 0014 and ADR 0017 § DnD matrix). */
+export type DateDropDecision =
   | { kind: 'none' }
   | {
       kind: 'reorderDated';
-      group: PlannedBoardGroup;
+      group: DateGroup;
       itemId: string;
       targetRank: number;
     }
   | {
       kind: 'moveToDate';
-      group: PlannedBoardGroup;
+      group: DateGroup;
       itemId: string;
       targetRank?: number;
     }
   | { kind: 'unschedule'; itemId: string }
   | { kind: 'reorderUndated'; taskId: string; targetRank: number }
-  | { kind: 'joinDated'; group: PlannedBoardGroup; targetRank?: number }
+  | { kind: 'joinDated'; group: DateGroup; targetRank?: number }
   | { kind: 'joinUndated'; targetRank: number }
-  /** A PLANNED card dropped on another status's card: status-only move. The
+  /** WAITING only: a status-only move, with no date and no rank. */
+  | { kind: 'joinDefault' }
+  /** The column's card dropped on another status's card: status-only move. The
    *  caller knows the destination status from the over target. */
-  | { kind: 'leavePlanned' };
+  | { kind: 'leaveColumn' };
 
-/** The `/move` body for a cross-column drop into a dated Planned group:
- *  `sort_order` is the day rank when one is named or needed, else omitted so
- *  the server appends. */
-export function plannedJoinMoveInput(
+/** The `/move` body for a cross-column drop into a dated group; an omitted
+ *  `sort_order` makes the server append. */
+export function datedJoinMoveInput(
+  status: DatedStatus,
   date: string,
   sortOrder?: number,
 ): MoveTaskInput {
   return sortOrder === undefined
-    ? { status: 'PLANNED', date }
-    : { status: 'PLANNED', date, sort_order: sortOrder };
+    ? { status, date }
+    : { status, date, sort_order: sortOrder };
 }
 
 /** The day rank a dated drag drop sends and paints, or undefined to omit
  *  `sort_order`: a hovered card's `targetRank` wins; a header/body drop takes
- *  the day's Planned max + 1 whatever the source row's date, or omits it when
- *  the day has no Planned rows. */
-export function plannedDayRankForDrop(
+ *  max + 1 over `peers` (the column's task ids) on that day. */
+export function dayRankForDrop(
   rows: readonly PlannedBoardRow[],
   date: string,
   targetRank: number | undefined,
+  peers: ReadonlySet<string>,
 ): number | undefined {
   if (targetRank !== undefined) return targetRank;
   let max: number | null = null;
   for (const row of rows) {
-    if (
-      row.undated ||
-      row.local_date !== date ||
-      row.agenda_sort_order === null
-    ) {
-      continue;
-    }
-    max =
-      max === null
-        ? row.agenda_sort_order
-        : Math.max(max, row.agenda_sort_order);
+    const rank = peers.has(row.task_id) ? rankOnDate(row, date) : null;
+    if (rank !== null) max = max === null ? rank : Math.max(max, rank);
   }
   return max === null ? undefined : max + 1;
 }
 
-export interface ResolvePlannedDropInput {
+export interface ResolveDateDropInput {
+  /** The column being dropped on. */
+  status: DatedStatus;
   activeTaskId: string;
   activeStatus: TaskStatus;
-  /** The active task's group, or null when it is not displayed (non-PLANNED,
-   *  filtered out, or unknown). */
-  activeGroup: PlannedBoardGroup | null;
-  over: PlannedDropTarget;
-  groups: PlannedBoardGroup[];
+  /** The active task's group in this column, or null when not displayed. */
+  activeGroup: DateGroup | null;
+  over: DateDropTarget;
+  groups: DateGroup[];
   rows: ReadonlyMap<string, PlannedBoardRow>;
   tasks: ReadonlyMap<string, TaskRecord>;
-  /** `YYYY-MM-DD` — the read's server-computed civil today. A dated target
-   *  before it is inert; an empty value only occurs before the read resolves. */
+  /** `YYYY-MM-DD`, the read's civil today; '' before the read resolves. */
   today: string;
 }
 
-/** True when a dated target is in the past. `YYYY-MM-DD` sorts
- *  chronologically, so the string compare is the civil compare. */
+/** `YYYY-MM-DD` compares chronologically as a string. */
 function isPastDate(date: string | null, today: string): boolean {
   return date !== null && today !== '' && date < today;
 }
 
-/** Resolves one drop on the date-grouped Planned column (ADR 0014 § DnD
- *  matrix), kept pure so the page only carries the decision out:
- *
- *  - PLANNED, same dated group card → `reorderDated`;
- *  - PLANNED, another dated group card → `moveToDate` at the hovered rank;
- *  - PLANNED, another dated group body → `moveToDate` appended;
- *  - PLANNED, Undated card/group → `unschedule` (or a same-group
- *    `reorderUndated`);
- *  - PLANNED, the column body → `none` (its tiny padding must never
- *    unschedule; the explicit Undated group is the visible target);
- *  - PLANNED, another status card → `leavePlanned`;
- *  - non-PLANNED, a dated card/group → `joinDated`;
- *  - non-PLANNED, Undated card/group/column body → `joinUndated`;
- *  - anything else → `none`.
- *
- *  A date group before `today` is readable but inert for DATE-CHANGING drops
- *  (every reschedule there would 400); a same-group reorder is an agenda
- *  `/move` and stays allowed even on a past day. Dropping on the active
- *  card/its own group body is a no-op. A rowless PLANNED task has no `item_id`,
- *  so date writes are refused rather than invented. */
-export function resolvePlannedDrop({
+/** Resolves one drop on a dated column. A past group refuses date-changing
+ *  drops (the API rejects the past) but allows a same-group reorder. Date
+ *  writes need the row's `item_id`; without one PLANNED refuses them and
+ *  WAITING sends a dated `/move`, which creates the row. */
+export function resolveDateDrop({
+  status,
   activeTaskId,
   activeStatus,
   activeGroup,
@@ -433,108 +428,85 @@ export function resolvePlannedDrop({
   rows,
   tasks,
   today,
-}: ResolvePlannedDropInput): PlannedDropDecision {
-  const activeIsPlanned = activeStatus === 'PLANNED';
-  const itemId = rows.get(activeTaskId)?.item_id ?? null;
+}: ResolveDateDropInput): DateDropDecision {
+  const inColumn = activeStatus === status;
+  const activeRow = rows.get(activeTaskId);
+  const itemId = activeRow?.item_id ?? null;
   const undatedGroup = groups.find((group) => group.undated) ?? null;
+  const missingRow = status === 'WAITING' && inColumn && itemId === null;
+  // A WAITING card can be shown on a day its row is not on (the fallback), so
+  // a drop inside that group is still a date write.
+  const isOwnDay = (group: DateGroup): boolean =>
+    activeGroup?.id === group.id &&
+    (status === 'PLANNED' ||
+      (!!activeRow &&
+        !activeRow.undated &&
+        activeRow.local_date === group.date));
+  // Hand-off must not be refused just because past groups sit on top.
+  const pastJoin: DateDropDecision =
+    status === 'WAITING' ? { kind: 'joinDefault' } : { kind: 'none' };
 
   if (over.kind === 'card') {
     const target = tasks.get(over.taskId);
     if (!target || target.id === activeTaskId) return { kind: 'none' };
-
-    if (!activeIsPlanned) {
-      const targetGroup = plannedGroupOfTask(groups, target.id);
-      if (!targetGroup) return { kind: 'none' };
-      if (targetGroup.undated) {
-        return {
-          kind: 'joinUndated',
-          targetRank: plannedBoardRankForDrop(
-            tasksOfGroup(targetGroup, tasks),
-            target.id,
-            activeTaskId,
-          ),
-        };
-      }
-      if (isPastDate(targetGroup.date, today)) return { kind: 'none' };
-      const targetRank = plannedAgendaRankForDrop(
-        targetGroup,
-        rows,
-        target.id,
-        activeTaskId,
-      );
-      return targetRank === undefined
-        ? { kind: 'joinDated', group: targetGroup }
-        : { kind: 'joinDated', group: targetGroup, targetRank };
-    }
-
-    // PLANNED active: another status's card leaves the column.
-    if (target.status !== 'PLANNED') return { kind: 'leavePlanned' };
-    const targetGroup = plannedGroupOfTask(groups, target.id);
+    if (inColumn && target.status !== status) return { kind: 'leaveColumn' };
+    const targetGroup = dateGroupOfTask(groups, target.id);
     if (!targetGroup) return { kind: 'none' };
 
     if (targetGroup.undated) {
-      if (activeGroup?.undated) {
-        return {
-          kind: 'reorderUndated',
-          taskId: activeTaskId,
-          targetRank: plannedBoardRankForDrop(
-            tasksOfGroup(targetGroup, tasks),
-            target.id,
-            activeTaskId,
-          ),
-        };
+      if (inColumn && !activeGroup?.undated) {
+        return itemId ? { kind: 'unschedule', itemId } : { kind: 'none' };
       }
-      return itemId ? { kind: 'unschedule', itemId } : { kind: 'none' };
-    }
-
-    // Same-group first: a reorder is the agenda `/move`, which has no date
-    // floor. A PLANNED card may therefore reorder inside its OWN past group;
-    // only a date-CHANGING drop into a past day is inert.
-    if (activeGroup?.id === targetGroup.id) {
-      if (!itemId) return { kind: 'none' };
-      const targetRank = plannedAgendaRankForDrop(
-        targetGroup,
-        rows,
+      const targetRank = boardRankForDrop(
+        tasksOfGroup(targetGroup, tasks),
         target.id,
         activeTaskId,
       );
-      return targetRank === undefined
-        ? { kind: 'none' }
-        : {
-            kind: 'reorderDated',
-            group: targetGroup,
-            itemId,
-            targetRank,
-          };
+      return inColumn
+        ? { kind: 'reorderUndated', taskId: activeTaskId, targetRank }
+        : { kind: 'joinUndated', targetRank };
     }
 
-    if (isPastDate(targetGroup.date, today)) return { kind: 'none' };
-    if (!itemId) return { kind: 'none' };
-    const targetRank = plannedAgendaRankForDrop(
+    const targetRank = agendaRankForDrop(
       targetGroup,
       rows,
       target.id,
       activeTaskId,
     );
-    return targetRank === undefined
-      ? { kind: 'moveToDate', group: targetGroup, itemId }
-      : { kind: 'moveToDate', group: targetGroup, itemId, targetRank };
+    const ranked = targetRank === undefined ? {} : { targetRank };
+
+    if (!inColumn || missingRow) {
+      if (isPastDate(targetGroup.date, today)) {
+        return missingRow ? { kind: 'none' } : pastJoin;
+      }
+      return { kind: 'joinDated', group: targetGroup, ...ranked };
+    }
+
+    if (isOwnDay(targetGroup)) {
+      return itemId && targetRank !== undefined
+        ? { kind: 'reorderDated', group: targetGroup, itemId, targetRank }
+        : { kind: 'none' };
+    }
+
+    if (isPastDate(targetGroup.date, today) || !itemId) return { kind: 'none' };
+    return { kind: 'moveToDate', group: targetGroup, itemId, ...ranked };
   }
 
   if (over.kind === 'group') {
-    if (plannedGroupKeyFromId(over.groupId) === null) return { kind: 'none' };
     const group = groups.find((entry) => entry.id === over.groupId);
     if (!group) return { kind: 'none' };
-    if (isPastDate(group.date, today)) return { kind: 'none' };
+    if (isPastDate(group.date, today)) {
+      return inColumn ? { kind: 'none' } : pastJoin;
+    }
 
     if (group.undated) {
-      if (activeIsPlanned) {
+      if (inColumn) {
         if (activeGroup?.undated) return { kind: 'none' };
         return itemId ? { kind: 'unschedule', itemId } : { kind: 'none' };
       }
       return {
         kind: 'joinUndated',
-        targetRank: plannedBoardRankForDrop(
+        targetRank: boardRankForDrop(
           tasksOfGroup(group, tasks),
           null,
           activeTaskId,
@@ -542,20 +514,18 @@ export function resolvePlannedDrop({
       };
     }
 
-    if (!activeIsPlanned) {
-      return { kind: 'joinDated', group };
-    }
-    if (activeGroup?.id === group.id) return { kind: 'none' };
+    if (!inColumn || missingRow) return { kind: 'joinDated', group };
+    if (isOwnDay(group)) return { kind: 'none' };
     return itemId ? { kind: 'moveToDate', group, itemId } : { kind: 'none' };
   }
 
-  // Column body. For a PLANNED card this is the tiny scroll padding around
-  // the groups, not a scheduling target: only the explicit Undated group
-  // unschedules. A non-PLANNED card joins the Undated warehouse as before.
-  if (activeIsPlanned) return { kind: 'none' };
+  // Column body: for the column's own card this is just scroll padding, so it
+  // must never change a date.
+  if (inColumn) return { kind: 'none' };
+  if (status === 'WAITING') return { kind: 'joinDefault' };
   return {
     kind: 'joinUndated',
-    targetRank: plannedBoardRankForDrop(
+    targetRank: boardRankForDrop(
       tasksOfGroup(undatedGroup, tasks),
       null,
       activeTaskId,
@@ -563,50 +533,93 @@ export function resolvePlannedDrop({
   };
 }
 
-/** Resolves an over id to a Planned surface target, or null outside the
- *  grouped Planned column. Callers gate this on `plannedReady`. */
-export function plannedTargetForOver(
+/** Resolves an over id to a target on the `status` column, or null outside it.
+ *  Callers gate this on the read being ready. */
+export function dateTargetForOver(
+  status: DatedStatus,
   overId: string,
-  groups: PlannedBoardGroup[],
-): PlannedDropTarget | null {
+  groups: DateGroup[],
+): DateDropTarget | null {
   if (overId.startsWith(COLUMN_ID_PREFIX)) {
-    return overId === `${COLUMN_ID_PREFIX}PLANNED` ? { kind: 'column' } : null;
+    return overId === `${COLUMN_ID_PREFIX}${status}`
+      ? { kind: 'column' }
+      : null;
   }
   if (groups.some((group) => group.id === overId)) {
     return { kind: 'group', groupId: overId };
   }
-  if (plannedGroupOfTask(groups, overId)) {
+  if (dateGroupOfTask(groups, overId)) {
     return { kind: 'card', taskId: overId };
   }
   return null;
 }
 
-export function plannedTargetGroup(
-  target: PlannedDropTarget,
-  groups: PlannedBoardGroup[],
-): PlannedBoardGroup | null {
+export function dateTargetGroup(
+  target: DateDropTarget,
+  groups: DateGroup[],
+): DateGroup | null {
   if (target.kind === 'column') {
     return groups.find((group) => group.undated) ?? null;
   }
   if (target.kind === 'group') {
     return groups.find((group) => group.id === target.groupId) ?? null;
   }
-  return plannedGroupOfTask(groups, target.taskId);
+  return dateGroupOfTask(groups, target.taskId);
 }
 
-export interface PlannedHoverPreview {
+export interface DatedDrop {
+  status: DatedStatus;
+  groups: DateGroup[];
+  over: DateDropTarget;
+  activeGroup: DateGroup | null;
+  decision: DateDropDecision;
+}
+
+/** The dated column `overId` targets (at most one can) and what dropping there
+ *  does, or null outside both. Shared by the drag preview and the drop. */
+export function resolveDatedDrop({
+  overId,
+  groupsByStatus,
+  ...input
+}: Pick<
+  ResolveDateDropInput,
+  'activeTaskId' | 'activeStatus' | 'rows' | 'tasks' | 'today'
+> & {
+  overId: string;
+  groupsByStatus: Record<DatedStatus, DateGroup[]>;
+}): DatedDrop | null {
+  for (const status of ['PLANNED', 'WAITING'] as const) {
+    const groups = groupsByStatus[status];
+    const over = dateTargetForOver(status, overId, groups);
+    if (!over) continue;
+    const activeGroup = dateGroupOfTask(groups, input.activeTaskId);
+    const decision = resolveDateDrop({
+      ...input,
+      status,
+      activeGroup,
+      over,
+      groups,
+    });
+    return { status, groups, over, activeGroup, decision };
+  }
+  return null;
+}
+
+export interface DateHoverPreview {
   groupId: string;
   index: number;
 }
 
 /** Maps a drop decision + hovered target to the dashed placeholder slot, or
  *  null when the preview should paint nothing. */
-export function plannedHoverForDecision(
-  decision: PlannedDropDecision,
-  over: PlannedDropTarget,
-  groups: PlannedBoardGroup[],
-): PlannedHoverPreview | null {
-  const group = plannedTargetGroup(over, groups);
+export function dateHoverForDecision(
+  decision: DateDropDecision,
+  over: DateDropTarget,
+  groups: DateGroup[],
+  rows: ReadonlyMap<string, PlannedBoardRow>,
+  activeTaskId: string,
+): DateHoverPreview | null {
+  const group = dateTargetGroup(over, groups);
   const cardIndex =
     group && over.kind === 'card' ? group.taskIds.indexOf(over.taskId) : -1;
   const hoverIndex = group
@@ -614,6 +627,15 @@ export function plannedHoverForDecision(
       ? cardIndex
       : group.taskIds.length
     : 0;
+  // Indexes the list without the dragged card. An unranked WAITING drop lands
+  // after the ranked cards, ahead of the unranked fallbacks.
+  const appendIndex = (dest: DateGroup): number =>
+    dest.status === 'WAITING'
+      ? dest.taskIds.filter(
+          (id) =>
+            id !== activeTaskId && rankOnDate(rows.get(id), dest.date) !== null,
+        ).length
+      : dest.taskIds.length;
 
   switch (decision.kind) {
     case 'reorderDated':
@@ -625,15 +647,16 @@ export function plannedHoverForDecision(
         ? { groupId: group.id, index: hoverIndex }
         : {
             groupId: decision.group.id,
-            index: decision.group.taskIds.length,
+            index: appendIndex(decision.group),
           };
     case 'joinUndated': {
       const undated = groups.find((entry) => entry.undated);
       return undated ? { groupId: undated.id, index: hoverIndex } : null;
     }
     case 'unschedule':
+    case 'joinDefault':
     case 'none':
-    case 'leavePlanned':
+    case 'leaveColumn':
       return null;
   }
 }
@@ -687,7 +710,8 @@ export function applyPlannedAgendaMove(
 
 /** Mirrors the Board's same-status reorder (`reorder_in_place`,
  *  packages/api-core/src/tasks.rs) over the WHOLE Planned column rank space:
- *  `tasks.sort_order` is shared by dated and undated rows.
+ *  `tasks.sort_order` is shared by dated and undated rows. The Board rank is
+ *  per status, so only rows in `peers` shift.
  *
  *  - `new < old`: peers with `new <= rank < old` shift +1;
  *  - `new > old`: peers with `old < rank <= new` shift −1;
@@ -699,6 +723,7 @@ export function applyPlannedBoardReorder(
   rows: PlannedBoardRow[],
   taskId: string,
   targetRank: number,
+  peers: ReadonlySet<string>,
 ): PlannedBoardRow[] {
   const moverIndex = rows.findIndex((row) => row.task_id === taskId);
   if (moverIndex === -1) return rows;
@@ -709,6 +734,7 @@ export function applyPlannedBoardReorder(
     if (index === moverIndex) {
       return { ...row, board_sort_order: targetRank };
     }
+    if (!peers.has(row.task_id)) return row;
     if (targetRank < old) {
       return row.board_sort_order >= targetRank && row.board_sort_order < old
         ? { ...row, board_sort_order: row.board_sort_order + 1 }
@@ -788,7 +814,7 @@ export function movePlannedRowToDate(
   return changed ? next : rows;
 }
 
-/** Optimistic mirror of `/move { status: 'PLANNED', date, sort_order? }` for a
+/** Optimistic mirror of `/move { status, date, sort_order? }` for a
  *  task arriving from another column: the task's row lands on `date` at
  *  `targetRank` (target-date peers ranked at/after it shift up one), or with
  *  no rank appends at `max + 1` (0 on an empty day). A row already on `date`
@@ -879,11 +905,12 @@ export function joinPlannedRowOnDate(
   return changed ? next : rows;
 }
 
-/** Optimistic task paint for a card arriving from another column onto a dated
- *  Planned group: the cross-column `/move` placement at `boardSortOrder`, with
+/** Optimistic task paint for a card arriving from another column onto a date
+ *  group: the cross-column `/move` placement at `boardSortOrder`, with
  *  its `agenda` repointed to `date` when the task has an agenda item. A task
  *  with no item id (`agenda` missing or `null`) keeps its `agenda` as is. */
-export function applyPlannedJoinTask(
+export function applyDatedJoinTask(
+  status: DatedStatus,
   tasks: TaskRecord[],
   taskId: string,
   date: string,
@@ -891,7 +918,7 @@ export function applyPlannedJoinTask(
 ): TaskRecord[] {
   const mover = tasks.find((task) => task.id === taskId);
   if (!mover) return tasks;
-  const moved = applyOptimisticMove(tasks, taskId, 'PLANNED', boardSortOrder);
+  const moved = applyOptimisticMove(tasks, taskId, status, boardSortOrder);
   const itemId = mover.agenda?.item_id;
   if (!itemId) return moved;
   return moved.map((task) =>
@@ -960,7 +987,24 @@ export function markPlannedRowUndated(
   return next;
 }
 
-/** Drops a task's row (a status-only move out of Planned). Missing ids return
+/** A card arriving in Undated: its row, if any, parks there at the new Board
+ *  rank. */
+export function parkPlannedRow(
+  rows: PlannedBoardRow[],
+  taskId: string,
+  boardSortOrder: number,
+): PlannedBoardRow[] {
+  const row = findPlannedRow(rows, taskId);
+  if (!row) return rows;
+  return upsertPlannedRow(rows, {
+    ...row,
+    undated: true,
+    agenda_sort_order: null,
+    board_sort_order: boardSortOrder,
+  });
+}
+
+/** Drops a task's row. Missing ids return
  *  the input unchanged. */
 export function removePlannedTask(
   rows: PlannedBoardRow[],

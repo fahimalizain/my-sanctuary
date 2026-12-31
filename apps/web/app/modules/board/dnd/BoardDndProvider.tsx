@@ -3,6 +3,7 @@ import {
   DragOverlay,
   MouseSensor,
   TouchSensor,
+  defaultDropAnimationSideEffects,
   useSensor,
   useSensors,
 } from '@dnd-kit/core';
@@ -10,6 +11,7 @@ import type {
   DragEndEvent,
   DragOverEvent,
   DragStartEvent,
+  DropAnimation,
 } from '@dnd-kit/core';
 import { useMemo, type ReactNode, type RefObject } from 'react';
 import type { TaskRecord } from '@/app/types';
@@ -21,6 +23,15 @@ import {
   createBoardCollisionDetection,
 } from '../board-dnd';
 import { DragOverlayCard } from './DragOverlayCard';
+
+const DROP_ANIMATION: DropAnimation = {
+  duration: 180,
+  easing: 'cubic-bezier(0.2, 0, 0, 1)',
+  sideEffects: defaultDropAnimationSideEffects({
+    styles: { active: { opacity: '0' } },
+    className: { dragOverlay: '[&>*]:shadow-none' },
+  }),
+};
 
 export function BoardDndProvider({
   scrollerRef,
@@ -80,7 +91,10 @@ export function BoardDndProvider({
       onDragCancel={onDragCancel}
     >
       {children}
-      <DragOverlay style={{ pointerEvents: 'none' }}>
+      <DragOverlay
+        dropAnimation={DROP_ANIMATION}
+        style={{ pointerEvents: 'none' }}
+      >
         {activeTask && <DragOverlayCard task={activeTask} />}
       </DragOverlay>
     </DndContext>

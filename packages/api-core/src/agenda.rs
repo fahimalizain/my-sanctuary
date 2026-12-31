@@ -11766,10 +11766,10 @@ mod tests {
     }
 
     // ──────────────────────────────────────────
-    // GET /api/board/planned — date-grouped Planned column read
+    // GET /api/board/planned — date-grouped Board column read
     // ──────────────────────────────────────────
 
-    /// The new read reuses the agenda fakes: a PLANNED task in `tasks` plus
+    /// The new read reuses the agenda fakes: a task in `tasks` plus
     /// (optionally) its single `kind = task` agenda row.
     fn planned_board(
         repos: &Repos,
@@ -11945,20 +11945,18 @@ mod tests {
     }
 
     #[test]
-    fn planned_board_excludes_non_planned_tasks() {
+    fn planned_board_includes_only_planned_and_waiting_tasks() {
         let repos = repos();
         for (id, status) in [
             ("t-open", TASK_STATUS_OPEN),
             ("t-running", TASK_STATUS_IN_PROGRESS),
-            ("t-waiting", TASK_STATUS_WAITING),
             ("t-done", TASK_STATUS_COMPLETED),
             ("t-discarded", TASK_STATUS_DISCARDED),
         ] {
             let mut task = task_row(id, "u-1", "Other | Work", status);
             task.sort_order = 0;
             repos.tasks.push(task);
-            // A dating row must not smuggle a non-PLANNED task onto the
-            // Planned column.
+            // A dating row must not smuggle another status into the read.
             agenda_row(&repos, &format!("ai-{id}"), "u-1", "2026-08-24", AGENDA_KIND_TASK, id, 0);
         }
         // A soft-deleted PLANNED task is not living: neither it nor its row
@@ -11976,6 +11974,9 @@ mod tests {
             0,
         );
         planned_task(&repos, "t-planned", "u-1", 5);
+        repos
+            .tasks
+            .push(task_row("t-waiting", "u-1", "Agent | Work", TASK_STATUS_WAITING));
 
         let board = planned_board(&repos, "u-1").expect("planned board");
 
@@ -11985,9 +11986,58 @@ mod tests {
                 .iter()
                 .map(|row| row.task_id.as_str())
                 .collect::<Vec<_>>(),
-            ["t-planned"]
+            ["t-waiting", "t-planned"]
         );
-        assert!(board.rows[0].undated);
+        assert!(board.rows.iter().all(|row| row.undated));
+    }
+
+    #[test]
+    fn planned_board_waiting_and_planned_rows_interleave_by_agenda_rank() {
+        let repos = repos();
+        planned_task(&repos, "t-first", "u-1", 0);
+        planned_task(&repos, "t-last", "u-1", 1);
+        repos
+            .tasks
+            .push(task_row("t-waiting", "u-1", "Agent | Work", TASK_STATUS_WAITING));
+        agenda_row(&repos, "ai-last", "u-1", "2026-08-24", AGENDA_KIND_TASK, "t-last", 2);
+        agenda_row(&repos, "ai-waiting", "u-1", "2026-08-24", AGENDA_KIND_TASK, "t-waiting", 1);
+        agenda_row(&repos, "ai-first", "u-1", "2026-08-24", AGENDA_KIND_TASK, "t-first", 0);
+
+        let board = planned_board(&repos, "u-1").expect("planned board");
+
+        assert_eq!(
+            board
+                .rows
+                .iter()
+                .map(|row| row.task_id.as_str())
+                .collect::<Vec<_>>(),
+            ["t-first", "t-waiting", "t-last"]
+        );
+        assert!(board.rows.iter().all(|row| !row.undated));
+    }
+
+    #[test]
+    fn planned_board_rowless_and_horizon_waiting_tasks_are_undated() {
+        let repos = repos();
+        for (id, rank) in [("t-rowless", 0), ("t-horizon", 1), ("t-backlog", 2)] {
+            let mut task = task_row(id, "u-1", "Agent | Work", TASK_STATUS_WAITING);
+            task.sort_order = rank;
+            repos.tasks.push(task);
+        }
+        agenda_row(&repos, "ai-horizon", "u-1", "2036-08-23", AGENDA_KIND_TASK, "t-horizon", 0);
+        agenda_row(&repos, "ai-backlog", "u-1", "2076-08-23", AGENDA_KIND_TASK, "t-backlog", 0);
+
+        let board = planned_board(&repos, "u-1").expect("planned board");
+
+        assert_eq!(
+            board
+                .rows
+                .iter()
+                .map(|row| row.task_id.as_str())
+                .collect::<Vec<_>>(),
+            ["t-rowless", "t-horizon", "t-backlog"]
+        );
+        assert!(board.rows.iter().all(|row| row.undated));
     }
 
     #[test]

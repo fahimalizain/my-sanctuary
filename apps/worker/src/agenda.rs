@@ -264,7 +264,8 @@ pub async fn get_agenda(
 /// "rows":[{"task_id":…,"item_id":…,"local_date":…,"agenda_sort_order":…,
 /// "board_sort_order":…,"undated":…}]}`.
 ///
-/// One row per living `PLANNED` task of the authenticated user. The task's
+/// One row per living `PLANNED` or `WAITING` task of the authenticated user.
+/// The task's
 /// single `agenda_items` row (kind `task`, any date) supplies
 /// `item_id`/`local_date`/`agenda_sort_order`; a rowless task paints all three
 /// `null`. `undated` is server-computed (ADR 0013): rowless, or the row sits

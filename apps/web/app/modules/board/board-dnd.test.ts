@@ -35,12 +35,12 @@ import {
   applyPlannedAgendaMove,
   applyPlannedBoardReorder,
   movePlannedRowToDate,
-  planPlannedGroupSlots,
-  plannedGroupId,
-  plannedHoverForDecision,
-  plannedTargetForOver,
-} from './planned-board';
-import type { PlannedBoardGroup } from './planned-board';
+  planDateGroupSlots,
+  dateGroupId,
+  dateHoverForDecision,
+  dateTargetForOver,
+} from './dated-column';
+import type { DateGroup } from './dated-column';
 
 /** Full 6-key board — tests pass only the columns they care about. */
 function board(
@@ -131,23 +131,23 @@ test('pickPointerHit: a column wins over an unknown-type hit', () => {
   );
 });
 
-test('pickPointerHit: a planned-group body beats its parent column (append to the day)', () => {
+test('pickPointerHit: a date-group body beats its parent column (append to the day)', () => {
   assert.equal(
     pickPointerHit([
-      { id: 'planned-group:2026-11-21', type: 'planned-group' },
+      { id: 'planned-group:2026-11-21', type: 'date-group' },
       { id: 'column:PLANNED', type: 'column' },
     ]),
     'planned-group:2026-11-21',
   );
 });
 
-test('pickPointerHit: a planned-group header/gap wins even when listed after the column', () => {
+test('pickPointerHit: a date-group header/gap wins even when listed after the column', () => {
   // The group section (header + padding + body) is one droppable; the column
   // hit never wins over it, regardless of array order.
   assert.equal(
     pickPointerHit([
       { id: 'column:PLANNED', type: 'column' },
-      { id: 'planned-group:2026-11-21', type: 'planned-group' },
+      { id: 'planned-group:2026-11-21', type: 'date-group' },
     ]),
     'planned-group:2026-11-21',
   );
@@ -157,7 +157,7 @@ test('pickPointerHit: a card beats its planned group and the column', () => {
   assert.equal(
     pickPointerHit([
       { id: 'task-1', type: 'task' },
-      { id: 'planned-group:2026-11-21', type: 'planned-group' },
+      { id: 'planned-group:2026-11-21', type: 'date-group' },
       { id: 'column:PLANNED', type: 'column' },
     ]),
     'task-1',
@@ -168,17 +168,17 @@ test('pickPointerHit: a planned group wins over an unknown-type hit', () => {
   assert.equal(
     pickPointerHit([
       { id: 'unknown' },
-      { id: 'planned-group:undated', type: 'planned-group' },
+      { id: 'planned-group:undated', type: 'date-group' },
     ]),
     'planned-group:undated',
   );
 });
 
-test('pickPointerHit: two planned-group hits resolve to the first (nearest)', () => {
+test('pickPointerHit: two date-group hits resolve to the first (nearest)', () => {
   assert.equal(
     pickPointerHit([
-      { id: 'planned-group:2026-11-21', type: 'planned-group' },
-      { id: 'planned-group:2026-11-22', type: 'planned-group' },
+      { id: 'planned-group:2026-11-21', type: 'date-group' },
+      { id: 'planned-group:2026-11-22', type: 'date-group' },
     ]),
     'planned-group:2026-11-21',
   );
@@ -509,8 +509,9 @@ test('previewBoardItems: crossing two flat columns does not flip-flop the source
 });
 
 test('resolveBoardDragPreview: planned self target stays out of the grouped placeholder', () => {
-  const plannedGroup: PlannedBoardGroup = {
-    id: plannedGroupId('2026-11-21'),
+  const plannedGroup: DateGroup = {
+    id: dateGroupId('PLANNED', '2026-11-21'),
+    status: 'PLANNED',
     key: '2026-11-21',
     date: '2026-11-21',
     undated: false,
@@ -521,16 +522,75 @@ test('resolveBoardDragPreview: planned self target stays out of the grouped plac
     activeTask: { id: 'p-1', status: 'PLANNED' } as TaskRecord,
     hoverTarget: 'p-1',
     itemsByColumn: board({ PLANNED: ['p-1'] }),
-    plannedGroups: [plannedGroup],
+    dateGroups: { PLANNED: [plannedGroup], WAITING: [] },
     plannedRowsByTask: new Map(),
     taskById: new Map(),
-    plannedToday: '2026-11-21',
-    plannedReady: true,
+    today: '2026-11-21',
+    datesReady: true,
   };
   const preview = resolveBoardDragPreview(input);
-  assert.equal(preview.isPlannedTarget, false);
-  assert.equal(preview.plannedPreview, null);
+  assert.equal(preview.isDatedTarget, false);
+  assert.equal(preview.datePreview, null);
   assert.equal(preview.previewItems.PLANNED.includes('p-1'), true);
+});
+
+test('resolveBoardDragPreview: each kind of Waiting target', () => {
+  const waitingGroup = (date: string, taskIds: string[]): DateGroup => ({
+    id: dateGroupId('WAITING', date),
+    status: 'WAITING',
+    key: date,
+    date,
+    undated: false,
+    taskIds,
+  });
+  const past = waitingGroup('2026-11-19', ['w-past']);
+  const today = waitingGroup('2026-11-21', ['w-1']);
+  const active = { id: 'o-1', status: 'OPEN' } as TaskRecord;
+  const tasks = [
+    active,
+    { id: 'w-past', status: 'WAITING' } as TaskRecord,
+    { id: 'w-1', status: 'WAITING' } as TaskRecord,
+  ];
+  const items = board({ OPEN: ['o-1'], WAITING: ['w-past', 'w-1'] });
+  const at = (hoverTarget: string) =>
+    resolveBoardDragPreview({
+      activeId: 'o-1',
+      activeTask: active,
+      hoverTarget,
+      itemsByColumn: items,
+      dateGroups: { PLANNED: [], WAITING: [past, today] },
+      plannedRowsByTask: new Map([
+        [
+          'w-1',
+          {
+            task_id: 'w-1',
+            item_id: 'item-w-1',
+            local_date: '2026-11-21',
+            agenda_sort_order: 0,
+            board_sort_order: 0,
+            undated: false,
+          },
+        ],
+      ]),
+      taskById: new Map(tasks.map((entry) => [entry.id, entry])),
+      today: '2026-11-21',
+      datesReady: true,
+    });
+
+  const cases = [
+    ['w-1', { groupId: today.id, index: 0 }],
+    [today.id, { groupId: today.id, index: 1 }],
+    ['w-past', null],
+    [past.id, null],
+    ['column:WAITING', null],
+  ] as const;
+  for (const [target, expected] of cases) {
+    const preview = at(target);
+    assert.equal(preview.isDatedTarget, true, target);
+    assert.deepEqual(preview.datePreview, expected, target);
+    assert.deepEqual(preview.previewItems.OPEN, [], target);
+    assert.deepEqual(preview.previewItems.WAITING, ['w-past', 'w-1'], target);
+  }
 });
 
 test('resolveFlatDropTarget: cross-column card drop lands after hovered card as dnd-kit renders', () => {
@@ -1156,7 +1216,12 @@ test('restorePlannedRowPatches: restores sibling board ranks after failed undate
     plannedRowFixture('b', { undated: true, board_sort_order: 1 }),
     plannedRowFixture('c', { undated: true, board_sort_order: 2 }),
   ];
-  const painted = applyPlannedBoardReorder(before, 'a', 2);
+  const painted = applyPlannedBoardReorder(
+    before,
+    'a',
+    2,
+    new Set(before.map((row) => row.task_id)),
+  );
   const patches = capturePlannedRowPatches(before, painted);
   const restored = restorePlannedRowPatches(painted, patches);
   assert.deepEqual(
@@ -1205,9 +1270,10 @@ test('snapshotTask: captures the movers previous status, rank and agenda', () =>
 
 // ── B2: Planned group slots keep source height and match placeholder ─────
 
-function plannedGroupFixture(taskIds: string[]): PlannedBoardGroup {
+function plannedGroupFixture(taskIds: string[]): DateGroup {
   return {
-    id: plannedGroupId('2026-11-21'),
+    id: dateGroupId('PLANNED', '2026-11-21'),
+    status: 'PLANNED',
     key: '2026-11-21',
     date: '2026-11-21',
     undated: false,
@@ -1215,9 +1281,9 @@ function plannedGroupFixture(taskIds: string[]): PlannedBoardGroup {
   };
 }
 
-test('planPlannedGroupSlots: lifting keeps a ghost in the source slot', () => {
+test('planDateGroupSlots: lifting keeps a ghost in the source slot', () => {
   const group = plannedGroupFixture(['a', 'b', 'c']);
-  const slots = planPlannedGroupSlots({
+  const slots = planDateGroupSlots({
     group,
     draggingTaskId: 'a',
     previewIndex: null,
@@ -1229,9 +1295,9 @@ test('planPlannedGroupSlots: lifting keeps a ghost in the source slot', () => {
   ]);
 });
 
-test('planPlannedGroupSlots: same-group preview replaces the ghost with one placeholder', () => {
+test('planDateGroupSlots: same-group preview replaces the ghost with one placeholder', () => {
   const group = plannedGroupFixture(['a', 'b', 'c']);
-  const slots = planPlannedGroupSlots({
+  const slots = planDateGroupSlots({
     group,
     draggingTaskId: 'a',
     previewIndex: 2,
@@ -1244,9 +1310,9 @@ test('planPlannedGroupSlots: same-group preview replaces the ghost with one plac
   assert.equal(slots.length, 3);
 });
 
-test('planPlannedGroupSlots: source keeps its ghost when preview is in another group', () => {
+test('planDateGroupSlots: source keeps its ghost when preview is in another group', () => {
   const group = plannedGroupFixture(['a', 'b', 'c']);
-  const slots = planPlannedGroupSlots({
+  const slots = planDateGroupSlots({
     group,
     draggingTaskId: 'a',
     previewIndex: null,
@@ -1258,9 +1324,9 @@ test('planPlannedGroupSlots: source keeps its ghost when preview is in another g
   ]);
 });
 
-test('planPlannedGroupSlots: target group inserts a placeholder at the hovered slot', () => {
+test('planDateGroupSlots: target group inserts a placeholder at the hovered slot', () => {
   const group = plannedGroupFixture(['b', 'c']);
-  const slots = planPlannedGroupSlots({
+  const slots = planDateGroupSlots({
     group,
     draggingTaskId: 'a',
     previewIndex: 1,
@@ -1274,37 +1340,40 @@ test('planPlannedGroupSlots: target group inserts a placeholder at the hovered s
 
 // ── Planned target helpers ───────────────────────────────────────────────
 
-test('plannedTargetForOver: identifies column, group and card targets', () => {
+test('dateTargetForOver: identifies column, group and card targets', () => {
   const group = plannedGroupFixture(['a']);
   const groups = [group];
-  assert.deepEqual(plannedTargetForOver('column:PLANNED', groups), {
+  assert.deepEqual(dateTargetForOver('PLANNED', 'column:PLANNED', groups), {
     kind: 'column',
   });
-  assert.deepEqual(plannedTargetForOver(group.id, groups), {
+  assert.deepEqual(dateTargetForOver('PLANNED', group.id, groups), {
     kind: 'group',
     groupId: group.id,
   });
-  assert.deepEqual(plannedTargetForOver('a', groups), {
+  assert.deepEqual(dateTargetForOver('PLANNED', 'a', groups), {
     kind: 'card',
     taskId: 'a',
   });
-  assert.equal(plannedTargetForOver('column:OPEN', groups), null);
-  assert.equal(plannedTargetForOver('ghost', groups), null);
+  assert.equal(dateTargetForOver('PLANNED', 'column:OPEN', groups), null);
+  assert.equal(dateTargetForOver('PLANNED', 'ghost', groups), null);
 });
 
-test('plannedHoverForDecision: joinUndated on the column body targets the end of Undated', () => {
-  const undated: PlannedBoardGroup = {
-    id: plannedGroupId('undated'),
+test('dateHoverForDecision: joinUndated on the column body targets the end of Undated', () => {
+  const undated: DateGroup = {
+    id: dateGroupId('PLANNED', 'undated'),
+    status: 'PLANNED',
     key: 'undated',
     date: null,
     undated: true,
     taskIds: ['u-1'],
   };
   const groups = [undated];
-  const hover = plannedHoverForDecision(
+  const hover = dateHoverForDecision(
     { kind: 'joinUndated', targetRank: 0 },
     { kind: 'column' },
     groups,
+    new Map(),
+    'mover',
   );
   assert.deepEqual(hover, { groupId: undated.id, index: 1 });
 });
