@@ -192,7 +192,11 @@ function setup({
         task: {
           ...current,
           status: input.status,
-          sort_order: input.sort_order ?? current.sort_order,
+          sort_order:
+            input.date &&
+            tasks.find((entry) => entry.id === id)?.status === input.status
+              ? current.sort_order
+              : (input.sort_order ?? current.sort_order),
           agenda: input.date
             ? { item_id: itemId, local_date: input.date, undated: false }
             : agendaAfterMove !== undefined
@@ -542,6 +546,62 @@ test('joinDated to WAITING failure removes the row it added', async () => {
   );
   assert.deepEqual(harness.readRows(), [onDate('other', 0)]);
   assert.deepEqual(harness.readTasks(), tasks);
+});
+
+function rowlessWaiting() {
+  return {
+    tasks: [
+      task({ id: 'w', status: 'WAITING', sort_order: 1 }),
+      task({
+        id: 'r',
+        status: 'WAITING',
+        sort_order: 4,
+        agenda: agendaOn('r', OTHER_DATE),
+      }),
+    ],
+    rows: [onDate('w', 2)],
+  };
+}
+
+test('joinDated within WAITING paints synchronously and keeps every Board rank', async () => {
+  const harness = setup(rowlessWaiting());
+
+  const done = harness.planned.joinDated('r', waitingGroup(['w', 'r']));
+
+  assert.deepEqual(placement(harness, 'r'), {
+    status: 'WAITING',
+    date: DATE,
+    rank: 3,
+  });
+  assert.equal(
+    harness.readRows().find((entry) => entry.task_id === 'r')?.board_sort_order,
+    4,
+  );
+  await done;
+  assert.deepEqual(harness.calls.move[0].input, {
+    status: 'WAITING',
+    date: DATE,
+    sort_order: 3,
+  });
+  assert.deepEqual(placement(harness, 'r'), {
+    status: 'WAITING',
+    date: DATE,
+    rank: 3,
+  });
+  assert.deepEqual(
+    harness.readTasks().map((entry) => entry.sort_order),
+    [1, 4],
+  );
+});
+
+test('joinDated within WAITING failure removes the row and restores the agenda', async () => {
+  const source = rowlessWaiting();
+  const harness = setup({ ...source, moveError: 'no' });
+
+  await harness.planned.joinDated('r', waitingGroup(['w', 'r']), 2);
+
+  assert.deepEqual(harness.readRows(), source.rows);
+  assert.deepEqual(harness.readTasks(), source.tasks);
 });
 
 test('moveToDateForDrop in WAITING ranks after that column only', async () => {

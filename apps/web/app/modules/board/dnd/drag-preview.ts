@@ -63,7 +63,13 @@ export function resolveBoardDragPreview({
       isDatedTarget,
     ),
     datePreview: drop
-      ? dateHoverForDecision(drop.decision, drop.over, drop.groups)
+      ? dateHoverForDecision(
+          drop.decision,
+          drop.over,
+          drop.groups,
+          plannedRowsByTask,
+          activeTask!.id,
+        )
       : null,
     isDatedTarget,
   };

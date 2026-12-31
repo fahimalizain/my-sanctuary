@@ -1791,6 +1791,7 @@ function waitingFixture() {
     groupId: group(key).id,
   });
   const card = (taskId: string): DateDropTarget => ({ kind: 'card', taskId });
+  const rowsByTask = plannedRowsByTaskId(rows);
   const resolve = (
     activeTaskId: string,
     over: DateDropTarget,
@@ -1803,11 +1804,11 @@ function waitingFixture() {
       activeGroup: dateGroupOfTask(groups, activeTaskId),
       over,
       groups,
-      rows: plannedRowsByTaskId(rows),
+      rows: rowsByTask,
       tasks: taskMap(tasks),
       today: TODAY,
     });
-  return { groups, group, header, card, resolve };
+  return { groups, group, header, card, resolve, rowsByTask };
 }
 
 test('resolveDateDrop WAITING: same group card reorders, its own past group included', () => {
@@ -1841,9 +1842,33 @@ test('resolveDateDrop WAITING: a fallback card dropped inside Today is a date wr
   assert.deepEqual(resolve('undated', card('a')), { ...move, targetRank: 0 });
   assert.deepEqual(resolve('undated', card('rowless')), move);
   assert.deepEqual(resolve('undated', header(TODAY)), move);
-  // No row, so no item id to write.
-  assert.deepEqual(resolve('rowless', card('a')), { kind: 'none' });
-  assert.deepEqual(resolve('rowless', header(TODAY)), { kind: 'none' });
+});
+
+test('resolveDateDrop WAITING: a card with no row item id joins today or later', () => {
+  const { group, card, header, resolve } = waitingFixture();
+  const join = { kind: 'joinDated', group: group(TODAY) };
+
+  assert.deepEqual(resolve('rowless', card('a')), { ...join, targetRank: 0 });
+  assert.deepEqual(resolve('rowless', card('undated')), join);
+  assert.deepEqual(resolve('rowless', header(TODAY)), join);
+  assert.deepEqual(resolve('noitem', header(TODAY)), join);
+  assert.deepEqual(resolve('noitem', header('2026-11-22')), {
+    kind: 'joinDated',
+    group: group('2026-11-22'),
+  });
+  assert.deepEqual(resolve('rowless', card('x')), {
+    kind: 'joinDated',
+    group: group('2026-11-21'),
+    targetRank: 4,
+  });
+  for (const over of [
+    card('rowless'),
+    card('past'),
+    header('2026-11-19'),
+    { kind: 'column' } as const,
+  ]) {
+    assert.deepEqual(resolve('rowless', over), { kind: 'none' });
+  }
 });
 
 test('resolveDateDrop WAITING: other groups move today or later, never into the past', () => {
@@ -1864,7 +1889,6 @@ test('resolveDateDrop WAITING: other groups move today or later, never into the 
   assert.deepEqual(resolve('past', card('older')), { kind: 'none' });
   assert.deepEqual(resolve('a', header('2026-11-19')), { kind: 'none' });
   assert.deepEqual(resolve('a', { kind: 'column' }), { kind: 'none' });
-  assert.deepEqual(resolve('noitem', header(TODAY)), { kind: 'none' });
 });
 
 test('resolveDateDrop WAITING: an arriving card joins a date, or hands off with no date', () => {
@@ -1904,18 +1928,46 @@ test('resolveDateDrop: a card of another status means leaving the column', () =>
 });
 
 test('dateHoverForDecision WAITING: previews only the drops that write a position', () => {
-  const { groups, group, card, header, resolve } = waitingFixture();
+  const { groups, group, card, header, resolve, rowsByTask } = waitingFixture();
   const hover = (id: string, over: DateDropTarget, status?: TaskStatus) =>
-    dateHoverForDecision(resolve(id, over, status), over, groups);
+    dateHoverForDecision(
+      resolve(id, over, status),
+      over,
+      groups,
+      rowsByTask,
+      id,
+    );
 
   assert.deepEqual(hover('a', card('b')), {
     groupId: group(TODAY).id,
     index: 1,
   });
-  assert.deepEqual(hover('undated', header(TODAY)), {
+  // Ahead of the unranked `rowless` and `undated`.
+  for (const id of ['undated', 'rowless', 'past']) {
+    assert.deepEqual(hover(id, header(TODAY)), {
+      groupId: group(TODAY).id,
+      index: 2,
+    });
+  }
+  assert.deepEqual(hover('open', header(TODAY), 'OPEN'), {
     groupId: group(TODAY).id,
-    index: group(TODAY).taskIds.length,
+    index: 2,
   });
+  assert.deepEqual(hover('past', card('rowless')), {
+    groupId: group(TODAY).id,
+    index: 2,
+  });
+  // A dragged ranked card above the slot does not shift it.
+  assert.deepEqual(
+    dateHoverForDecision(
+      { kind: 'joinDated', group: group(TODAY) },
+      header(TODAY),
+      groups,
+      rowsByTask,
+      'a',
+    ),
+    { groupId: group(TODAY).id, index: 1 },
+  );
   assert.deepEqual(hover('open', card('x'), 'OPEN'), {
     groupId: group('2026-11-21').id,
     index: 0,

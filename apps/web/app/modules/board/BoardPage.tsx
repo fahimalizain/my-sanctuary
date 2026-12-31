@@ -591,7 +591,8 @@ export function BoardPage() {
         const targetGroup = dateTargetGroup(dated.over, dated.groups);
         const rowless =
           targetGroup?.date != null &&
-          activeTask.status === dated.status &&
+          dated.status === 'PLANNED' &&
+          activeTask.status === 'PLANNED' &&
           plannedRowsByTask.get(activeId)?.item_id == null;
         if (rowless) {
           setActionError(

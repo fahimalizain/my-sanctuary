@@ -48,16 +48,17 @@ tasks. The row shape, ordering, and `undated` rule are unchanged (ADR 0014).
 
 ### DnD matrix
 
-| From           | Drop target                    | Write                                                               |
-| -------------- | ------------------------------ | ------------------------------------------------------------------- |
-| Waiting group  | card in the same group         | `POST /api/agenda/items/:id/move { sort_order }`                    |
-| Waiting group  | today/future group             | `POST /api/agenda/items/:id/reschedule { date, sort_order? }`       |
-| Waiting group  | another past group             | refused, as in Planned                                              |
-| Waiting group  | column body                    | none                                                                |
-| another column | today/future group             | `POST /api/tasks/:id/move { status: 'WAITING', date, sort_order? }` |
-| another column | past group, or the column body | `POST /api/tasks/:id/move { status: 'WAITING' }`                    |
-| Waiting group  | Planned group or column body   | ADR 0014 § DnD matrix, unchanged                                    |
-| Waiting group  | any other column               | `POST /api/tasks/:id/move { status, sort_order }`; no date write    |
+| From                    | Drop target                              | Write                                                               |
+| ----------------------- | ---------------------------------------- | ------------------------------------------------------------------- |
+| Waiting group           | card in the same group                   | `POST /api/agenda/items/:id/move { sort_order }`                    |
+| Waiting group           | today/future group                       | `POST /api/agenda/items/:id/reschedule { date, sort_order? }`       |
+| Waiting group           | another past group                       | refused, as in Planned                                              |
+| Waiting group           | column body                              | none                                                                |
+| Waiting, no row item id | any today/future group, its own included | `POST /api/tasks/:id/move { status: 'WAITING', date, sort_order? }` |
+| another column          | today/future group                       | `POST /api/tasks/:id/move { status: 'WAITING', date, sort_order? }` |
+| another column          | past group, or the column body           | `POST /api/tasks/:id/move { status: 'WAITING' }`                    |
+| Waiting group           | Planned group or column body             | ADR 0014 § DnD matrix, unchanged                                    |
+| Waiting group           | any other column                         | `POST /api/tasks/:id/move { status, sort_order }`; no date write    |
 
 - The past-group row differs from Planned on purpose. Hand-off is the
   column's most common drop and past groups sit at the top, so refusing it

@@ -266,7 +266,11 @@ export function useDatedMoves({
     let rowPatches: PlannedRowPatch[] = [];
     let taskPatches: TaskPatch[] = [];
     if (active && beforeRows) {
-      const boardRank = defaultMoveRank(active.status, status, tasks, taskId);
+      // A same-status `/move` with a date does not re-rank the Board.
+      const boardRank =
+        active.status === status
+          ? active.sort_order
+          : defaultMoveRank(active.status, status, tasks, taskId);
       addedRow = !beforeRows.some((row) => row.task_id === taskId);
       taskPatches = core.applyTaskUpdate((prev) =>
         applyDatedJoinTask(status, prev, taskId, date, boardRank),
@@ -306,6 +310,14 @@ export function useDatedMoves({
       rollback(rowPatches, taskPatches);
       if (addedRow) {
         core.patchPlannedRows((rows) => removePlannedTask(rows, taskId));
+        // Without a row the card groups by `agenda`, which rollback skips.
+        if (active?.status === status) {
+          setTasks((prev) =>
+            prev.map((task) =>
+              task.id === taskId ? { ...task, agenda: active.agenda } : task,
+            ),
+          );
+        }
       }
       core.setActionError(core.moveErrorMessage(err));
       core.reconcileAfterSkipped({ tasks: true, planned: true });

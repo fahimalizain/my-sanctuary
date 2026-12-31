@@ -416,7 +416,8 @@ function isPastDate(date: string | null, today: string): boolean {
 
 /** Resolves one drop on a dated column. A past group refuses date-changing
  *  drops (the API rejects the past) but allows a same-group reorder. Date
- *  writes need the row's `item_id` and are refused without one. */
+ *  writes need the row's `item_id`; without one PLANNED refuses them and
+ *  WAITING sends a dated `/move`, which creates the row. */
 export function resolveDateDrop({
   status,
   activeTaskId,
@@ -432,6 +433,7 @@ export function resolveDateDrop({
   const activeRow = rows.get(activeTaskId);
   const itemId = activeRow?.item_id ?? null;
   const undatedGroup = groups.find((group) => group.undated) ?? null;
+  const missingRow = status === 'WAITING' && inColumn && itemId === null;
   // A WAITING card can be shown on a day its row is not on (the fallback), so
   // a drop inside that group is still a date write.
   const isOwnDay = (group: DateGroup): boolean =>
@@ -473,8 +475,10 @@ export function resolveDateDrop({
     );
     const ranked = targetRank === undefined ? {} : { targetRank };
 
-    if (!inColumn) {
-      if (isPastDate(targetGroup.date, today)) return pastJoin;
+    if (!inColumn || missingRow) {
+      if (isPastDate(targetGroup.date, today)) {
+        return missingRow ? { kind: 'none' } : pastJoin;
+      }
       return { kind: 'joinDated', group: targetGroup, ...ranked };
     }
 
@@ -510,7 +514,7 @@ export function resolveDateDrop({
       };
     }
 
-    if (!inColumn) return { kind: 'joinDated', group };
+    if (!inColumn || missingRow) return { kind: 'joinDated', group };
     if (isOwnDay(group)) return { kind: 'none' };
     return itemId ? { kind: 'moveToDate', group, itemId } : { kind: 'none' };
   }
@@ -612,6 +616,8 @@ export function dateHoverForDecision(
   decision: DateDropDecision,
   over: DateDropTarget,
   groups: DateGroup[],
+  rows: ReadonlyMap<string, PlannedBoardRow>,
+  activeTaskId: string,
 ): DateHoverPreview | null {
   const group = dateTargetGroup(over, groups);
   const cardIndex =
@@ -621,6 +627,15 @@ export function dateHoverForDecision(
       ? cardIndex
       : group.taskIds.length
     : 0;
+  // Indexes the list without the dragged card. An unranked WAITING drop lands
+  // after the ranked cards, ahead of the unranked fallbacks.
+  const appendIndex = (dest: DateGroup): number =>
+    dest.status === 'WAITING'
+      ? dest.taskIds.filter(
+          (id) =>
+            id !== activeTaskId && rankOnDate(rows.get(id), dest.date) !== null,
+        ).length
+      : dest.taskIds.length;
 
   switch (decision.kind) {
     case 'reorderDated':
@@ -632,7 +647,7 @@ export function dateHoverForDecision(
         ? { groupId: group.id, index: hoverIndex }
         : {
             groupId: decision.group.id,
-            index: decision.group.taskIds.length,
+            index: appendIndex(decision.group),
           };
     case 'joinUndated': {
       const undated = groups.find((entry) => entry.undated);

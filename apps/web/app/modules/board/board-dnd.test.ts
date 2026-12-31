@@ -1372,6 +1372,8 @@ test('dateHoverForDecision: joinUndated on the column body targets the end of Un
     { kind: 'joinUndated', targetRank: 0 },
     { kind: 'column' },
     groups,
+    new Map(),
+    'mover',
   );
   assert.deepEqual(hover, { groupId: undated.id, index: 1 });
 });
