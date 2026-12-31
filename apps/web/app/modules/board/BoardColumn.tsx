@@ -16,7 +16,7 @@ import { cn } from '@/lib/utils';
 import type { TaskRecord, TaskStatus } from '@/app/types';
 import { COLUMN_ID_PREFIX } from './board-model';
 import type { BoardColumn } from './board-model';
-import type { PlannedBoardGroup } from './planned-board';
+import type { DateGroup } from './dated-column';
 import { PlannedGroupSection } from './PlannedGroupSection';
 import { scrollEdges } from './board-scroll';
 import { SortableTaskCard } from './TaskCard';
@@ -112,7 +112,7 @@ export function BoardColumnView({
   onAddTask: (status: TaskStatus) => void;
   /** The Planned column's date groups (ADR 0014). Provided ONLY for the
    *  Planned column; every other status keeps the flat render. */
-  plannedGroups?: PlannedBoardGroup[];
+  plannedGroups?: DateGroup[];
   /** Server-computed civil today, for the group day labels. */
   plannedToday?: string;
   /** The dashed placeholder the page paints while a drag hovers a group. */

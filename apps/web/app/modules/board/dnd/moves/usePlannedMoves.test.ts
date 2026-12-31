@@ -24,8 +24,8 @@ import {
   restoreTaskPatchesWithMeta,
 } from '../optimistic-move';
 import type { PlannedRowPatch, TaskPatch } from '../optimistic-move';
-import { plannedRowFromItem, upsertPlannedRow } from '../../planned-board';
-import type { PlannedBoardGroup } from '../../planned-board';
+import { plannedRowFromItem, upsertPlannedRow } from '../../dated-column';
+import type { DateGroup } from '../../dated-column';
 import type {
   MoveAgendaItemMutation,
   MoveCore,
@@ -88,9 +88,10 @@ function row(
   };
 }
 
-function datedGroup(taskIds: string[], date = DATE): PlannedBoardGroup {
+function datedGroup(taskIds: string[], date = DATE): DateGroup {
   return {
     id: `planned-group:${date}`,
+    status: 'PLANNED',
     key: date,
     date,
     undated: false,

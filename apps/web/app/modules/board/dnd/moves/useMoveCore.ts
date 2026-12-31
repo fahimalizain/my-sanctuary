@@ -20,7 +20,7 @@ import {
   replaceCachedTask,
   withTaskAgendaFromItem,
 } from '../../../home/agenda-helpers';
-import { plannedRowFromItem, upsertPlannedRow } from '../../planned-board';
+import { plannedRowFromItem, upsertPlannedRow } from '../../dated-column';
 import {
   capturePlannedRowPatches,
   captureTaskPatches,

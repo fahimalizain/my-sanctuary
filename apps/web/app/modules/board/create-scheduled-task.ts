@@ -12,7 +12,7 @@ import {
   restoreTaskPatchesWithMeta,
   type TaskPatch,
 } from './dnd/optimistic-move';
-import { joinPlannedRowOnDate, removePlannedTask } from './planned-board';
+import { joinPlannedRowOnDate, removePlannedTask } from './dated-column';
 
 export interface CreateScheduledTaskDeps {
   setTasks: (

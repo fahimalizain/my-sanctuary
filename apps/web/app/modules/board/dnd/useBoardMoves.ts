@@ -1,5 +1,5 @@
 import type { TaskRecord } from '@/app/types';
-import type { PlannedDropDecision } from '../planned-board';
+import type { DateDropDecision } from '../dated-column';
 import { useFlatMoves } from './moves/useFlatMoves';
 import { useMoveCore } from './moves/useMoveCore';
 import type {
@@ -47,7 +47,7 @@ export function useBoardMoves({
 
   const executePlannedDecision = async (
     taskId: string,
-    decision: PlannedDropDecision,
+    decision: DateDropDecision,
   ): Promise<void> => {
     switch (decision.kind) {
       case 'reorderDated':
@@ -78,8 +78,9 @@ export function useBoardMoves({
       case 'joinUndated':
         await planned.joinUndated(taskId, decision.targetRank);
         return;
+      case 'joinDefault':
       case 'none':
-      case 'leavePlanned':
+      case 'leaveColumn':
         return;
     }
   };

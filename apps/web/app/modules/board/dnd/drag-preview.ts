@@ -2,19 +2,19 @@ import type { PlannedBoardRow, TaskRecord } from '@/app/types';
 import { previewBoardItems } from '../board-dnd';
 import type { BoardColumnItems } from '../board-dnd';
 import {
-  plannedGroupOfTask,
-  plannedHoverForDecision,
-  plannedTargetForOver,
-  resolvePlannedDrop,
-} from '../planned-board';
-import type { PlannedBoardGroup, PlannedHoverPreview } from '../planned-board';
+  dateGroupOfTask,
+  dateHoverForDecision,
+  dateTargetForOver,
+  resolveDateDrop,
+} from '../dated-column';
+import type { DateGroup, DateHoverPreview } from '../dated-column';
 
 export interface BoardDragPreviewInput {
   activeId: string | null;
   activeTask: TaskRecord | null;
   hoverTarget: string | null;
   itemsByColumn: BoardColumnItems;
-  plannedGroups: PlannedBoardGroup[];
+  plannedGroups: DateGroup[];
   plannedRowsByTask: ReadonlyMap<string, PlannedBoardRow>;
   taskById: ReadonlyMap<string, TaskRecord>;
   plannedToday: string;
@@ -23,7 +23,7 @@ export interface BoardDragPreviewInput {
 
 export interface BoardDragPreview {
   previewItems: BoardColumnItems;
-  plannedPreview: PlannedHoverPreview | null;
+  plannedPreview: DateHoverPreview | null;
   isPlannedTarget: boolean;
 }
 
@@ -51,14 +51,15 @@ export function resolveBoardDragPreview({
     hoverTarget !== null &&
     hoverTarget !== activeId &&
     plannedReady
-      ? plannedTargetForOver(hoverTarget, plannedGroups)
+      ? dateTargetForOver('PLANNED', hoverTarget, plannedGroups)
       : null;
   const isPlannedTarget = plannedTarget !== null;
 
-  let plannedPreview: PlannedHoverPreview | null = null;
+  let plannedPreview: DateHoverPreview | null = null;
   if (plannedTarget && activeTask) {
-    const activeGroup = plannedGroupOfTask(plannedGroups, activeTask.id);
-    const decision = resolvePlannedDrop({
+    const activeGroup = dateGroupOfTask(plannedGroups, activeTask.id);
+    const decision = resolveDateDrop({
+      status: 'PLANNED',
       activeTaskId: activeTask.id,
       activeStatus: activeTask.status,
       activeGroup,
@@ -68,7 +69,7 @@ export function resolveBoardDragPreview({
       tasks: taskById,
       today: plannedToday,
     });
-    plannedPreview = plannedHoverForDecision(
+    plannedPreview = dateHoverForDecision(
       decision,
       plannedTarget,
       plannedGroups,

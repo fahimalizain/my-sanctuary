@@ -16,16 +16,16 @@ import { applyOptimisticMove, defaultMoveRank } from '../../board-model';
 import {
   applyPlannedAgendaMove,
   applyPlannedBoardReorder,
-  applyPlannedJoinTask,
+  applyDatedJoinTask,
   joinPlannedRowOnDate,
   markPlannedRowUndated,
   movePlannedRowToDate,
-  plannedDayRankForDrop,
-  plannedJoinMoveInput,
+  dayRankForDrop,
+  datedJoinMoveInput,
   removePlannedTask,
   settlePlannedJoinRow,
-} from '../../planned-board';
-import type { PlannedBoardGroup } from '../../planned-board';
+} from '../../dated-column';
+import type { DateGroup } from '../../dated-column';
 import type { PlannedRowPatch, TaskPatch } from '../optimistic-move';
 import type {
   MoveAgendaItemMutation,
@@ -76,9 +76,17 @@ export function usePlannedMoves({
     }
   };
 
+  const plannedIds = (): ReadonlySet<string> =>
+    new Set(
+      core
+        .readTasksCache()
+        .filter((task) => task.status === 'PLANNED')
+        .map((task) => task.id),
+    );
+
   const reorderDated = async (
     taskId: string,
-    group: PlannedBoardGroup,
+    group: DateGroup,
     itemId: string,
     targetRank: number,
   ): Promise<void> => {
@@ -117,10 +125,11 @@ export function usePlannedMoves({
     }
     await cancelPlannedRead();
     const rank = forDrop
-      ? plannedDayRankForDrop(
+      ? dayRankForDrop(
           readPlannedBoardCache()?.rows ?? [],
           date,
           targetRank,
+          plannedIds(),
         )
       : targetRank;
     const patches = applyOptimisticPlannedRows((rows) =>
@@ -195,8 +204,9 @@ export function usePlannedMoves({
   ): Promise<void> => {
     if (!core.beginPlannedMove(taskId)) return;
     await cancelPlannedRead();
+    const peers = plannedIds();
     const rowPatches = applyOptimisticPlannedRows((rows) =>
-      applyPlannedBoardReorder(rows, taskId, targetRank),
+      applyPlannedBoardReorder(rows, taskId, targetRank, peers),
     );
     const taskPatches = core.applyTaskUpdate((prev) =>
       applyOptimisticMove(prev, taskId, 'PLANNED', targetRank),
@@ -224,7 +234,7 @@ export function usePlannedMoves({
 
   const joinDated = async (
     taskId: string,
-    group: PlannedBoardGroup,
+    group: DateGroup,
     targetRank?: number,
   ): Promise<void> => {
     if (!core.beginPlannedMove(taskId)) return;
@@ -235,8 +245,13 @@ export function usePlannedMoves({
     const active = tasks.find((task) => task.id === taskId);
     const itemId = active?.agenda?.item_id;
     const beforeRows = readPlannedBoardCache()?.rows;
-    const rank = plannedDayRankForDrop(beforeRows ?? [], date, targetRank);
-    const input = plannedJoinMoveInput(date, rank);
+    const rank = dayRankForDrop(
+      beforeRows ?? [],
+      date,
+      targetRank,
+      plannedIds(),
+    );
+    const input = datedJoinMoveInput('PLANNED', date, rank);
 
     let addedRow = false;
     let rowPatches: PlannedRowPatch[] = [];
@@ -250,7 +265,7 @@ export function usePlannedMoves({
       );
       addedRow = !beforeRows.some((row) => row.task_id === taskId);
       taskPatches = core.applyTaskUpdate((prev) =>
-        applyPlannedJoinTask(prev, taskId, date, boardRank),
+        applyDatedJoinTask('PLANNED', prev, taskId, date, boardRank),
       );
       rowPatches = applyOptimisticPlannedRows((rows) =>
         joinPlannedRowOnDate(

@@ -7,14 +7,14 @@ import { useMemo, type ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 import type { TaskRecord } from '@/app/types';
 import { agendaDateLabel } from '../home/agenda-helpers';
-import { planPlannedGroupSlots } from './planned-board';
-import type { PlannedBoardGroup } from './planned-board';
+import { planDateGroupSlots } from './dated-column';
+import type { DateGroup } from './dated-column';
 import { SortableTaskCard, TaskCard } from './TaskCard';
 
 /** One date group inside the Board's Planned column (ADR 0014): a sticky day
  *  header, then a droppable body holding that day's `agenda_sort_order` pile.
  *  The WHOLE section (header + body + the padding that replaces the column's
- *  inter-group gap) is the droppable (`planned-group:<date>`), so a drop on a
+ *  inter-group gap) is the droppable (`planned-group:<key>`), so a drop on a
  *  header or a gap still targets that day and can never fall through to the
  *  column body (which means Undated).
  *
@@ -36,7 +36,7 @@ export function PlannedGroupSection({
   onToggleFocus,
   focusDisabled,
 }: {
-  group: PlannedBoardGroup;
+  group: DateGroup;
   /** The group's displayed tasks, resolved from `group.taskIds`. */
   tasks: TaskRecord[];
   /** Server-computed civil today, for the day label. */
@@ -52,9 +52,9 @@ export function PlannedGroupSection({
 }) {
   const { setNodeRef, isOver } = useDroppable({
     id: group.id,
-    data: { type: 'planned-group', groupId: group.id },
+    data: { type: 'date-group', groupId: group.id },
   });
-  const slots = planPlannedGroupSlots({
+  const slots = planDateGroupSlots({
     group,
     draggingTaskId,
     previewIndex,
@@ -119,7 +119,7 @@ export function PlannedGroupSection({
   return (
     <section
       ref={setNodeRef}
-      data-planned-group={group.key}
+      data-date-group={group.key}
       className={cn(
         'rounded-lg pb-2 transition-colors',
         overThisGroup && 'bg-muted/40 ring-2 ring-primary/20',

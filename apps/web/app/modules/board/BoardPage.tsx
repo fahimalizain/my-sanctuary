@@ -82,13 +82,13 @@ import {
   type TaskPatch,
 } from './dnd/optimistic-move';
 import {
-  buildPlannedGroups,
-  plannedGroupOfTask,
+  buildDateGroups,
+  dateGroupOfTask,
   plannedRowsByTaskId,
-  plannedTargetForOver,
-  plannedTargetGroup,
-  resolvePlannedDrop,
-} from './planned-board';
+  dateTargetForOver,
+  dateTargetGroup,
+  resolveDateDrop,
+} from './dated-column';
 import { pickVisibleColumn } from './board-scroll';
 import { BoardDndProvider } from './dnd/BoardDndProvider';
 import {
@@ -520,8 +520,15 @@ export function BoardPage() {
   // filtered tasks — never the drag preview. A lifted card keeps its source
   // slot (ghost/placeholder) until the preview moves it elsewhere.
   const plannedGroups = useMemo(
-    () => buildPlannedGroups(tasks, plannedRows, matchesFilters),
-    [tasks, plannedRows, matchesFilters],
+    () =>
+      buildDateGroups(
+        'PLANNED',
+        tasks,
+        plannedRows,
+        matchesFilters,
+        plannedToday,
+      ),
+    [tasks, plannedRows, matchesFilters, plannedToday],
   );
 
   const {
@@ -573,11 +580,12 @@ export function BoardPage() {
     const { activeId, activeTask, overId, overIsSelf, preview } = drop;
     const plannedTarget =
       !overIsSelf && plannedReady
-        ? plannedTargetForOver(overId, plannedGroups)
+        ? dateTargetForOver('PLANNED', overId, plannedGroups)
         : null;
     if (plannedTarget) {
-      const activeGroup = plannedGroupOfTask(plannedGroups, activeId);
-      const decision = resolvePlannedDrop({
+      const activeGroup = dateGroupOfTask(plannedGroups, activeId);
+      const decision = resolveDateDrop({
+        status: 'PLANNED',
         activeTaskId: activeId,
         activeStatus: activeTask.status,
         activeGroup,
@@ -588,7 +596,7 @@ export function BoardPage() {
         today: plannedToday,
       });
       if (decision.kind === 'none') {
-        const targetGroup = plannedTargetGroup(plannedTarget, plannedGroups);
+        const targetGroup = dateTargetGroup(plannedTarget, plannedGroups);
         const rowless =
           targetGroup?.date != null &&
           activeTask.status === 'PLANNED' &&
@@ -607,7 +615,7 @@ export function BoardPage() {
         }
         return;
       }
-      if (decision.kind !== 'leavePlanned') {
+      if (decision.kind !== 'leaveColumn') {
         void executePlannedDecision(activeId, decision);
         return;
       }

@@ -278,7 +278,7 @@ export const BOARD_AUTO_SCROLL: AutoScrollOptions = {
   layoutShiftCompensation: false,
 };
 
-export type BoardDroppableType = 'task' | 'column' | 'planned-group';
+export type BoardDroppableType = 'task' | 'column' | 'date-group';
 
 /** Which pointer-within hit wins: the nearest card (insert at that index),
  *  then a Planned day group (append to that day / its own insert), else the
@@ -290,7 +290,7 @@ export function pickPointerHit(
 ): string | null {
   const taskHit = hits.find((hit) => hit.type === 'task');
   if (taskHit) return taskHit.id;
-  const plannedGroupHit = hits.find((hit) => hit.type === 'planned-group');
+  const plannedGroupHit = hits.find((hit) => hit.type === 'date-group');
   if (plannedGroupHit) return plannedGroupHit.id;
   const columnHit = hits.find((hit) => hit.type === 'column');
   return columnHit ? columnHit.id : null;
