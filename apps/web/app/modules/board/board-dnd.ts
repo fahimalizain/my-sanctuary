@@ -39,10 +39,9 @@ export function columnOf(
 }
 
 /** Removes `id` from whichever column preview array holds it, preserving every
- *  other array reference and returning the SAME map when it is absent. The
- *  date-grouped Planned column uses this while a card hovers a day section: the
- *  card is painted as a dashed placeholder there, never spliced into the flat
- *  PLANNED array (which would double it with the grouped render). */
+ *  other array reference and returning the SAME map when it is absent. Used
+ *  while a card hovers a date-grouped column, which paints its own placeholder:
+ *  splicing the flat array too would double the card. */
 export function removeFromPreview(
   items: BoardColumnItems,
   id: string,
@@ -151,10 +150,10 @@ export function previewBoardItems(
   committed: BoardColumnItems,
   activeId: string,
   hoverTarget: string | null,
-  plannedTarget: boolean,
+  datedTarget: boolean,
 ): BoardColumnItems {
   if (!hoverTarget || hoverTarget === activeId) return committed;
-  if (plannedTarget) return removeFromPreview(committed, activeId);
+  if (datedTarget) return removeFromPreview(committed, activeId);
   return applyDragOverPreview(committed, activeId, hoverTarget);
 }
 
@@ -281,17 +280,17 @@ export const BOARD_AUTO_SCROLL: AutoScrollOptions = {
 export type BoardDroppableType = 'task' | 'column' | 'date-group';
 
 /** Which pointer-within hit wins: the nearest card (insert at that index),
- *  then a Planned day group (append to that day / its own insert), else the
+ *  then a day group (append to that day / its own insert), else the
  *  nearest column (append), else nothing. Type wins over array order — a card
  *  nested inside its group/column beats the container itself, and a group
- *  nested inside the Planned column beats the column body. */
+ *  nested inside a dated column beats the column body. */
 export function pickPointerHit(
   hits: ReadonlyArray<{ id: string; type?: BoardDroppableType }>,
 ): string | null {
   const taskHit = hits.find((hit) => hit.type === 'task');
   if (taskHit) return taskHit.id;
-  const plannedGroupHit = hits.find((hit) => hit.type === 'date-group');
-  if (plannedGroupHit) return plannedGroupHit.id;
+  const groupHit = hits.find((hit) => hit.type === 'date-group');
+  if (groupHit) return groupHit.id;
   const columnHit = hits.find((hit) => hit.type === 'column');
   return columnHit ? columnHit.id : null;
 }
@@ -362,7 +361,7 @@ export interface BoardCollisionDetection extends CollisionDetection {
   reset: () => void;
 }
 
-/** Board collision: pointer-inside wins (card > planned group > column), with
+/** Board collision: pointer-inside wins (card > day group > column), with
  *  flat-column gaps resolved to their nearest/sticky card. Outside the column
  *  viewport (or over the floating nav) there is no target, so the drop
  *  cancels; gaps between columns still resolve to the nearest column. */

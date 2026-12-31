@@ -37,7 +37,7 @@ export type RescheduleAgendaItemMutation = ReturnType<
 >;
 
 /** Shared move state: error banner, moving-card bookkeeping, the synchronous
- *  Planned in-flight lock, and the Planned read-cache patch helpers. */
+ *  dated-move in-flight lock, and the Board date read's patch helpers. */
 export function useMoveCore({
   setMovingIds,
   setTasks,

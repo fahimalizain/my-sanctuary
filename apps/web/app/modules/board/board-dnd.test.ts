@@ -522,16 +522,75 @@ test('resolveBoardDragPreview: planned self target stays out of the grouped plac
     activeTask: { id: 'p-1', status: 'PLANNED' } as TaskRecord,
     hoverTarget: 'p-1',
     itemsByColumn: board({ PLANNED: ['p-1'] }),
-    plannedGroups: [plannedGroup],
+    dateGroups: { PLANNED: [plannedGroup], WAITING: [] },
     plannedRowsByTask: new Map(),
     taskById: new Map(),
-    plannedToday: '2026-11-21',
-    plannedReady: true,
+    today: '2026-11-21',
+    datesReady: true,
   };
   const preview = resolveBoardDragPreview(input);
-  assert.equal(preview.isPlannedTarget, false);
-  assert.equal(preview.plannedPreview, null);
+  assert.equal(preview.isDatedTarget, false);
+  assert.equal(preview.datePreview, null);
   assert.equal(preview.previewItems.PLANNED.includes('p-1'), true);
+});
+
+test('resolveBoardDragPreview: each kind of Waiting target', () => {
+  const waitingGroup = (date: string, taskIds: string[]): DateGroup => ({
+    id: dateGroupId('WAITING', date),
+    status: 'WAITING',
+    key: date,
+    date,
+    undated: false,
+    taskIds,
+  });
+  const past = waitingGroup('2026-11-19', ['w-past']);
+  const today = waitingGroup('2026-11-21', ['w-1']);
+  const active = { id: 'o-1', status: 'OPEN' } as TaskRecord;
+  const tasks = [
+    active,
+    { id: 'w-past', status: 'WAITING' } as TaskRecord,
+    { id: 'w-1', status: 'WAITING' } as TaskRecord,
+  ];
+  const items = board({ OPEN: ['o-1'], WAITING: ['w-past', 'w-1'] });
+  const at = (hoverTarget: string) =>
+    resolveBoardDragPreview({
+      activeId: 'o-1',
+      activeTask: active,
+      hoverTarget,
+      itemsByColumn: items,
+      dateGroups: { PLANNED: [], WAITING: [past, today] },
+      plannedRowsByTask: new Map([
+        [
+          'w-1',
+          {
+            task_id: 'w-1',
+            item_id: 'item-w-1',
+            local_date: '2026-11-21',
+            agenda_sort_order: 0,
+            board_sort_order: 0,
+            undated: false,
+          },
+        ],
+      ]),
+      taskById: new Map(tasks.map((entry) => [entry.id, entry])),
+      today: '2026-11-21',
+      datesReady: true,
+    });
+
+  const cases = [
+    ['w-1', { groupId: today.id, index: 0 }],
+    [today.id, { groupId: today.id, index: 1 }],
+    ['w-past', null],
+    [past.id, null],
+    ['column:WAITING', null],
+  ] as const;
+  for (const [target, expected] of cases) {
+    const preview = at(target);
+    assert.equal(preview.isDatedTarget, true, target);
+    assert.deepEqual(preview.datePreview, expected, target);
+    assert.deepEqual(preview.previewItems.OPEN, [], target);
+    assert.deepEqual(preview.previewItems.WAITING, ['w-past', 'w-1'], target);
+  }
 });
 
 test('resolveFlatDropTarget: cross-column card drop lands after hovered card as dnd-kit renders', () => {

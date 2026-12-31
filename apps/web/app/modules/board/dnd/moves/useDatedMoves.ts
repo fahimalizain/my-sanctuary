@@ -25,7 +25,7 @@ import {
   removePlannedTask,
   settlePlannedJoinRow,
 } from '../../dated-column';
-import type { DateGroup } from '../../dated-column';
+import type { DateGroup, DatedStatus } from '../../dated-column';
 import type { PlannedRowPatch, TaskPatch } from '../optimistic-move';
 import type {
   MoveAgendaItemMutation,
@@ -36,9 +36,9 @@ import type {
 
 type PlannedWriteResult = { item: AgendaItemRecord } | { error: string };
 
-/** Planned column moves and joins with row-level rollback (the mover and
+/** Dated-column moves and joins with row-level rollback (the mover and
  *  sibling agenda/board rank fields this write painted). */
-export function usePlannedMoves({
+export function useDatedMoves({
   setTasks,
   moveTaskMutation,
   moveAgendaItemMutation,
@@ -76,11 +76,11 @@ export function usePlannedMoves({
     }
   };
 
-  const plannedIds = (): ReadonlySet<string> =>
+  const idsOfStatus = (status: DatedStatus): ReadonlySet<string> =>
     new Set(
       core
         .readTasksCache()
-        .filter((task) => task.status === 'PLANNED')
+        .filter((task) => task.status === status)
         .map((task) => task.id),
     );
 
@@ -118,18 +118,19 @@ export function usePlannedMoves({
     date: string,
     itemId: string,
     targetRank: number | undefined,
-    forDrop: boolean,
+    /** Set for a drag drop: the column whose cards the day rank counts. */
+    dropStatus?: DatedStatus,
   ): Promise<PlannedWriteResult> => {
     if (!core.beginPlannedMove(taskId)) {
       return { error: 'Another move is already in progress' };
     }
     await cancelPlannedRead();
-    const rank = forDrop
+    const rank = dropStatus
       ? dayRankForDrop(
           readPlannedBoardCache()?.rows ?? [],
           date,
           targetRank,
-          plannedIds(),
+          idsOfStatus(dropStatus),
         )
       : targetRank;
     const patches = applyOptimisticPlannedRows((rows) =>
@@ -160,15 +161,16 @@ export function usePlannedMoves({
     itemId: string,
     targetRank?: number,
   ): Promise<PlannedWriteResult> =>
-    writeToDate(taskId, date, itemId, targetRank, false);
+    writeToDate(taskId, date, itemId, targetRank);
 
   const moveToDateForDrop = (
+    status: DatedStatus,
     taskId: string,
     date: string,
     itemId: string,
     targetRank?: number,
   ): Promise<PlannedWriteResult> =>
-    writeToDate(taskId, date, itemId, targetRank, true);
+    writeToDate(taskId, date, itemId, targetRank, status);
 
   const unschedule = async (
     taskId: string,
@@ -204,7 +206,7 @@ export function usePlannedMoves({
   ): Promise<void> => {
     if (!core.beginPlannedMove(taskId)) return;
     await cancelPlannedRead();
-    const peers = plannedIds();
+    const peers = idsOfStatus('PLANNED');
     const rowPatches = applyOptimisticPlannedRows((rows) =>
       applyPlannedBoardReorder(rows, taskId, targetRank, peers),
     );
@@ -240,6 +242,7 @@ export function usePlannedMoves({
     if (!core.beginPlannedMove(taskId)) return;
     await cancelPlannedRead();
     const date = group.date!;
+    const { status } = group;
 
     const tasks = core.readTasksCache();
     const active = tasks.find((task) => task.id === taskId);
@@ -249,23 +252,18 @@ export function usePlannedMoves({
       beforeRows ?? [],
       date,
       targetRank,
-      plannedIds(),
+      idsOfStatus(status),
     );
-    const input = datedJoinMoveInput('PLANNED', date, rank);
+    const input = datedJoinMoveInput(status, date, rank);
 
     let addedRow = false;
     let rowPatches: PlannedRowPatch[] = [];
     let taskPatches: TaskPatch[] = [];
     if (active && beforeRows) {
-      const boardRank = defaultMoveRank(
-        active.status,
-        'PLANNED',
-        tasks,
-        taskId,
-      );
+      const boardRank = defaultMoveRank(active.status, status, tasks, taskId);
       addedRow = !beforeRows.some((row) => row.task_id === taskId);
       taskPatches = core.applyTaskUpdate((prev) =>
-        applyDatedJoinTask('PLANNED', prev, taskId, date, boardRank),
+        applyDatedJoinTask(status, prev, taskId, date, boardRank),
       );
       rowPatches = applyOptimisticPlannedRows((rows) =>
         joinPlannedRowOnDate(

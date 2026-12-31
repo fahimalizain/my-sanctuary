@@ -17,7 +17,7 @@ import type { TaskRecord, TaskStatus } from '@/app/types';
 import { COLUMN_ID_PREFIX } from './board-model';
 import type { BoardColumn } from './board-model';
 import type { DateGroup } from './dated-column';
-import { PlannedGroupSection } from './PlannedGroupSection';
+import { DateGroupSection } from './DateGroupSection';
 import { scrollEdges } from './board-scroll';
 import { SortableTaskCard } from './TaskCard';
 
@@ -88,10 +88,9 @@ export function BoardColumnView({
   onToggleFocus,
   focusDisabled,
   onAddTask,
-  plannedGroups,
-  plannedToday,
-  plannedPreview,
-  plannedReady,
+  dateGroups,
+  today,
+  datePreview,
   draggingTaskId,
   draggingTask,
 }: {
@@ -110,29 +109,24 @@ export function BoardColumnView({
   focusDisabled?: boolean;
   /** Column-header + : opens New Task locked to this column's status. */
   onAddTask: (status: TaskStatus) => void;
-  /** The Planned column's date groups (ADR 0014). Provided ONLY for the
-   *  Planned column; every other status keeps the flat render. */
-  plannedGroups?: DateGroup[];
+  /** Date groups (ADR 0014, ADR 0017); absent means the flat list. */
+  dateGroups?: DateGroup[];
   /** Server-computed civil today, for the group day labels. */
-  plannedToday?: string;
+  today?: string;
   /** The dashed placeholder the page paints while a drag hovers a group. */
-  plannedPreview?: { groupId: string; index: number } | null;
-  /** False until `GET /api/board/planned` resolves: the column shows a loading
-   *  line instead of claiming "No tasks". */
-  plannedReady?: boolean;
+  datePreview?: { groupId: string; index: number } | null;
   /** The card currently lifted by dnd-kit. */
   draggingTaskId?: string | null;
   draggingTask?: TaskRecord | null;
 }) {
-  const groupedPlanned =
-    column.status === 'PLANNED' && plannedGroups !== undefined;
+  const grouped = dateGroups !== undefined;
   const columnDroppableId = `${COLUMN_ID_PREFIX}${column.status}`;
   const { setNodeRef, isOver } = useDroppable({
     id: columnDroppableId,
     data: {
       type: 'column',
       status: column.status,
-      flat: !groupedPlanned,
+      flat: !grouped,
     },
   });
   // `isOver` is only true when the winning collision is the column itself
@@ -155,47 +149,29 @@ export function BoardColumnView({
   // reorder never flips an edge.
   const edges = useColumnScrollEdges(scrollRef, tasks.length);
 
-  // The Planned column renders date groups when the page provides them; every
-  // other column (and a Planned column without the read yet) keeps the flat
-  // SortableContext untouched (ADR 0014).
-  const groups = plannedGroups ?? [];
   const tasksById = useMemo(
     () => new Map(tasks.map((task) => [task.id, task])),
     [tasks],
   );
-  const plannedBody = (
-    <>
-      {!plannedReady ? (
-        <p className="text-sm text-muted-foreground italic">Loading dates…</p>
-      ) : groups.length === 0 ? (
-        <p className="text-sm text-muted-foreground italic">No tasks</p>
-      ) : (
-        groups.map((group) => {
-          const previewHere =
-            plannedPreview && plannedPreview.groupId === group.id
-              ? plannedPreview.index
-              : null;
-          return (
-            <PlannedGroupSection
-              key={group.id}
-              group={group}
-              tasks={group.taskIds
-                .map((id) => tasksById.get(id))
-                .filter((task): task is TaskRecord => task !== undefined)}
-              today={plannedToday ?? ''}
-              previewIndex={previewHere}
-              draggingTaskId={draggingTaskId ?? null}
-              draggingTask={draggingTask ?? null}
-              movingIds={movingIds}
-              onEditTask={onEditTask}
-              onToggleFocus={onToggleFocus}
-              focusDisabled={focusDisabled}
-            />
-          );
-        })
-      )}
-    </>
-  );
+  const groupedBody = dateGroups?.map((group) => (
+    <DateGroupSection
+      key={group.id}
+      group={group}
+      tasks={group.taskIds
+        .map((id) => tasksById.get(id))
+        .filter((task): task is TaskRecord => task !== undefined)}
+      today={today ?? ''}
+      previewIndex={
+        datePreview?.groupId === group.id ? datePreview.index : null
+      }
+      draggingTaskId={draggingTaskId ?? null}
+      draggingTask={draggingTask ?? null}
+      movingIds={movingIds}
+      onEditTask={onEditTask}
+      onToggleFocus={onToggleFocus}
+      focusDisabled={focusDisabled}
+    />
+  ));
 
   // The scroll box and its edge fades are the same in both renders; only the
   // body and the SortableContext owner differ.
@@ -205,12 +181,12 @@ export function BoardColumnView({
         ref={setScrollNode}
         className={cn(
           'h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain p-3 transition-colors',
-          groupedPlanned ? 'space-y-0' : 'space-y-2',
+          grouped ? 'space-y-0' : 'space-y-2',
           overThisColumn && committedEmpty && 'bg-muted/40 rounded-lg',
         )}
       >
-        {groupedPlanned ? (
-          plannedBody
+        {grouped ? (
+          groupedBody
         ) : tasks.length > 0 ? (
           tasks.map((task) => (
             <SortableTaskCard
@@ -290,7 +266,7 @@ export function BoardColumnView({
         </div>
       </header>
 
-      {groupedPlanned ? (
+      {grouped ? (
         // Each group owns its own SortableContext; the outer flat context
         // would let dnd-kit sort a card across groups it cannot measure.
         scrollArea

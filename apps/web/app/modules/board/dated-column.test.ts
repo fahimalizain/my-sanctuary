@@ -30,6 +30,7 @@ import {
   plannedRowsByTaskId,
   removePlannedTask,
   resolveDateDrop,
+  resolveDatedDrop,
   settlePlannedJoinRow,
   upsertPlannedRow,
   visibleGroupPreviewIndex,
@@ -1983,4 +1984,35 @@ test('rank helpers scope to the column; day shifts cross both statuses', () => {
     ),
     [2, 8, 1],
   );
+});
+
+test('resolveDatedDrop: picks the one dated column the over id targets', () => {
+  const tasks = [
+    task({ id: 'p' }),
+    task({ id: 'w', status: 'WAITING' }),
+    task({ id: 'o', status: 'OPEN' }),
+  ];
+  const rows = [row('p'), row('w', { agenda_sort_order: 1 })];
+  const groupsByStatus = {
+    PLANNED: buildDateGroups('PLANNED', tasks, rows, () => true, TODAY),
+    WAITING: buildDateGroups('WAITING', tasks, rows, () => true, TODAY),
+  };
+  const drop = (activeTaskId: string, overId: string) =>
+    resolveDatedDrop({
+      activeTaskId,
+      activeStatus: taskMap(tasks).get(activeTaskId)!.status,
+      overId,
+      groupsByStatus,
+      rows: plannedRowsByTaskId(rows),
+      tasks: taskMap(tasks),
+      today: TODAY,
+    });
+
+  assert.equal(drop('w', 'p')?.status, 'PLANNED');
+  assert.equal(drop('w', 'p')?.decision.kind, 'joinDated');
+  assert.equal(drop('p', 'w')?.status, 'WAITING');
+  assert.equal(drop('p', 'w')?.decision.kind, 'joinDated');
+  assert.equal(drop('o', 'column:WAITING')?.decision.kind, 'joinDefault');
+  assert.equal(drop('o', 'column:OPEN'), null);
+  assert.equal(drop('w', 'o'), null);
 });

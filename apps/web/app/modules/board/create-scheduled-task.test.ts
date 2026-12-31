@@ -215,7 +215,7 @@ test('createScheduledTask paints optimistically then merges the dated move', asy
   assert.deepEqual(harness.calls.nextAtSuccessInvalidate, final);
 });
 
-test('createScheduledTask targets WAITING without touching Planned rows', async () => {
+test('createScheduledTask targets WAITING and paints its date row', async () => {
   const waitingPeer = task({
     id: 'task-wait',
     status: 'WAITING',
@@ -247,7 +247,11 @@ test('createScheduledTask targets WAITING without touching Planned rows', async 
     optimistic.tasks.find((t) => t.id === 'task-wait')?.sort_order,
     1,
   );
-  assert.deepEqual(optimistic.planned, plannedBoard());
+  const optimisticRow = optimistic.planned?.rows.find(
+    (row) => row.task_id === 'task-new',
+  );
+  assert.equal(optimisticRow?.local_date, DATE);
+  assert.equal(optimisticRow?.agenda_sort_order, 3);
   const final = harness.read();
   assert.deepEqual(columnIds(final.tasks, 'WAITING'), [
     'task-new',
@@ -257,6 +261,10 @@ test('createScheduledTask targets WAITING without touching Planned rows', async 
   assert.deepEqual(
     final.tasks.find((t) => t.id === 'task-new'),
     moved,
+  );
+  assert.equal(
+    final.planned?.rows.find((row) => row.task_id === 'task-new')?.local_date,
+    DATE,
   );
   assert.equal(harness.calls.successInvalidations, 1);
 });
@@ -339,6 +347,7 @@ test('createScheduledTask failure restores peers and keeps a concurrent change',
   );
   assert.equal(after.tasks.find((t) => t.id === 'wait-a')?.sort_order, 9);
   assert.equal(after.tasks.find((t) => t.id === 'wait-b')?.sort_order, 1);
+  assert.deepEqual(after.planned, plannedBoard());
   assert.deepEqual(harness.calls.errors, ['move failed']);
   assert.equal(harness.calls.invalidations, 1);
   assert.equal(harness.calls.successInvalidations, 0);

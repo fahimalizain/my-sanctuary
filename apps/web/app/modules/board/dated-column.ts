@@ -171,7 +171,7 @@ export function buildDateGroups(
 }
 
 /** The group that currently holds a task, or null when it is not displayed
- *  (not PLANNED, filtered out, or unknown). */
+ *  (wrong status, filtered out, or unknown). */
 export function dateGroupOfTask(
   groups: DateGroup[],
   taskId: string,
@@ -561,6 +561,44 @@ export function dateTargetGroup(
     return groups.find((group) => group.id === target.groupId) ?? null;
   }
   return dateGroupOfTask(groups, target.taskId);
+}
+
+export interface DatedDrop {
+  status: DatedStatus;
+  groups: DateGroup[];
+  over: DateDropTarget;
+  activeGroup: DateGroup | null;
+  decision: DateDropDecision;
+}
+
+/** The dated column `overId` targets (at most one can) and what dropping there
+ *  does, or null outside both. Shared by the drag preview and the drop. */
+export function resolveDatedDrop({
+  overId,
+  groupsByStatus,
+  ...input
+}: Pick<
+  ResolveDateDropInput,
+  'activeTaskId' | 'activeStatus' | 'rows' | 'tasks' | 'today'
+> & {
+  overId: string;
+  groupsByStatus: Record<DatedStatus, DateGroup[]>;
+}): DatedDrop | null {
+  for (const status of ['PLANNED', 'WAITING'] as const) {
+    const groups = groupsByStatus[status];
+    const over = dateTargetForOver(status, overId, groups);
+    if (!over) continue;
+    const activeGroup = dateGroupOfTask(groups, input.activeTaskId);
+    const decision = resolveDateDrop({
+      ...input,
+      status,
+      activeGroup,
+      over,
+      groups,
+    });
+    return { status, groups, over, activeGroup, decision };
+  }
+  return null;
 }
 
 export interface DateHoverPreview {

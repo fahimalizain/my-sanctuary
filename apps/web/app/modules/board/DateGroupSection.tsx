@@ -11,20 +11,20 @@ import { planDateGroupSlots } from './dated-column';
 import type { DateGroup } from './dated-column';
 import { SortableTaskCard, TaskCard } from './TaskCard';
 
-/** One date group inside the Board's Planned column (ADR 0014): a sticky day
- *  header, then a droppable body holding that day's `agenda_sort_order` pile.
- *  The WHOLE section (header + body + the padding that replaces the column's
- *  inter-group gap) is the droppable (`planned-group:<key>`), so a drop on a
+/** One date group inside a dated Board column (ADR 0014, ADR 0017): a sticky
+ *  day header, then a droppable body holding that day's `agenda_sort_order`
+ *  pile. The WHOLE section (header + body + the padding that replaces the
+ *  column's inter-group gap) is the droppable (`group.id`), so a drop on a
  *  header or a gap still targets that day and can never fall through to the
- *  column body (which means Undated).
+ *  column body.
  *
  *  While a drag hovers the group, the page paints the dragged card as a dashed
  *  placeholder at `previewIndex` (clamped to the visible pile) instead of
- *  splicing it into the flat Planned preview — the grouped render owns the
+ *  splicing it into the flat column preview — the grouped render owns the
  *  visible order. The lifted card itself is hidden here (its committed group
  *  stays mounted, so even a single-card day keeps its droppable body); an
  *  empty visible pile keeps a minimum height and still accepts a drop. */
-export function PlannedGroupSection({
+export function DateGroupSection({
   group,
   tasks,
   today,
@@ -76,7 +76,7 @@ export function PlannedGroupSection({
   const cards: ReactNode[] = slots.map((slot) => {
     if (slot.kind === 'placeholder') {
       return (
-        <div key="planned-group-placeholder" aria-hidden className="relative">
+        <div key="date-group-placeholder" aria-hidden className="relative">
           {draggingTask ? (
             <div className="invisible">
               <TaskCard task={draggingTask} />
@@ -95,7 +95,7 @@ export function PlannedGroupSection({
     if (slot.kind === 'ghost') {
       return (
         <div
-          key={`planned-group-ghost-${slot.taskId}`}
+          key={`date-group-ghost-${slot.taskId}`}
           aria-hidden
           className="pointer-events-none opacity-30"
         >
@@ -107,7 +107,7 @@ export function PlannedGroupSection({
       <SortableTaskCard
         key={task.id}
         task={task}
-        columnStatus="PLANNED"
+        columnStatus={group.status}
         onEdit={onEditTask}
         onToggleFocus={onToggleFocus}
         focusDisabled={focusDisabled}
@@ -142,6 +142,13 @@ export function PlannedGroupSection({
             Nothing undated — drop here
           </p>
         )}
+        {group.status === 'WAITING' &&
+          group.date === today &&
+          slots.length === 0 && (
+            <p className="px-1 py-1.5 text-sm italic text-muted-foreground/70">
+              Nothing for today — drop here
+            </p>
+          )}
         <SortableContext
           items={visibleTaskIds}
           strategy={verticalListSortingStrategy}

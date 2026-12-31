@@ -35,7 +35,8 @@ import type {
 
 (globalThis as { __API_BASE_URL__?: string }).__API_BASE_URL__ =
   'http://localhost';
-const { usePlannedMoves } = await import('./usePlannedMoves');
+const { useDatedMoves } = await import('./useDatedMoves');
+const { useFlatMoves } = await import('./useFlatMoves');
 
 const TODAY = '2026-11-20';
 const DATE = '2026-11-21';
@@ -102,9 +103,11 @@ function datedGroup(taskIds: string[], date = DATE): DateGroup {
 function setup({
   tasks,
   rows,
+  moveError,
 }: {
   tasks: TaskRecord[];
   rows: PlannedBoardRow[];
+  moveError?: string;
 }) {
   queryClient.clear();
   queryClient.setQueryData(queryKeys.tasks.all, { tasks });
@@ -117,6 +120,7 @@ function setup({
       id: string;
       input: MoveTaskInput;
       rowsAtCall: PlannedBoardRow[];
+      tasksAtCall: TaskRecord[];
     }[],
     reschedule: [] as {
       id: string;
@@ -218,6 +222,8 @@ function setup({
     setActionError: (message: string) => {
       calls.errors.push(message);
     },
+    addMoving: () => {},
+    removeMoving: () => {},
     beginPlannedMove: () => true,
     endPlannedMove: () => {},
     moveErrorMessage: (err: unknown) =>
@@ -245,7 +251,13 @@ function setup({
       id: string;
       input: MoveTaskInput;
     }): Promise<MoveTaskResponse> => {
-      calls.move.push({ id, input, rowsAtCall: readRows() });
+      calls.move.push({
+        id,
+        input,
+        rowsAtCall: readRows(),
+        tasksAtCall: readTasks(),
+      });
+      if (moveError) throw new Error(moveError);
       const current = readTasks().find((entry) => entry.id === id);
       if (!current) throw new Error('missing task');
       const itemId = current.agenda?.item_id ?? `item-${id}`;
@@ -312,14 +324,20 @@ function setup({
     },
   } as unknown as MoveAgendaItemMutation;
 
-  const planned = usePlannedMoves({
+  const planned = useDatedMoves({
     setTasks,
     moveTaskMutation,
     moveAgendaItemMutation,
     rescheduleAgendaItemMutation,
     core,
   });
-  return { planned, calls, readTasks, readRows };
+  const flat = useFlatMoves({
+    tasksRef: { current: readTasks() },
+    setTasks,
+    moveTaskMutation,
+    core,
+  });
+  return { planned, flat, calls, readTasks, readRows };
 }
 
 const onDate = (taskId: string, rank: number) =>
@@ -356,7 +374,7 @@ test('drag moveToDate on a header/body sends the day Planned max + 1 for any sou
     ],
   });
 
-  await harness.planned.moveToDateForDrop('x', DATE, 'item-x');
+  await harness.planned.moveToDateForDrop('PLANNED', 'x', DATE, 'item-x');
   const first = harness.calls.reschedule[0];
   assert.deepEqual(first.input, { date: DATE, sort_order: 3 });
   assert.equal(
@@ -365,7 +383,7 @@ test('drag moveToDate on a header/body sends the day Planned max + 1 for any sou
     3,
   );
 
-  await harness.planned.moveToDateForDrop('u', DATE, 'item-u');
+  await harness.planned.moveToDateForDrop('PLANNED', 'u', DATE, 'item-u');
   const second = harness.calls.reschedule[1];
   assert.deepEqual(second.input, { date: DATE, sort_order: 4 });
   assert.equal(
@@ -414,7 +432,7 @@ test('moveToDate + joinDated mix keeps request ranks and painted order', async (
     ],
   });
 
-  await harness.planned.moveToDateForDrop('x', DATE, 'item-x');
+  await harness.planned.moveToDateForDrop('PLANNED', 'x', DATE, 'item-x');
   await harness.planned.joinDated('backlog', datedGroup(['a', 'b', 'x']));
   await harness.planned.joinDated(
     'far',
@@ -504,10 +522,121 @@ test('drag moveToDate on a hovered card keeps its targetRank', async () => {
     ],
   });
 
-  await harness.planned.moveToDateForDrop('x', DATE, 'item-x', 1);
+  await harness.planned.moveToDateForDrop('PLANNED', 'x', DATE, 'item-x', 1);
 
   assert.deepEqual(harness.calls.reschedule[0].input, {
     date: DATE,
     sort_order: 1,
   });
+});
+
+const waitingGroup = (taskIds: string[]): DateGroup => ({
+  ...datedGroup(taskIds),
+  id: `waiting-group:${DATE}`,
+  status: 'WAITING',
+});
+
+const agendaOn = (id: string, date = OTHER_DATE) => ({
+  item_id: `item-${id}`,
+  local_date: date,
+  undated: false,
+});
+
+function plannedSource() {
+  return {
+    tasks: [
+      task({ id: 'w', status: 'WAITING' }),
+      task({ id: 'p', agenda: agendaOn('p') }),
+    ],
+    rows: [
+      onDate('w', 2),
+      row('p', { local_date: OTHER_DATE, agenda_sort_order: 5 }),
+    ],
+  };
+}
+
+test('joinDated to WAITING sends the status and date, painting row and task', async () => {
+  const harness = setup(plannedSource());
+
+  await harness.planned.joinDated('p', waitingGroup(['w']));
+
+  const call = harness.calls.move[0];
+  assert.deepEqual(call.input, {
+    status: 'WAITING',
+    date: DATE,
+    sort_order: 3,
+  });
+  const painted = call.rowsAtCall.find((entry) => entry.task_id === 'p');
+  assert.equal(painted?.local_date, DATE);
+  assert.equal(painted?.agenda_sort_order, 3);
+  const paintedTask = call.tasksAtCall.find((entry) => entry.id === 'p');
+  assert.equal(paintedTask?.status, 'WAITING');
+  assert.deepEqual(paintedTask?.agenda, agendaOn('p', DATE));
+  assert.equal(harness.readRows().length, 2);
+});
+
+test('joinDated to WAITING failure restores a PLANNED source row', async () => {
+  const source = plannedSource();
+  const harness = setup({ ...source, moveError: 'nope' });
+
+  await harness.planned.joinDated('p', waitingGroup(['w']));
+
+  assert.deepEqual(harness.readRows(), source.rows);
+  // `task.agenda` is left to the refetch: the cache clones nested objects.
+  assert.deepEqual(
+    harness.readTasks().map((entry) => [entry.id, entry.status]),
+    [
+      ['w', 'WAITING'],
+      ['p', 'PLANNED'],
+    ],
+  );
+  assert.deepEqual(harness.calls.reconcile.at(-1), {
+    tasks: true,
+    planned: true,
+  });
+  assert.deepEqual(harness.calls.errors, ['nope']);
+});
+
+test('joinDated to WAITING failure removes the row it added', async () => {
+  const tasks = [task({ id: 'ip', status: 'IN_PROGRESS', agenda: null })];
+  const harness = setup({ tasks, rows: [onDate('other', 0)], moveError: 'no' });
+
+  await harness.planned.joinDated('ip', waitingGroup([]));
+
+  assert.equal(
+    harness.calls.move[0].rowsAtCall.some((entry) => entry.task_id === 'ip'),
+    true,
+  );
+  assert.deepEqual(harness.readRows(), [onDate('other', 0)]);
+  assert.deepEqual(harness.readTasks(), tasks);
+});
+
+test('moveToDateForDrop in WAITING ranks after that column only', async () => {
+  const harness = setup({
+    tasks: [
+      task({ id: 'w', status: 'WAITING' }),
+      task({ id: 'p' }),
+      task({ id: 'x', status: 'WAITING', agenda: agendaOn('x') }),
+    ],
+    rows: [
+      onDate('w', 1),
+      onDate('p', 7),
+      row('x', { local_date: OTHER_DATE }),
+    ],
+  });
+
+  await harness.planned.moveToDateForDrop('WAITING', 'x', DATE, 'item-x');
+
+  assert.deepEqual(harness.calls.reschedule[0].input, {
+    date: DATE,
+    sort_order: 2,
+  });
+});
+
+test('a default Waiting join sends the status alone', async () => {
+  const harness = setup(plannedSource());
+
+  await harness.flat.moveTaskToStatus('p', 'WAITING');
+
+  assert.deepEqual(harness.calls.move[0].input, { status: 'WAITING' });
 });

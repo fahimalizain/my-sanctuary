@@ -56,22 +56,20 @@ export async function createScheduledTask(
   const itemId = task.agenda?.item_id ?? null;
 
   await cancelPlannedRead();
-  if (target === 'PLANNED') {
-    setPlannedBoardCache((prev) =>
-      prev
-        ? {
-            ...prev,
-            rows: joinPlannedRowOnDate(
-              prev.rows,
-              task.id,
-              itemId,
-              date,
-              destRank,
-            ),
-          }
-        : prev,
-    );
-  }
+  setPlannedBoardCache((prev) =>
+    prev
+      ? {
+          ...prev,
+          rows: joinPlannedRowOnDate(
+            prev.rows,
+            task.id,
+            itemId,
+            date,
+            destRank,
+          ),
+        }
+      : prev,
+  );
   let patches: TaskPatch[] = [];
   setTasks((prev) => {
     const paint = applyOptimisticCreate(prev, task, target, destRank, {
@@ -88,33 +86,29 @@ export async function createScheduledTask(
     moveData = await moveTask(task.id, { status: target, date });
   } catch (err) {
     setTasks((prev) => restoreTaskPatchesWithMeta(prev, patches).items);
-    if (target === 'PLANNED') {
-      setPlannedBoardCache((prev) =>
-        prev ? { ...prev, rows: removePlannedTask(prev.rows, task.id) } : prev,
-      );
-    }
+    setPlannedBoardCache((prev) =>
+      prev ? { ...prev, rows: removePlannedTask(prev.rows, task.id) } : prev,
+    );
     setActionError(err instanceof Error ? err.message : 'Move failed');
     invalidateAfterFailure();
     return;
   }
 
-  if (target === 'PLANNED') {
-    const agenda = moveData.task.agenda;
-    setPlannedBoardCache((prev) =>
-      prev
-        ? {
-            ...prev,
-            rows: joinPlannedRowOnDate(
-              prev.rows,
-              task.id,
-              agenda?.item_id ?? itemId,
-              agenda?.local_date ?? date,
-              moveData.task.sort_order,
-            ),
-          }
-        : prev,
-    );
-  }
+  const agenda = moveData.task.agenda;
+  setPlannedBoardCache((prev) =>
+    prev
+      ? {
+          ...prev,
+          rows: joinPlannedRowOnDate(
+            prev.rows,
+            task.id,
+            agenda?.item_id ?? itemId,
+            agenda?.local_date ?? date,
+            moveData.task.sort_order,
+          ),
+        }
+      : prev,
+  );
   setTasks((prev) => replaceCachedTask(prev, moveData.task));
   invalidateAfterSuccess();
 }

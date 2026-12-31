@@ -4,7 +4,7 @@ import type { PlannedBoardResponse } from '@/app/types';
 import { queryKeys } from './keys';
 import { queryClient } from '@/lib/queryClient';
 
-// The Board's date-grouped Planned column (ADR 0014). The key lives under
+// The read behind the Board's date-grouped columns (ADR 0014, ADR 0017). The key lives under
 // `agenda.all` on purpose: every task/agenda mutation already invalidates that
 // prefix, so this read refreshes with Home's stream instead of needing its own
 // invalidation list. React-free `queryOptions` factory + hook, like tasks.ts.
