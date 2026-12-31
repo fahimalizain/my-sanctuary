@@ -109,6 +109,8 @@ export function useDatedMoves({
       rollback(patches);
       core.setActionError(core.moveErrorMessage(err));
     } finally {
+      // Unlike the other dated writes, this mutation never refetches the read.
+      core.reconcileAfterSkipped({ planned: true });
       core.endPlannedMove(taskId);
     }
   };

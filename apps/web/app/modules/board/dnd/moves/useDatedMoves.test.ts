@@ -636,10 +636,12 @@ test('a default Waiting join sends the status alone', async () => {
 
 const held = <T = void>() => {
   let release!: (value: T) => void;
-  const promise = new Promise<T>((resolve) => {
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((resolve, fail) => {
     release = resolve;
+    reject = fail;
   });
-  return { promise, release };
+  return { promise, release, reject };
 };
 
 const settled = () => new Promise((resolve) => setImmediate(resolve));
@@ -867,3 +869,53 @@ test('a move settling first does not repaint over one still in flight', async ()
   assert.equal(placement(harness, 'x').date, OTHER_DATE);
   unsubscribe();
 });
+
+for (const moveError of [undefined, 'nope']) {
+  test(`reorderDated ${moveError ? 'failure' : 'success'} refetches once over a foreign read`, async () => {
+    const write = held();
+    const harness = setup({ ...syncSource(), gate: () => write.promise });
+    const stale = readPlanned();
+    const reads: Array<ReturnType<typeof held<PlannedBoardResponse>>> = [];
+    const unsubscribe = new QueryObserver(queryClient, {
+      queryKey: queryKeys.agenda.boardPlanned(),
+      queryFn: () => {
+        reads.push(held<PlannedBoardResponse>());
+        return reads.at(-1)!.promise;
+      },
+      staleTime: Infinity,
+    }).subscribe(() => {});
+
+    const done = harness.planned.reorderDated(
+      'x',
+      datedGroup(['a', 'x']),
+      'item-x',
+      0,
+    );
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.agenda.boardPlanned(),
+    });
+    reads[0].release(stale);
+    await settled();
+    assert.equal(placement(harness, 'x').rank, 1);
+    assert.equal(reads.length, 1);
+
+    if (moveError) write.reject(new Error(moveError));
+    else write.release();
+    await done;
+    assert.equal(reads.length, 2);
+
+    const server = {
+      ...stale,
+      rows: stale.rows.map((entry) =>
+        !moveError && (entry.task_id === 'a' || entry.task_id === 'x')
+          ? { ...entry, agenda_sort_order: entry.task_id === 'x' ? 0 : 1 }
+          : entry,
+      ),
+    };
+    reads[1].release(server);
+    await settled();
+    assert.deepEqual(harness.readRows(), server.rows);
+    assert.equal(reads.length, 2);
+    unsubscribe();
+  });
+}
