@@ -25,7 +25,7 @@ export interface CreateScheduledTaskDeps {
           prev: PlannedBoardResponse | undefined,
         ) => PlannedBoardResponse | undefined),
   ) => void;
-  cancelPlannedRead: () => Promise<void>;
+  cancelPlannedRead: () => void;
   moveTask: (id: string, input: MoveTaskInput) => Promise<MoveTaskResponse>;
   setActionError: (message: string) => void;
   invalidateAfterFailure: () => void;
@@ -55,7 +55,7 @@ export async function createScheduledTask(
   const destRank = defaultMoveRank('OPEN', target, tasksBeforeMove, task.id);
   const itemId = task.agenda?.item_id ?? null;
 
-  await cancelPlannedRead();
+  cancelPlannedRead();
   setPlannedBoardCache((prev) =>
     prev
       ? {

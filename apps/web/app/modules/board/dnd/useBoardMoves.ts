@@ -94,6 +94,8 @@ export function useBoardMoves({
     addMoving: core.addMoving,
     removeMoving: core.removeMoving,
     reconcileAfterSkipped: core.reconcileAfterSkipped,
+    cancelPlannedRead: core.cancelPlannedRead,
+    settleWrite: core.settleWrite,
     performMove: flat.performMove,
     moveTaskToStatus: flat.moveTaskToStatus,
     moveToDate: dated.moveToDate,

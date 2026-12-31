@@ -530,6 +530,8 @@ export function BoardPage() {
     addMoving,
     removeMoving,
     reconcileAfterSkipped,
+    cancelPlannedRead,
+    settleWrite,
     performMove,
     moveTaskToStatus,
     moveToDate,
@@ -739,9 +741,7 @@ export function BoardPage() {
     void queryClient.invalidateQueries({
       queryKey: queryKeys.agenda.current(),
     });
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.agenda.boardPlanned(),
-    });
+    reconcileAfterSkipped({ planned: true });
     return null;
   };
 
@@ -953,10 +953,9 @@ export function BoardPage() {
 
       addMoving(data.task.id);
       try {
-        const moveData = await moveTaskMutation.mutateAsync({
-          id: data.task.id,
-          input: moveBody,
-        });
+        const moveData = await settleWrite(
+          moveTaskMutation.mutateAsync({ id: data.task.id, input: moveBody }),
+        );
         // Move success: merge the authoritative row.
         setTasks((prev) => replaceCachedTask(prev, moveData.task));
         closeTaskForm();
@@ -986,19 +985,15 @@ export function BoardPage() {
         {
           setTasks,
           setPlannedBoardCache,
-          cancelPlannedRead: () =>
-            queryClient.cancelQueries({
-              queryKey: queryKeys.agenda.boardPlanned(),
-            }),
-          moveTask: (id, input) => moveTaskMutation.mutateAsync({ id, input }),
+          cancelPlannedRead,
+          moveTask: (id, input) =>
+            settleWrite(moveTaskMutation.mutateAsync({ id, input })),
           setActionError,
           invalidateAfterFailure: () => {
             reconcileAfterSkipped({ tasks: true, planned: true });
           },
           invalidateAfterSuccess: () => {
-            void queryClient.invalidateQueries({
-              queryKey: queryKeys.agenda.boardPlanned(),
-            });
+            reconcileAfterSkipped({ planned: true });
           },
         },
         {

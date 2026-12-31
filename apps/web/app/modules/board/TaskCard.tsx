@@ -47,10 +47,7 @@ export function SortableTaskCard({
     <div
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
-      className={cn(
-        'transition-opacity',
-        disabled ? 'cursor-progress opacity-60' : isDragging && 'opacity-40',
-      )}
+      className={cn(disabled && 'cursor-progress', isDragging && 'opacity-40')}
       aria-busy={disabled || undefined}
       {...attributes}
       {...listeners}

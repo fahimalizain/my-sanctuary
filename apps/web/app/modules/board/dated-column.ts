@@ -972,6 +972,23 @@ export function markPlannedRowUndated(
   return next;
 }
 
+/** A card arriving in Undated: its row, if any, parks there at the new Board
+ *  rank. */
+export function parkPlannedRow(
+  rows: PlannedBoardRow[],
+  taskId: string,
+  boardSortOrder: number,
+): PlannedBoardRow[] {
+  const row = findPlannedRow(rows, taskId);
+  if (!row) return rows;
+  return upsertPlannedRow(rows, {
+    ...row,
+    undated: true,
+    agenda_sort_order: null,
+    board_sort_order: boardSortOrder,
+  });
+}
+
 /** Drops a task's row. Missing ids return
  *  the input unchanged. */
 export function removePlannedTask(

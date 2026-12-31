@@ -1,9 +1,5 @@
-import {
-  readPlannedBoardCache,
-  setPlannedBoardCache,
-} from '@/app/queries/board';
+import { readPlannedBoardCache } from '@/app/queries/board';
 import { queryKeys } from '@/app/queries/keys';
-import { getPlannedBoard } from '@/lib/api';
 import { queryClient } from '@/lib/queryClient';
 import type {
   AgendaItemRecord,
@@ -19,11 +15,13 @@ import {
   applyDatedJoinTask,
   joinPlannedRowOnDate,
   markPlannedRowUndated,
+  parkPlannedRow,
   movePlannedRowToDate,
   dayRankForDrop,
   datedJoinMoveInput,
   removePlannedTask,
   settlePlannedJoinRow,
+  upsertPlannedRow,
 } from '../../dated-column';
 import type { DateGroup, DatedStatus } from '../../dated-column';
 import type { PlannedRowPatch, TaskPatch } from '../optimistic-move';
@@ -59,7 +57,7 @@ export function useDatedMoves({
     rollbackTasks,
     mergePlannedItem,
     cancelPlannedRead,
-    refreshPlannedBoard,
+    settleWrite,
   } = core;
 
   const rollback = (
@@ -91,16 +89,18 @@ export function useDatedMoves({
     targetRank: number,
   ): Promise<void> => {
     if (!core.beginPlannedMove(taskId)) return;
-    await cancelPlannedRead();
+    cancelPlannedRead();
     const date = group.date!;
     const patches = applyOptimisticPlannedRows((rows) =>
       applyPlannedAgendaMove(rows, date, itemId, targetRank),
     );
     try {
-      const data = await moveAgendaItemMutation.mutateAsync({
-        id: itemId,
-        input: { sort_order: targetRank },
-      });
+      const data = await settleWrite(
+        moveAgendaItemMutation.mutateAsync({
+          id: itemId,
+          input: { sort_order: targetRank },
+        }),
+      );
       mergePlannedItem(data.item);
       void queryClient.invalidateQueries({
         queryKey: queryKeys.agenda.current(),
@@ -124,7 +124,7 @@ export function useDatedMoves({
     if (!core.beginPlannedMove(taskId)) {
       return { error: 'Another move is already in progress' };
     }
-    await cancelPlannedRead();
+    cancelPlannedRead();
     const rank = dropStatus
       ? dayRankForDrop(
           readPlannedBoardCache()?.rows ?? [],
@@ -139,10 +139,12 @@ export function useDatedMoves({
     const input: RescheduleAgendaItemInput =
       rank === undefined ? { date } : { date, sort_order: rank };
     try {
-      const data = await rescheduleAgendaItemMutation.mutateAsync({
-        id: itemId,
-        input,
-      });
+      const data = await settleWrite(
+        rescheduleAgendaItemMutation.mutateAsync({
+          id: itemId,
+          input,
+        }),
+      );
       mergePlannedItem(data.item);
       return { item: data.item };
     } catch (err) {
@@ -179,15 +181,17 @@ export function useDatedMoves({
     if (!core.beginPlannedMove(taskId)) {
       return { error: 'Another move is already in progress' };
     }
-    await cancelPlannedRead();
+    cancelPlannedRead();
     const patches = applyOptimisticPlannedRows((rows) =>
       markPlannedRowUndated(rows, itemId),
     );
     try {
-      const data = await rescheduleAgendaItemMutation.mutateAsync({
-        id: itemId,
-        input: { unschedule: true },
-      });
+      const data = await settleWrite(
+        rescheduleAgendaItemMutation.mutateAsync({
+          id: itemId,
+          input: { unschedule: true },
+        }),
+      );
       mergePlannedItem(data.item, true);
       return { item: data.item };
     } catch (err) {
@@ -205,7 +209,7 @@ export function useDatedMoves({
     targetRank: number,
   ): Promise<void> => {
     if (!core.beginPlannedMove(taskId)) return;
-    await cancelPlannedRead();
+    cancelPlannedRead();
     const peers = idsOfStatus('PLANNED');
     const rowPatches = applyOptimisticPlannedRows((rows) =>
       applyPlannedBoardReorder(rows, taskId, targetRank, peers),
@@ -214,10 +218,12 @@ export function useDatedMoves({
       applyOptimisticMove(prev, taskId, 'PLANNED', targetRank),
     );
     try {
-      const data = await moveTaskMutation.mutateAsync({
-        id: taskId,
-        input: { status: 'PLANNED', sort_order: targetRank },
-      });
+      const data = await settleWrite(
+        moveTaskMutation.mutateAsync({
+          id: taskId,
+          input: { status: 'PLANNED', sort_order: targetRank },
+        }),
+      );
       setTasks((prev) => replaceCachedTask(prev, data.task));
       core.patchPlannedRows((rows) =>
         rows.map((row) =>
@@ -240,7 +246,7 @@ export function useDatedMoves({
     targetRank?: number,
   ): Promise<void> => {
     if (!core.beginPlannedMove(taskId)) return;
-    await cancelPlannedRead();
+    cancelPlannedRead();
     const date = group.date!;
     const { status } = group;
 
@@ -278,10 +284,12 @@ export function useDatedMoves({
     }
 
     try {
-      const data = await moveTaskMutation.mutateAsync({
-        id: taskId,
-        input,
-      });
+      const data = await settleWrite(
+        moveTaskMutation.mutateAsync({
+          id: taskId,
+          input,
+        }),
+      );
       const agenda = data.task.agenda;
       core.patchPlannedRows((rows) =>
         settlePlannedJoinRow(
@@ -311,49 +319,82 @@ export function useDatedMoves({
     targetRank: number,
   ): Promise<void> => {
     if (!core.beginPlannedMove(taskId)) return;
-    await cancelPlannedRead();
-    let first: MoveTaskResponse;
-    try {
-      first = await moveTaskMutation.mutateAsync({
-        id: taskId,
-        input: { status: 'PLANNED', sort_order: targetRank },
-      });
-    } catch (err) {
-      core.setActionError(core.moveErrorMessage(err));
-      core.endPlannedMove(taskId);
-      return;
-    }
+    cancelPlannedRead();
 
-    let board;
+    const active = core.readTasksCache().find((task) => task.id === taskId);
+    const beforeRow = readPlannedBoardCache()?.rows.find(
+      (row) => row.task_id === taskId,
+    );
+    const taskPatches = core.applyTaskUpdate((prev) =>
+      applyOptimisticMove(prev, taskId, 'PLANNED', targetRank).map((task) =>
+        task.id === taskId && task.agenda
+          ? { ...task, agenda: { ...task.agenda, undated: true } }
+          : task,
+      ),
+    );
+    const rowPatches = applyOptimisticPlannedRows((rows) =>
+      parkPlannedRow(rows, taskId, targetRank),
+    );
+
     try {
-      board = await getPlannedBoard();
-    } catch (err) {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
-      refreshPlannedBoard();
-      core.setActionError(
-        `Moved to Planned, but could not move it to Undated: ${core.moveErrorMessage(err)}`,
+      let first: MoveTaskResponse;
+      try {
+        first = await settleWrite(
+          moveTaskMutation.mutateAsync({
+            id: taskId,
+            input: { status: 'PLANNED', sort_order: targetRank },
+          }),
+        );
+      } catch (err) {
+        rollback(rowPatches, taskPatches);
+        core.setActionError(core.moveErrorMessage(err));
+        core.reconcileAfterSkipped({ tasks: true, planned: true });
+        return;
+      }
+
+      // `agenda` is omitted when the server could not read the row back.
+      const agenda =
+        first.task.agenda !== undefined ? first.task.agenda : active?.agenda;
+      if (!agenda || agenda.undated) {
+        setTasks((prev) => replaceCachedTask(prev, first.task));
+        core.patchPlannedRows((rows) =>
+          parkPlannedRow(rows, taskId, first.task.sort_order),
+        );
+        core.reconcileAfterSkipped({ planned: true });
+        return;
+      }
+
+      // The read the move just triggered still has the dated row.
+      cancelPlannedRead();
+      setTasks((prev) =>
+        replaceCachedTask(prev, {
+          ...first.task,
+          agenda: { ...agenda, undated: true },
+        }),
       );
-      core.endPlannedMove(taskId);
-      return;
-    }
-    setPlannedBoardCache(board);
-    setTasks((prev) => replaceCachedTask(prev, first.task));
-    const row = board.rows.find((entry) => entry.task_id === taskId);
-    if (!row || row.undated || !row.item_id) {
-      core.endPlannedMove(taskId);
-      return;
-    }
-    try {
-      const data = await rescheduleAgendaItemMutation.mutateAsync({
-        id: row.item_id,
-        input: { unschedule: true },
-      });
-      mergePlannedItem(data.item, true);
-    } catch (err) {
-      core.setActionError(
-        `Moved to Planned, but could not move it to Undated: ${core.moveErrorMessage(err)}`,
-      );
-      refreshPlannedBoard();
+      try {
+        const data = await settleWrite(
+          rescheduleAgendaItemMutation.mutateAsync({
+            id: agenda.item_id,
+            input: { unschedule: true },
+          }),
+        );
+        mergePlannedItem(data.item, true);
+      } catch (err) {
+        core.setActionError(
+          `Moved to Planned, but could not move it to Undated: ${core.moveErrorMessage(err)}`,
+        );
+        setTasks((prev) => replaceCachedTask(prev, { ...first.task, agenda }));
+        if (beforeRow) {
+          core.patchPlannedRows((rows) =>
+            upsertPlannedRow(rows, {
+              ...beforeRow,
+              board_sort_order: first.task.sort_order,
+            }),
+          );
+        }
+        core.reconcileAfterSkipped({ planned: true });
+      }
     } finally {
       core.endPlannedMove(taskId);
     }

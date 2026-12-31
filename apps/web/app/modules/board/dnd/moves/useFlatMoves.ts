@@ -34,10 +34,9 @@ export function useFlatMoves({
     core.setActionError(null);
     core.addMoving(taskId);
     try {
-      const data = await moveTaskMutation.mutateAsync({
-        id: taskId,
-        input: body,
-      });
+      const data = await core.settleWrite(
+        moveTaskMutation.mutateAsync({ id: taskId, input: body }),
+      );
       onSuccess(data);
       return null;
     } catch (err) {

@@ -203,13 +203,28 @@ export function useMoveCore({
     );
   };
 
-  const cancelPlannedRead = (): Promise<void> =>
-    queryClient.cancelQueries({ queryKey: queryKeys.agenda.boardPlanned() });
+  // Synchronous on purpose: the revert happens inside `cancelQueries`, and the
+  // optimistic paint must share the drop event's React batch or the drop
+  // animation targets the card's old slot.
+  const cancelPlannedRead = (): void => {
+    const queryKey = queryKeys.agenda.boardPlanned();
+    if (queryClient.getQueryState(queryKey)?.fetchStatus === 'fetching') {
+      pendingReconcileRef.current.planned = true;
+    }
+    void queryClient.cancelQueries({ queryKey });
+  };
 
-  const refreshPlannedBoard = (): void => {
-    void queryClient.invalidateQueries({
-      queryKey: queryKeys.agenda.boardPlanned(),
-    });
+  /** Awaits one move's write. A read started by its settling must not repaint
+   *  over the other moves still in flight, so it is deferred until idle. */
+  const settleWrite = async <T>(request: Promise<T>): Promise<T> => {
+    try {
+      return await request;
+    } finally {
+      if (inFlightRef.current.total > 1) {
+        cancelPlannedRead();
+        pendingReconcileRef.current.planned = true;
+      }
+    }
   };
 
   return {
@@ -229,7 +244,7 @@ export function useMoveCore({
     rollbackPlannedRows,
     mergePlannedItem,
     cancelPlannedRead,
-    refreshPlannedBoard,
+    settleWrite,
   };
 }
 
