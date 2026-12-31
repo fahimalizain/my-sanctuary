@@ -1,7 +1,7 @@
-//! `GET /api/board/planned` — the date-grouped Planned Board read (ADR 0014).
+//! `GET /api/board/planned` — the date-grouped Board read (ADR 0014, 0017).
 //!
-//! The Planned column is rendered as date groups: every living `PLANNED` task
-//! is either **dated** (it holds an `agenda_items` row before the planning
+//! The Planned and Waiting columns are rendered as date groups: every living
+//! `PLANNED` or `WAITING` task is either **dated** (it holds an `agenda_items` row before the planning
 //! horizon) or **undated** (rowless, or its row sits at/after the horizon —
 //! ADR 0013's "undated is a region" rule). The grouping is computed here, on
 //! the server, so the browser never re-derives it from raw `local_date`
@@ -15,11 +15,11 @@ use std::collections::HashMap;
 use crate::agenda::{planning_horizon_date, user_today, AgendaError, AGENDA_KIND_TASK};
 use crate::models::{AgendaItem, Task};
 use crate::repo::{AgendaItemRepo, CalendarRepo, TaskRepo};
-use crate::tasks::TASK_STATUS_PLANNED;
+use crate::tasks::{TASK_STATUS_PLANNED, TASK_STATUS_WAITING};
 
 /// Response envelope for `GET /api/board/planned`: the server-computed civil
 /// `today`/`time_zone` (same "home zone" contract as `GET /api/agenda`) and
-/// one row per living `PLANNED` task.
+/// one row per living `PLANNED` or `WAITING` task.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PlannedBoardResponse {
     /// `YYYY-MM-DD` — civil today in `time_zone`.
@@ -31,7 +31,7 @@ pub struct PlannedBoardResponse {
     pub rows: Vec<PlannedBoardRow>,
 }
 
-/// One living `PLANNED` task on the date-grouped Planned column.
+/// One living `PLANNED` or `WAITING` task on its date-grouped column.
 ///
 /// `item_id`/`local_date`/`agenda_sort_order` come from the task's single
 /// `agenda_items` row of kind `task`; all three are `None` when the task is
@@ -52,15 +52,15 @@ pub struct PlannedBoardRow {
     pub local_date: Option<String>,
     /// The agenda row's rank inside its date pile, or `None` when rowless.
     pub agenda_sort_order: Option<i64>,
-    /// The task's Planned-column board rank (`tasks.sort_order`) — always
+    /// The task's board rank (`tasks.sort_order`) — always
     /// present, used for the undated region's order.
     pub board_sort_order: i64,
     /// ADR 0013: `true` for rowless tasks and for rows at/after the horizon.
     pub undated: bool,
 }
 
-/// `GET /api/board/planned` → every living `PLANNED` task of `user_id`, with
-/// its agenda row (if any) and the server-computed undated flag.
+/// `GET /api/board/planned` → every living `PLANNED` or `WAITING` task of
+/// `user_id`, with its agenda row (if any) and the server-computed undated flag.
 ///
 /// Reads: one `list_by_user_id` for the tasks, one batched `list_by_refs` for
 /// their agenda rows (`kind = task`, any date), one `list_by_user_id` inside
@@ -75,20 +75,19 @@ pub async fn get_planned_board(
     let (today, time_zone) = user_today(calendars, user_id, now_unix).await?;
     let horizon = planning_horizon_date(&today)?;
 
-    // One row per living PLANNED task. `list_by_user_id` already filters
-    // soft-deleted rows; the status filter is the Planned column.
-    let planned: Vec<Task> = tasks
+    // `list_by_user_id` already filters soft-deleted rows.
+    let scheduled: Vec<Task> = tasks
         .list_by_user_id(user_id)
         .await?
         .into_iter()
-        .filter(|task| task.status == TASK_STATUS_PLANNED)
+        .filter(|task| task.status == TASK_STATUS_PLANNED || task.status == TASK_STATUS_WAITING)
         .collect();
 
-    // One batched membership read for every planned task, on any date. The
+    // One batched membership read for every such task, on any date. The
     // `(user_id, ref_id) WHERE kind = 'task'` invariant means at most one row
     // per task; `or_insert` keeps this read deterministic even if a
     // hand-edited duplicate ever slips in.
-    let ref_ids: Vec<String> = planned.iter().map(|task| task.id.clone()).collect();
+    let ref_ids: Vec<String> = scheduled.iter().map(|task| task.id.clone()).collect();
     let mut item_by_ref: HashMap<String, AgendaItem> = HashMap::new();
     for item in agenda
         .list_by_refs(user_id, AGENDA_KIND_TASK, &ref_ids)
@@ -102,7 +101,7 @@ pub async fn get_planned_board(
 
     let mut dated_rows: Vec<PlannedBoardRow> = Vec::new();
     let mut undated_rows: Vec<PlannedBoardRow> = Vec::new();
-    for task in planned {
+    for task in scheduled {
         let item = item_by_ref.get(&task.id);
         let local_date = item.map(|row| row.local_date.clone());
         let undated = match local_date.as_deref() {

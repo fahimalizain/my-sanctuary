@@ -8,6 +8,10 @@ Date: 2026-11-20
 > makes the Board's Planned column read and write that split. Every other
 > column keeps its flat `tasks.sort_order` behavior.
 >
+> Amendment (2026-12-31): ADR 0017 makes `GET /api/board/planned` return
+> `WAITING` rows too, and gives the Waiting column date groups with its own
+> rules.
+>
 > Amendment (2026-12-28): a lifted Planned card always keeps a same-height
 > ghost in its source slot, including while another group or flat column is
 > previewed; only placeholder insertion moves layout. Hovering its own group

@@ -9,6 +9,9 @@ Date: 2026-11-16
 > superseded: a status transition never moves a dated row, and leaving
 > `WAITING` for `OPEN`/`PLANNED` no longer shelves the row by itself. See
 > `docs/adr/0013-task-status-and-agenda-date.md`.
+>
+> Amended by ADR 0017 (2026-12-31). The Board's Waiting column is grouped by
+> date, so a plain hand-off no longer shows at the top of the column.
 
 ## Context
 
