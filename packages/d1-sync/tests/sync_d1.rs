@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use api_core::models::{GoogleCalendar, NewCalendarEvent, WatchChannel};
 use api_core::oauth::{HttpClient, HttpError};
 use api_core::repo::{CalendarEventRepo, CalendarRepo};
+use api_core::digest::{DirtyConsumer, DirtyDay};
 use api_core::DigestRepo;
 use api_core::time::unix_secs_to_rfc3339;
 use api_core::token::GoogleAccess;
@@ -376,6 +377,15 @@ fn d1_cron_published_only_after_health_commit() {
         stored.last_success_at.as_deref(),
         Some("2023-11-14T22:13:20Z")
     );
+}
+
+/// The current marks for `dates`, as a rebuild would have listed them.
+fn listed(digest: &d1_sync::SqliteDigestRepo, dates: &[String]) -> Vec<DirtyDay> {
+    pollster::block_on(digest.list_dirty_days("u-1", DirtyConsumer::Digest, 10_000))
+        .expect("list")
+        .into_iter()
+        .filter(|day| dates.contains(&day.local_date))
+        .collect()
 }
 
 fn sample_new_event(google_event_id: &str, title: &str) -> NewCalendarEvent {
@@ -1030,14 +1040,11 @@ fn d1_batch_upsert_dirties_the_union_of_three_spans() {
     existing.start_time = "2026-09-01T10:00:00Z".to_string();
     existing.end_time = "2026-09-01T11:00:00Z".to_string();
     pollster::block_on(h.events.upsert(existing, NOW_RFC)).expect("seed a");
-    pollster::block_on(digest.clear_dirty(
-        "u-1",
-        &[
+    pollster::block_on(digest.clear_dirty("u-1", &listed(&digest, &[
             "2026-08-31".to_string(),
             "2026-09-01".to_string(),
             "2026-09-02".to_string(),
-        ],
-    ))
+        ])))
     .expect("clear");
 
     let mut moved = sample_new_event("g-a", "A moved");
@@ -1118,14 +1125,11 @@ fn d1_calendar_soft_delete_dirties_its_living_events_days() {
 
     // A second delete is a no-op: the calendar is already gone, so its owner is
     // no longer resolvable and nothing is re-marked.
-    pollster::block_on(digest.clear_dirty(
-        "u-1",
-        &[
+    pollster::block_on(digest.clear_dirty("u-1", &listed(&digest, &[
             "2026-09-09".to_string(),
             "2026-09-10".to_string(),
             "2026-09-11".to_string(),
-        ],
-    ))
+        ])))
     .expect("clear");
     pollster::block_on(h.calendars.delete("cal-1", NOW_RFC)).expect("delete again");
     assert!(
@@ -1539,7 +1543,7 @@ fn d1_digest_replace_day_and_dirty_mark_round_trip() {
     }
 
     // Clearing the day's dirty rows is what the tick does after a rebuild.
-    pollster::block_on(digest.clear_dirty("u-1", &["2026-08-18".to_string()])).expect("clear");
+    pollster::block_on(digest.clear_dirty("u-1", &listed(&digest, &["2026-08-18".to_string()]))).expect("clear");
     assert_eq!(
         pollster::block_on(digest.count_dirty("u-1")).expect("count"),
         2
@@ -1657,9 +1661,12 @@ fn d1_event_distribution_round_trip_and_preserve_on_upsert() {
 
     // List/count/clear round-trip, then prove a distribution-only user is
     // picked up by the shared work-order query.
-    pollster::block_on(digest.clear_distribution_dirty("u-1", &distribution_dirty))
+    // The re-upsert re-marked those days, so only a fresh listing clears them.
+    let remarked =
+        pollster::block_on(digest.list_distribution_dirty("u-1", 100)).expect("relist");
+    pollster::block_on(digest.clear_distribution_dirty("u-1", &remarked))
         .expect("clear distribution");
-    pollster::block_on(digest.clear_dirty("u-1", &digest_dirty)).expect("clear digest");
+    pollster::block_on(digest.clear_dirty("u-1", &listed(&digest, &digest_dirty))).expect("clear digest");
     pollster::block_on(digest.mark_distribution_dirty(
         "u-1",
         &["2026-08-20".to_string(), "2026-08-21".to_string()],
@@ -1674,7 +1681,9 @@ fn d1_event_distribution_round_trip_and_preserve_on_upsert() {
             .collect::<Vec<_>>(),
         vec!["2026-08-20", "2026-08-21"]
     );
-    assert!(listed.iter().all(|day| day.enqueued_at == NOW_RFC));
+    assert!(listed
+        .iter()
+        .all(|day| day.enqueued_at.starts_with(&format!("{NOW_RFC}#"))));
     assert_eq!(
         pollster::block_on(digest.count_distribution_dirty("u-1")).expect("count"),
         2
@@ -1705,7 +1714,7 @@ fn d1_event_distribution_round_trip_and_preserve_on_upsert() {
         vec!["2026-08-20"],
         "the re-marked day survives a clear fenced on the older stamp"
     );
-    assert_eq!(relisted[0].enqueued_at, later);
+    assert!(relisted[0].enqueued_at.starts_with(&format!("{later}#")));
     assert_eq!(
         pollster::block_on(digest.users_with_work(5)).expect("work"),
         vec!["u-1".to_string()],
@@ -1977,3 +1986,31 @@ fn d1_restoring_a_calendar_marks_its_events_days() {
         assert_eq!(pending(), (3, 3), "restore {restore} marks the event's days");
     }
 }
+
+#[test]
+fn d1_clear_keeps_a_mark_written_after_the_listing() {
+    let h = open_harness().expect("harness");
+    let digest = h.digest();
+    let day = vec!["2026-08-20".to_string()];
+    let mark = |consumer, now: &str| {
+        pollster::block_on(digest.mark_dirty_days("u-1", consumer, &day, now)).expect("mark")
+    };
+    for consumer in [DirtyConsumer::Digest, DirtyConsumer::Distribution] {
+        let list = || {
+            pollster::block_on(digest.list_dirty_days("u-1", consumer, 10)).expect("list")
+        };
+        let clear = |days: &[DirtyDay]| {
+            pollster::block_on(digest.clear_dirty_days("u-1", consumer, days)).expect("clear")
+        };
+        for later_now in ["2023-11-14T00:00:00Z", NOW_RFC] {
+            mark(consumer, NOW_RFC);
+            let stale = list();
+            mark(consumer, later_now);
+            clear(&stale);
+            assert_eq!(list().len(), 1, "{later_now}");
+        }
+        clear(&list());
+        assert!(list().is_empty());
+    }
+}
+

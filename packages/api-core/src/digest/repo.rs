@@ -54,13 +54,15 @@ pub struct DirtyDay {
     pub enqueued_at: String,
 }
 
-/// Marks days dirty for one consumer. `enqueued_at` is refreshed on conflict so
-/// the newest cause wins (the tick does not care *when*, only *that*).
+/// Marks days dirty for one consumer. `enqueued_at` is replaced on conflict and
+/// carries a random suffix, so every mark write has its own stamp: `now` is
+/// captured before a sync writes and is shared by its pages, and
+/// [`DIRTY_DAYS_CLEAR_SQL`] must never match a mark it did not list.
 ///
 /// Binds: user_id, consumer, local_date, enqueued_at (4 per row).
 pub const DIRTY_DAYS_MARK_SQL: &str = "
     INSERT INTO dirty_days (user_id, consumer, local_date, enqueued_at)
-    VALUES (?, ?, ?, ?)
+    VALUES (?, ?, ?, ? || '#' || lower(hex(randomblob(8))))
     ON CONFLICT(user_id, consumer, local_date) DO UPDATE SET enqueued_at = excluded.enqueued_at
 ";
 
@@ -187,7 +189,7 @@ pub fn build_mark_dirty_days_sql(
         if index > 0 {
             sql.push(',');
         }
-        sql.push_str("(?,?,?,?)");
+        sql.push_str("(?,?,?,?||'#'||lower(hex(randomblob(8))))");
         args.push(user_id.to_string());
         args.push(consumer.as_str().to_string());
         args.push(date.clone());
@@ -212,17 +214,10 @@ pub const DIRTY_DAYS_LIST_SQL: &str = "
 pub const DIRTY_DAYS_COUNT_SQL: &str =
     "SELECT COUNT(*) AS dirty_days FROM dirty_days WHERE user_id = ? AND consumer = ?";
 
-/// Clears one day for one consumer, but only while its stamp is still the one
-/// that was listed: a concurrent re-mark bumps `enqueued_at`, so `<= ?` leaves
-/// the newer mark in place. Idempotent — a missing/advanced row deletes
-/// nothing.
+/// Clears one day for one consumer, only while it still carries the exact stamp
+/// that was listed. A re-mark replaces the stamp, so it survives. Idempotent.
 pub const DIRTY_DAYS_CLEAR_SQL: &str =
-    "DELETE FROM dirty_days WHERE user_id = ? AND consumer = ? AND local_date = ? AND enqueued_at <= ?";
-
-/// Date-only clear (no stamp fence) — the digest rebuild path does not carry
-/// `enqueued_at`. Binds: user_id, consumer, local_date.
-pub const DIRTY_DAYS_CLEAR_UNSTAMPED_SQL: &str =
-    "DELETE FROM dirty_days WHERE user_id = ? AND consumer = ? AND local_date = ?";
+    "DELETE FROM dirty_days WHERE user_id = ? AND consumer = ? AND local_date = ? AND enqueued_at = ?";
 
 /// Users with work: a dirty day for either consumer, or a job still `running`
 /// (so a stuck job is always picked up again).
@@ -1014,9 +1009,8 @@ pub trait DigestRepo: Send + Sync {
     /// list was read. Empty = no-op. Idempotent.
     ///
     /// **Concurrency guard:** the delete is fenced on the listed `enqueued_at`
-    /// (`... AND enqueued_at <= ?`), so a day an event write re-marked while
-    /// this batch ran keeps its newer stamp and is rebuilt again on the next
-    /// tick instead of being lost.
+    /// (`... AND enqueued_at = ?`), so a day re-marked while this batch ran
+    /// has a different stamp and is rebuilt again on the next tick.
     async fn clear_dirty_days(
         &self,
         user_id: &str,
@@ -1046,10 +1040,12 @@ pub trait DigestRepo: Send + Sync {
     async fn count_dirty(&self, user_id: &str) -> Result<i64, RepoError> {
         self.count_dirty_days(user_id, DirtyConsumer::Digest).await
     }
-    /// Drops digest dirty rows for the days a caller just rebuilt. Date-only:
-    /// no stamp fence (the digest rebuild does not carry `enqueued_at`). Empty
-    /// `dates` is a no-op.
-    async fn clear_dirty(&self, user_id: &str, dates: &[String]) -> Result<(), RepoError>;
+    /// Drops the digest marks a caller listed **before** loading the events it
+    /// rebuilt from (see [`Self::clear_dirty_days`]).
+    async fn clear_dirty(&self, user_id: &str, days: &[DirtyDay]) -> Result<(), RepoError> {
+        self.clear_dirty_days(user_id, DirtyConsumer::Digest, days)
+            .await
+    }
 
     /// Upserts distribution dirty days (`enqueued_at` refreshed). Empty `dates`
     /// is a no-op.
@@ -1222,7 +1218,6 @@ mod tests {
             DIRTY_DAYS_LIST_SQL,
             DIRTY_DAYS_COUNT_SQL,
             DIRTY_DAYS_CLEAR_SQL,
-            DIRTY_DAYS_CLEAR_UNSTAMPED_SQL,
         ] {
             assert!(sql.contains("dirty_days"), "{sql}");
         }
@@ -1231,10 +1226,8 @@ mod tests {
         assert!(DIRTY_DAYS_LIST_SQL.contains("ORDER BY local_date"));
         assert!(DIRTY_DAYS_COUNT_SQL.contains("COUNT(*) AS dirty_days"));
         assert!(DIRTY_DAYS_CLEAR_SQL.contains("consumer = ?"));
-        assert!(DIRTY_DAYS_CLEAR_SQL.contains("enqueued_at <= ?"));
+        assert!(DIRTY_DAYS_CLEAR_SQL.contains("enqueued_at = ?"));
         assert_eq!(DIRTY_DAYS_CLEAR_SQL.matches('?').count(), 4);
-        assert_eq!(DIRTY_DAYS_CLEAR_UNSTAMPED_SQL.matches('?').count(), 3);
-        assert!(!DIRTY_DAYS_CLEAR_UNSTAMPED_SQL.contains("enqueued_at"));
     }
 
     #[test]

@@ -707,8 +707,7 @@ impl CalendarEventRepo for D1CalendarEventRepo {
             &event.calendar_id,
             &event.google_event_id,
         )
-        .await
-        .unwrap_or(None);
+        .await?;
         let user_id = crate::db::calendar_owner(&self.db, &event.calendar_id).await?;
         let new_span = OwnedSpan::from_event(&event);
         let mut spans: Vec<EventSpan<'_>> = vec![new_span.as_span()];
@@ -1202,11 +1201,9 @@ impl D1CalendarEventRepo {
             .collect();
         let mut stored = Vec::new();
         for chunk in google_event_ids.chunks(api_core::digest::DIGEST_EVENT_SPANS_MAX_IDS) {
-            // A failed lookup leaves the events looking new, so they are marked.
-            let Ok(rows) = crate::db::stored_event_spans(&self.db, calendar_id, chunk).await else {
-                continue;
-            };
-            stored.extend(rows);
+            // A failed lookup fails the write: a moved event's old days would
+            // otherwise go unmarked.
+            stored.extend(crate::db::stored_event_spans(&self.db, calendar_id, chunk).await?);
         }
         Ok(DirtyChunk {
             user_id: Some(user_id),

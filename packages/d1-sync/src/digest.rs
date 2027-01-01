@@ -17,7 +17,7 @@ use api_core::digest::repo::{
     DIGEST_LOAD_EVENTS_SQL, DIGEST_NIGHT_INSERT_CHUNK_SIZE, DIGEST_PRIMARY_TIME_ZONE_SQL,
     DIGEST_RECLASSIFY_BATCH_SQL, DIGEST_SET_CATEGORY_SQL, DIGEST_SLEEP_TARGET_PARAMS_SQL,
     DIGEST_UNSTAMPED_BATCH_SQL, DIGEST_UPSERT_JOB_STATUS_SQL, DIGEST_UPSERT_META_SQL,
-    DIGEST_USERS_WITH_WORK_SQL, DIRTY_DAYS_CLEAR_SQL, DIRTY_DAYS_CLEAR_UNSTAMPED_SQL,
+    DIGEST_USERS_WITH_WORK_SQL, DIRTY_DAYS_CLEAR_SQL,
     DIRTY_DAYS_COUNT_SQL, DIRTY_DAYS_LIST_SQL, DIRTY_DAYS_MARK_CHUNK_SIZE,
     DISTRIBUTION_EVENT_UPDATE_SQL,
 };
@@ -269,22 +269,6 @@ impl DigestRepo for SqliteDigestRepo {
                 &conn,
                 DIRTY_DAYS_CLEAR_SQL,
                 &[&user_id, &consumer, &day.local_date, &day.enqueued_at],
-            )?;
-        }
-        Ok(())
-    }
-
-    async fn clear_dirty(&self, user_id: &str, dates: &[String]) -> Result<(), RepoError> {
-        if dates.is_empty() {
-            return Ok(());
-        }
-        let conn = lock(&self.db)?;
-        let consumer = DirtyConsumer::Digest.as_str();
-        for date in dates {
-            exec(
-                &conn,
-                DIRTY_DAYS_CLEAR_UNSTAMPED_SQL,
-                &[&user_id, &consumer, date],
             )?;
         }
         Ok(())

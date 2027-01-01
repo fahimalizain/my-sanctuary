@@ -76,6 +76,11 @@ pub struct FakeState {
     /// Every `(from, to)` window `load_events_touching` was asked for.
     pub load_windows: Vec<(String, String)>,
     pub mark_dirty_fails: bool,
+    /// Numbers mark writes, mirroring the SQL's per-write stamp suffix.
+    pub mark_seq: u64,
+    /// A sync committing while a tick is loading events: re-marks these dates
+    /// for both consumers under this `now`, once.
+    pub remark_on_load: Option<(Vec<String>, String)>,
     pub rules_broken: Option<String>,
     /// A taxonomy edit that lands **while** the tick is rebuilding: `replace_day`
     /// flips the reclassify job back to `running`, so the clear step must see a
@@ -153,12 +158,14 @@ impl DigestRepo for FakeDigestRepo {
             return Err(backend("mark_dirty failed"));
         }
         assert_eq!(user_id, state.user_id, "one user per fake");
-        let queue = match consumer {
-            DirtyConsumer::Digest => &mut state.dirty,
-            DirtyConsumer::Distribution => &mut state.distribution_dirty,
-        };
         for date in dates {
-            queue.insert(date.clone(), now_rfc3339.to_string());
+            state.mark_seq += 1;
+            let stamp = format!("{now_rfc3339}#{}", state.mark_seq);
+            let queue = match consumer {
+                DirtyConsumer::Digest => &mut state.dirty,
+                DirtyConsumer::Distribution => &mut state.distribution_dirty,
+            };
+            queue.insert(date.clone(), stamp);
         }
         Ok(())
     }
@@ -212,23 +219,9 @@ impl DigestRepo for FakeDigestRepo {
             DirtyConsumer::Distribution => &mut state.distribution_dirty,
         };
         for day in days {
-            // Guarded delete, mirroring the SQL: only the listed stamp (or an
-            // older one) goes, so a concurrent re-mark survives this pass.
-            let removable = queue
-                .get(&day.local_date)
-                .is_some_and(|stamp| stamp.as_str() <= day.enqueued_at.as_str());
-            if removable {
+            if queue.get(&day.local_date) == Some(&day.enqueued_at) {
                 queue.remove(&day.local_date);
             }
-        }
-        Ok(())
-    }
-
-    async fn clear_dirty(&self, user_id: &str, dates: &[String]) -> Result<(), RepoError> {
-        let mut state = self.state.lock().expect("fake lock");
-        assert_eq!(user_id, state.user_id);
-        for date in dates {
-            state.dirty.remove(date);
         }
         Ok(())
     }
@@ -291,6 +284,12 @@ impl DigestRepo for FakeDigestRepo {
         from_date: &str,
         to_date: &str,
     ) -> Result<Vec<DigestEvent>, RepoError> {
+        let remark = self.state().remark_on_load.take();
+        if let Some((dates, now)) = remark {
+            for consumer in [DirtyConsumer::Digest, DirtyConsumer::Distribution] {
+                self.mark_dirty_days("u-1", consumer, &dates, &now).await?;
+            }
+        }
         let mut state = self.state.lock().expect("fake lock");
         assert_eq!(user_id, state.user_id);
         // The window is recorded (not filtered): the tests assert how many
@@ -1879,7 +1878,7 @@ fn a_stamped_distribution_clear_keeps_a_newer_remark() {
     );
 
     let fresh = poll(repo.list_distribution_dirty("u-1", 10)).expect("list");
-    assert_eq!(fresh[0].enqueued_at, "t2");
+    assert!(fresh[0].enqueued_at.starts_with("t2#"));
     poll(repo.clear_distribution_dirty("u-1", &fresh)).expect("fresh clear");
     assert!(
         repo.distribution_dirty_dates().is_empty(),
@@ -2291,3 +2290,75 @@ fn no_distribution_work_does_not_start_the_job() {
         "the stored value stays NULL"
     );
 }
+
+#[test]
+fn a_mark_written_during_a_rebuild_survives_its_clear() {
+    // No re-mark (the day retires), then an older and an equal `now` than the
+    // listed mark's, on the dirty rebuild, backfill and distribution paths.
+    let listed_now = "2026-01-05T00:00:00Z";
+    let day = vec!["2026-01-02".to_string()];
+    for (consumer, backfill) in [
+        (DirtyConsumer::Digest, false),
+        (DirtyConsumer::Digest, true),
+        (DirtyConsumer::Distribution, false),
+    ] {
+        for remark in [None, Some("2026-01-01T00:00:00Z"), Some(listed_now)] {
+            let repo = FakeDigestRepo::new("u-1");
+            repo.mutate(|state| {
+                state.events = day_events("2026-01-02", "2026-01-02");
+                state.jobs.insert(
+                    JOB_BACKFILL.to_string(),
+                    if backfill { running_job() } else { done_job() },
+                );
+            });
+            poll(repo.mark_dirty_days("u-1", consumer, &day, listed_now)).expect("mark");
+            repo.mutate(|state| {
+                state.remark_on_load = remark.map(|now| (day.clone(), now.to_string()));
+            });
+            let taxonomy = FakeTaxonomyRepo::empty();
+
+            let report = poll(run_digest_tick_user(&repo, &taxonomy, "u-1", 7, today()));
+            let left = match consumer {
+                DirtyConsumer::Digest => repo.dirty_dates(),
+                DirtyConsumer::Distribution => repo.distribution_dirty_dates(),
+            };
+            assert_eq!(
+                left.contains(&day[0]),
+                remark.is_some(),
+                "{} backfill={backfill} remark={remark:?} {:?}",
+                consumer.as_str(),
+                report.errors
+            );
+        }
+    }
+}
+
+#[test]
+fn a_failed_reclassify_mark_leaves_the_row_for_the_next_tick() {
+    let repo = FakeDigestRepo::new("u-1");
+    repo.mutate(|state| {
+        state.jobs.insert(JOB_RECLASSIFY.to_string(), running_job());
+        state.mark_dirty_fails = true;
+        state.rows = vec![FakeRow {
+            id: "e-1".to_string(),
+            title: "Deep Work".to_string(),
+            google_calendar_id: "primary@example.com".to_string(),
+            start_time: "2026-01-02T10:00:00Z".to_string(),
+            end_time: "2026-01-02T11:00:00Z".to_string(),
+            category_id: None,
+            category_classified: 0,
+        }];
+    });
+    let taxonomy = FakeTaxonomyRepo::with(
+        vec![category("work", "Work", 0)],
+        vec![pattern("work", "^Deep Work$", 0)],
+    );
+
+    let report = poll(run_digest_tick_user(&repo, &taxonomy, "u-1", 7, today()));
+    assert!(!report.errors.is_empty());
+    assert_eq!(repo.state().stamps.get("e-1"), None, "not stamped");
+    let job = repo.job(JOB_RECLASSIFY).expect("job");
+    assert!(job.is_running());
+    assert_eq!(job.cursor, running_job().cursor);
+}
+

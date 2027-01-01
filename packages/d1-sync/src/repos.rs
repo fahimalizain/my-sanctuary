@@ -644,21 +644,24 @@ impl SqliteCalendarEventRepo {
     /// Batching: one owner lookup and **one** span SELECT (`google_event_id IN
     /// (…)`) per chunk, not one of each per event. The chunk shares a calendar,
     /// so the owner is a single answer.
-    fn gather_dirty(conn: &Connection, events: &[NewCalendarEvent]) -> DirtyChunk {
+    fn gather_dirty(
+        conn: &Connection,
+        events: &[NewCalendarEvent],
+    ) -> Result<DirtyChunk, RepoError> {
         let Some(first) = events.first() else {
-            return DirtyChunk {
+            return Ok(DirtyChunk {
                 user_id: None,
                 dates: Vec::new(),
-            };
+            });
         };
         let calendar_id = first.calendar_id.as_str();
-        let user_id = calendar_owner(conn, calendar_id).ok().flatten();
+        let user_id = calendar_owner(conn, calendar_id)?;
         if user_id.is_none() {
             // Missing/soft-deleted calendar: no mark at all.
-            return DirtyChunk {
+            return Ok(DirtyChunk {
                 user_id: None,
                 dates: Vec::new(),
-            };
+            });
         }
         let google_event_ids: Vec<String> = events
             .iter()
@@ -670,11 +673,11 @@ impl SqliteCalendarEventRepo {
             .iter()
             .map(|arg| arg as &dyn rusqlite::types::ToSql)
             .collect();
-        let stored: Vec<EventSpanKeyRow> = query_vec(conn, &sql, &params).unwrap_or_default();
-        DirtyChunk {
+        let stored: Vec<EventSpanKeyRow> = query_vec(conn, &sql, &params)?;
+        Ok(DirtyChunk {
             user_id,
             dates: upsert_dirty_dates(&stored, events),
-        }
+        })
     }
 
     /// One dirty statement per consumer for the whole chunk.
@@ -768,8 +771,24 @@ impl CalendarEventRepo for SqliteCalendarEventRepo {
             Some(existing) => existing,
             None => uuid::Uuid::new_v4().to_string(),
         };
-        let pending = Self::gather_dirty(&conn, std::slice::from_ref(&event));
-        let (sql, args) = build_event_upsert_sql(&[event], now_rfc3339, vec![id.clone()]);
+        let old = event_span(&conn, &event.calendar_id, &event.google_event_id)?;
+        let user_id = calendar_owner(&conn, &event.calendar_id)?;
+        let mut spans = vec![EventSpan {
+            start_rfc3339: &event.start_time,
+            end_rfc3339: &event.end_time,
+            start_time_zone: &event.start_time_zone,
+            end_time_zone: &event.end_time_zone,
+        }];
+        spans.extend(old.as_ref().map(EventSpanRow::as_span));
+        let pending = DirtyChunk {
+            user_id,
+            dates: api_core::digest::dirty_dates_for_spans(&spans),
+        };
+        let (sql, args) = build_event_upsert_sql(
+            std::slice::from_ref(&event),
+            now_rfc3339,
+            vec![id.clone()],
+        );
         Self::run_upsert(&conn, &sql, &args)?;
         Self::apply_dirty(&conn, &pending, now_rfc3339);
         Ok(id)
@@ -786,7 +805,7 @@ impl CalendarEventRepo for SqliteCalendarEventRepo {
         // one statement-level flag.
         let conn = lock(&self.db)?;
         for chunk in chunk_events_for_upsert(&events) {
-            let pending = Self::gather_dirty(&conn, chunk);
+            let pending = Self::gather_dirty(&conn, chunk)?;
             let ids: Vec<String> = (0..chunk.len())
                 .map(|_| uuid::Uuid::new_v4().to_string())
                 .collect();
@@ -810,7 +829,7 @@ impl CalendarEventRepo for SqliteCalendarEventRepo {
         let conn = lock(&self.db)?;
         for chunk in chunk_events_for_upsert(&events) {
             let calendar_id = chunk[0].calendar_id.as_str();
-            let pending = Self::gather_dirty(&conn, chunk);
+            let pending = Self::gather_dirty(&conn, chunk)?;
             let ids: Vec<String> = (0..chunk.len())
                 .map(|_| uuid::Uuid::new_v4().to_string())
                 .collect();

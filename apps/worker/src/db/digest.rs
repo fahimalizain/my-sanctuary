@@ -26,7 +26,7 @@ use api_core::digest::repo::{
     DIGEST_NIGHT_INSERT_CHUNK_SIZE, DIGEST_PRIMARY_TIME_ZONE_SQL, DIGEST_RECLASSIFY_BATCH_SQL,
     DIGEST_SET_CATEGORY_SQL, DIGEST_SLEEP_TARGET_PARAMS_SQL, DIGEST_UNSTAMPED_BATCH_SQL,
     DIGEST_UPSERT_JOB_STATUS_SQL, DIGEST_UPSERT_META_SQL, DIGEST_USERS_WITH_WORK_SQL,
-    DIRTY_DAYS_CLEAR_SQL, DIRTY_DAYS_CLEAR_UNSTAMPED_SQL, DIRTY_DAYS_COUNT_SQL, DIRTY_DAYS_LIST_SQL,
+    DIRTY_DAYS_CLEAR_SQL, DIRTY_DAYS_COUNT_SQL, DIRTY_DAYS_LIST_SQL,
     DIRTY_DAYS_MARK_CHUNK_SIZE, DISTRIBUTION_EVENT_UPDATE_CHUNK_SIZE, DISTRIBUTION_EVENT_UPDATE_SQL,
 };
 use api_core::digest::{
@@ -332,22 +332,6 @@ impl DigestRepo for D1DigestRepo {
                     D1Type::Text(consumer.as_str()),
                     D1Type::Text(&day.local_date),
                     D1Type::Text(&day.enqueued_at),
-                ])
-                .map_err(backend)?;
-            run_stmt(stmt).await?;
-        }
-        Ok(())
-    }
-
-    async fn clear_dirty(&self, user_id: &str, dates: &[String]) -> Result<(), RepoError> {
-        for date in dates {
-            let stmt = self
-                .db
-                .prepare(DIRTY_DAYS_CLEAR_UNSTAMPED_SQL)
-                .bind_refs(&[
-                    D1Type::Text(user_id),
-                    D1Type::Text(DirtyConsumer::Digest.as_str()),
-                    D1Type::Text(date),
                 ])
                 .map_err(backend)?;
             run_stmt(stmt).await?;
