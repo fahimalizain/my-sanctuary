@@ -1916,3 +1916,64 @@ fn d1_has_living_event_is_scoped_to_living_rows() {
         "{plan:?}"
     );
 }
+
+#[test]
+fn d1_restoring_a_calendar_marks_its_events_days() {
+    let h = open_harness().expect("harness");
+    {
+        let conn = h.db.lock().unwrap();
+        seed_user_token_calendar(&conn, SeedOpts::default()).expect("seed");
+    }
+    let digest = h.digest();
+    let cal = pollster::block_on(load_cal(&h, "cal-1"));
+    let listed = || api_core::models::NewCalendar {
+        user_id: cal.user_id.clone(),
+        google_calendar_id: cal.google_calendar_id.clone(),
+        summary: "Renamed".to_string(),
+        time_zone: "UTC".to_string(),
+        is_primary: true,
+        access_role: "owner".to_string(),
+        sync_enabled: true,
+        sync_token: String::new(),
+        last_synced_at: None,
+    };
+    let standalone = || api_core::models::StandaloneCalendarSeed {
+        id: "unused".to_string(),
+        user_id: cal.user_id.clone(),
+        google_calendar_id: cal.google_calendar_id.clone(),
+        summary: "Local".to_string(),
+        time_zone: "UTC".to_string(),
+        event_labels: String::new(),
+        now_rfc3339: NOW_RFC.to_string(),
+    };
+    let pending = || {
+        (
+            pollster::block_on(digest.count_dirty("u-1")).expect("digest"),
+            pollster::block_on(digest.count_distribution_dirty("u-1")).expect("distribution"),
+        )
+    };
+    let clear = || {
+        h.db.lock()
+            .unwrap()
+            .execute("DELETE FROM dirty_days", [])
+            .expect("clear");
+    };
+    pollster::block_on(h.events.upsert(sample_new_event("g-a", "A"), NOW_RFC)).expect("event");
+    clear();
+
+    pollster::block_on(h.calendars.upsert(listed())).expect("refresh");
+    pollster::block_on(h.calendars.upsert_batch(vec![listed()])).expect("refresh batch");
+    pollster::block_on(h.calendars.insert_standalone(&standalone())).expect("refresh local");
+    assert_eq!(pending(), (0, 0), "a living calendar marks nothing");
+
+    for restore in 0..2 {
+        pollster::block_on(h.calendars.delete("cal-1", NOW_RFC)).expect("delete");
+        clear();
+        if restore == 0 {
+            pollster::block_on(h.calendars.upsert_batch(vec![listed()])).expect("restore");
+        } else {
+            pollster::block_on(h.calendars.insert_standalone(&standalone())).expect("restore");
+        }
+        assert_eq!(pending(), (3, 3), "restore {restore} marks the event's days");
+    }
+}

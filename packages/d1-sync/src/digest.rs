@@ -167,6 +167,35 @@ pub fn mark_dirty_for_deleted_calendar(
     mark_dirty_spans(conn, user_id, &spans, now_rfc3339)
 }
 
+/// Runs a calendar upsert, marking the calendar's days in the same transaction
+/// when it resurrects a soft-deleted row.
+pub(crate) fn run_calendar_upsert(
+    conn: &Connection,
+    user_id: &str,
+    google_calendar_id: &str,
+    now_rfc3339: &str,
+    upsert: impl FnOnce(&Connection) -> Result<(), RepoError>,
+) -> Result<(), RepoError> {
+    #[derive(Deserialize)]
+    struct IdRow {
+        id: String,
+    }
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|err| RepoError::Backend(err.to_string()))?;
+    let restored: Option<IdRow> = query_one(
+        &tx,
+        api_core::digest::repo::DIGEST_DELETED_CALENDAR_SQL,
+        &[&user_id, &google_calendar_id],
+    )?;
+    upsert(&tx)?;
+    if let Some(row) = restored {
+        mark_dirty_for_deleted_calendar(&tx, user_id, &row.id, now_rfc3339)?;
+    }
+    tx.commit()
+        .map_err(|err| RepoError::Backend(err.to_string()))
+}
+
 #[async_trait::async_trait(?Send)]
 impl DigestRepo for SqliteDigestRepo {
     async fn mark_dirty_days(

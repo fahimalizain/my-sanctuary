@@ -227,7 +227,13 @@ impl CalendarRepo for D1CalendarRepo {
                 D1Type::Text(&seed.now_rfc3339),
             ])
             .map_err(backend)?;
-        run_stmt(stmt).await
+        self.run_calendar_upsert(
+            stmt,
+            &seed.user_id,
+            &seed.google_calendar_id,
+            &seed.now_rfc3339,
+        )
+        .await
     }
 
     async fn upsert_batch(&self, calendars: Vec<NewCalendar>) -> Result<(), RepoError> {
@@ -259,7 +265,8 @@ impl CalendarRepo for D1CalendarRepo {
                     D1Type::Text(&now),
                 ])
                 .map_err(backend)?;
-            run_stmt(stmt).await?;
+            self.run_calendar_upsert(stmt, &calendar.user_id, &calendar.google_calendar_id, &now)
+                .await?;
         }
         Ok(())
     }
@@ -1109,6 +1116,33 @@ struct EventIdRow {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct LeaseHeldRow {
     ok: i64,
+}
+
+impl D1CalendarRepo {
+    /// Runs a calendar upsert, marking the calendar's days in the same
+    /// transaction when it resurrects a soft-deleted row.
+    async fn run_calendar_upsert(
+        &self,
+        upsert: D1PreparedStatement,
+        user_id: &str,
+        google_calendar_id: &str,
+        now_rfc3339: &str,
+    ) -> Result<(), RepoError> {
+        let mut stmts = vec![upsert];
+        stmts.extend(
+            crate::db::calendar_restore_statements(
+                &self.db,
+                user_id,
+                google_calendar_id,
+                now_rfc3339,
+            )
+            .await?,
+        );
+        for result in &run_batch(&self.db, stmts).await? {
+            result_changes(result)?;
+        }
+        Ok(())
+    }
 }
 
 impl D1CalendarEventRepo {

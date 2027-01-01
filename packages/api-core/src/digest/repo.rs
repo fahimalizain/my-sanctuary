@@ -915,6 +915,13 @@ pub const DIGEST_CALENDAR_EVENT_SPANS_SQL: &str = "
     WHERE calendar_id = ? AND deleted_at IS NULL
 ";
 
+/// The soft-deleted calendar an upsert on this key is about to resurrect.
+/// Binds: user_id, google_calendar_id.
+pub const DIGEST_DELETED_CALENDAR_SQL: &str = "
+    SELECT id FROM google_calendars
+    WHERE user_id = ? AND google_calendar_id = ? AND deleted_at IS NOT NULL
+";
+
 /// `target_hours * 3600`, rounded, from a `sleep_duration` revision's params
 /// JSON. `None` when the JSON is not a usable params object or names no
 /// positive duration — the caller keeps [`super::DEFAULT_SLEEP_SECS`].

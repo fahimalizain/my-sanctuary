@@ -12,7 +12,7 @@ mod rules;
 mod standalone;
 
 pub use api_keys::SqliteApiKeyRepo;
-pub(crate) use digest::mark_dirty_both;
+pub(crate) use digest::{mark_dirty_both, run_calendar_upsert};
 pub use digest::{
     calendar_owner, count_rows, event_span, mark_dirty_dates, mark_dirty_for_deleted_calendar,
     mark_dirty_spans, SqliteDigestRepo,

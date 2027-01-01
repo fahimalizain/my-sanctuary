@@ -17,6 +17,7 @@ use api_core::digest::repo::{
     build_event_spans_by_google_ids_sql, build_mark_dirty_days_sql, DigestEventRow, DigestRepo,
     DirtyConsumer, DirtyDay, EventSpan, EventSpanKeyRow, EventSpanRow, JobStatus, NightInsert,
     ReclassifyRow, DIGEST_CALENDAR_EVENT_SPANS_SQL, DIGEST_CALENDAR_OWNER_SQL,
+    DIGEST_DELETED_CALENDAR_SQL,
     DIGEST_CATEGORY_INSERT_CHUNK_SIZE, DIGEST_DELETE_CATEGORY_SQL, DIGEST_DELETE_HOURS_SQL,
     DIGEST_DELETE_NIGHTS_SQL, DIGEST_EARLIEST_EVENT_DATE_SQL, DIGEST_EVENT_SPAN_SQL,
     DIGEST_HAS_LIVING_EVENT_SQL, DIGEST_HAS_META_SQL, DIGEST_HAS_STALE_META_SQL, DIGEST_HAS_UNSTAMPED_SQL,
@@ -175,13 +176,46 @@ pub(crate) async fn mark_dirty_for_calendar_delete(
     calendar_id: &str,
     now_rfc3339: &str,
 ) -> Result<(), RepoError> {
+    let stmts = calendar_mark_statements(db, user_id, calendar_id, now_rfc3339).await?;
+    run_dirty_batch(db, stmts).await
+}
+
+/// The marks an upsert on this key needs when it resurrects a calendar: its
+/// days were rebuilt without its events, and no event sync will mark them
+/// again. Empty (and no event read) unless the row is soft-deleted.
+pub(crate) async fn calendar_restore_statements(
+    db: &D1Database,
+    user_id: &str,
+    google_calendar_id: &str,
+    now_rfc3339: &str,
+) -> Result<Vec<D1PreparedStatement>, RepoError> {
+    #[derive(Deserialize)]
+    struct IdRow {
+        id: String,
+    }
+    let stmt = db
+        .prepare(DIGEST_DELETED_CALENDAR_SQL)
+        .bind_refs(&[D1Type::Text(user_id), D1Type::Text(google_calendar_id)])
+        .map_err(backend)?;
+    let Some(row) = stmt.first::<IdRow>(None).await.map_err(backend)? else {
+        return Ok(Vec::new());
+    };
+    calendar_mark_statements(db, user_id, &row.id, now_rfc3339).await
+}
+
+async fn calendar_mark_statements(
+    db: &D1Database,
+    user_id: &str,
+    calendar_id: &str,
+    now_rfc3339: &str,
+) -> Result<Vec<D1PreparedStatement>, RepoError> {
     let stmt = db
         .prepare(DIGEST_CALENDAR_EVENT_SPANS_SQL)
         .bind_refs(&[D1Type::Text(calendar_id)])
         .map_err(backend)?;
     let rows: Vec<EventSpanRow> = query_vec(stmt).await?;
     let spans: Vec<EventSpan<'_>> = rows.iter().map(EventSpanRow::as_span).collect();
-    mark_dirty_span_union(db, user_id, &spans, now_rfc3339).await
+    dirty_mark_statements(db, user_id, &dirty_dates_for_spans(&spans), now_rfc3339)
 }
 
 /// The stored spans of several events of one calendar, in one SELECT

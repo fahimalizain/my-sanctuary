@@ -50,6 +50,7 @@ use crate::{exec, exec_changes, query_one, query_vec, Db};
 
 use super::{
     calendar_owner, event_span, mark_dirty_both, mark_dirty_for_deleted_calendar, mark_dirty_spans,
+    run_calendar_upsert,
 };
 
 /// One event's dirty-marking inputs for the single-event write paths (upsert,
@@ -173,23 +174,31 @@ impl CalendarRepo for SqliteCalendarRepo {
             let is_primary = i64::from(calendar.is_primary);
             let sync_enabled = i64::from(calendar.sync_enabled);
             let last_synced: Option<&str> = calendar.last_synced_at.as_deref();
-            exec(
+            run_calendar_upsert(
                 &conn,
-                CALENDAR_UPSERT_SQL,
-                &[
-                    &id,
-                    &calendar.user_id,
-                    &calendar.google_calendar_id,
-                    &calendar.summary,
-                    &calendar.time_zone,
-                    &is_primary,
-                    &calendar.access_role,
-                    &sync_enabled,
-                    &calendar.sync_token,
-                    &last_synced,
-                    &now,
-                    &now,
-                ],
+                &calendar.user_id,
+                &calendar.google_calendar_id,
+                &now,
+                |conn| {
+                    exec(
+                        conn,
+                        CALENDAR_UPSERT_SQL,
+                        &[
+                            &id,
+                            &calendar.user_id,
+                            &calendar.google_calendar_id,
+                            &calendar.summary,
+                            &calendar.time_zone,
+                            &is_primary,
+                            &calendar.access_role,
+                            &sync_enabled,
+                            &calendar.sync_token,
+                            &last_synced,
+                            &now,
+                            &now,
+                        ],
+                    )
+                },
             )?;
         }
         Ok(())
@@ -200,22 +209,30 @@ impl CalendarRepo for SqliteCalendarRepo {
         // Every health/identity column lives in the statement; the conflict
         // clause only clears `deleted_at`, so an existing row (and its
         // zone/labels) is kept and a soft-deleted one lives again.
-        exec(
+        run_calendar_upsert(
             &conn,
-            CALENDAR_INSERT_STANDALONE_SQL,
-            &[
-                &seed.id,
-                &seed.user_id,
-                &seed.google_calendar_id,
-                &seed.summary,
-                &seed.time_zone,
-                &seed.now_rfc3339, // last_synced_at
-                &seed.now_rfc3339, // last_success_at
-                &seed.event_labels,
-                &seed.now_rfc3339, // event_labels_updated_at
-                &seed.now_rfc3339, // created_at
-                &seed.now_rfc3339, // updated_at
-            ],
+            &seed.user_id,
+            &seed.google_calendar_id,
+            &seed.now_rfc3339,
+            |conn| {
+                exec(
+                    conn,
+                    CALENDAR_INSERT_STANDALONE_SQL,
+                    &[
+                        &seed.id,
+                        &seed.user_id,
+                        &seed.google_calendar_id,
+                        &seed.summary,
+                        &seed.time_zone,
+                        &seed.now_rfc3339, // last_synced_at
+                        &seed.now_rfc3339, // last_success_at
+                        &seed.event_labels,
+                        &seed.now_rfc3339, // event_labels_updated_at
+                        &seed.now_rfc3339, // created_at
+                        &seed.now_rfc3339, // updated_at
+                    ],
+                )
+            },
         )
     }
 
