@@ -10,6 +10,7 @@ use api_core::models::{
     WatchChannel,
 };
 use api_core::digest::repo::{EventSpan, EventSpanKeyRow, EventSpanRow};
+use api_core::digest::upsert_dirty_dates;
 use api_core::repo::{
     build_event_upsert_if_owner_sql, build_event_upsert_sql, build_replica_seen_insert_sql,
     chunk_events_for_upsert, CalendarEventOperationRepo, CalendarEventRepo, CalendarRepo, RepoError,
@@ -47,7 +48,9 @@ use serde::Deserialize;
 
 use crate::{exec, exec_changes, query_one, query_vec, Db};
 
-use super::{calendar_owner, event_span, mark_dirty_for_deleted_calendar, mark_dirty_spans};
+use super::{
+    calendar_owner, event_span, mark_dirty_both, mark_dirty_for_deleted_calendar, mark_dirty_spans,
+};
 
 /// One event's dirty-marking inputs for the single-event write paths (upsert,
 /// delete): the calendar it belongs to plus the span(s) it touches.
@@ -67,8 +70,8 @@ struct DirtySpan {
 /// owner is correct; a missing/soft-deleted calendar means no mark at all.
 struct DirtyChunk {
     user_id: Option<String>,
-    /// Stored spans ∪ incoming spans, in event order.
-    spans: Vec<OwnedSpan>,
+    /// Local dates touched by new or changed events.
+    dates: Vec<String>,
 }
 
 /// Owned copy of [`EventSpan`].
@@ -95,25 +98,6 @@ impl OwnedSpan {
             end: row.end_time.clone(),
             start_tz: row.start_time_zone.clone(),
             end_tz: row.end_time_zone.clone(),
-        }
-    }
-
-    /// Same span, from the batch lookup's keyed row.
-    fn from_key_row(row: &EventSpanKeyRow) -> Self {
-        Self {
-            start: row.start_time.clone(),
-            end: row.end_time.clone(),
-            start_tz: row.start_time_zone.clone(),
-            end_tz: row.end_time_zone.clone(),
-        }
-    }
-
-    fn from_event(event: &NewCalendarEvent) -> Self {
-        Self {
-            start: event.start_time.clone(),
-            end: event.end_time.clone(),
-            start_tz: event.start_time_zone.clone(),
-            end_tz: event.end_time_zone.clone(),
         }
     }
 }
@@ -647,7 +631,7 @@ impl SqliteCalendarEventRepo {
         let Some(first) = events.first() else {
             return DirtyChunk {
                 user_id: None,
-                spans: Vec::new(),
+                dates: Vec::new(),
             };
         };
         let calendar_id = first.calendar_id.as_str();
@@ -656,7 +640,7 @@ impl SqliteCalendarEventRepo {
             // Missing/soft-deleted calendar: no mark at all.
             return DirtyChunk {
                 user_id: None,
-                spans: Vec::new(),
+                dates: Vec::new(),
             };
         }
         let google_event_ids: Vec<String> = events
@@ -670,28 +654,18 @@ impl SqliteCalendarEventRepo {
             .map(|arg| arg as &dyn rusqlite::types::ToSql)
             .collect();
         let stored: Vec<EventSpanKeyRow> = query_vec(conn, &sql, &params).unwrap_or_default();
-        let mut spans: Vec<OwnedSpan> = Vec::with_capacity(events.len() * 2);
-        for event in events {
-            if let Some(row) = stored
-                .iter()
-                .find(|row| row.google_event_id == event.google_event_id)
-            {
-                spans.push(OwnedSpan::from_key_row(row));
-            }
-            spans.push(OwnedSpan::from_event(event));
+        DirtyChunk {
+            user_id,
+            dates: upsert_dirty_dates(&stored, events),
         }
-        DirtyChunk { user_id, spans }
     }
 
-    /// One dirty statement for the whole chunk: the union of the stored and
-    /// incoming spans of every event in it (`mark_dirty_spans` chunks the
-    /// statement under D1's bind limit).
+    /// One dirty statement per consumer for the whole chunk.
     fn apply_dirty(conn: &Connection, pending: &DirtyChunk, now_rfc3339: &str) {
         let Some(user_id) = pending.user_id.as_deref() else {
             return;
         };
-        let spans: Vec<EventSpan<'_>> = pending.spans.iter().map(OwnedSpan::as_span).collect();
-        let _ = mark_dirty_spans(conn, user_id, &spans, now_rfc3339);
+        let _ = mark_dirty_both(conn, user_id, &pending.dates, now_rfc3339);
     }
 
     /// Dirty-marking input from a stored row (a delete has no incoming span).

@@ -140,7 +140,7 @@ pub async fn ensure_backfill_job(
     let first_run = !stale
         && !done
         && !repo.has_meta(user_id).await?
-        && repo.earliest_event_date(user_id).await?.is_some();
+        && repo.has_living_event(user_id).await?;
     if !stale && !first_run {
         return Ok(BackfillJob {
             status,
@@ -449,7 +449,7 @@ async fn mark_today_dirty(
     today: &str,
     now_rfc3339: &str,
 ) -> Result<(), RepoError> {
-    let has_events = repo.earliest_event_date(user_id).await?.is_some();
+    let has_events = repo.has_living_event(user_id).await?;
     if !has_events && !repo.has_meta(user_id).await? {
         return Ok(());
     }

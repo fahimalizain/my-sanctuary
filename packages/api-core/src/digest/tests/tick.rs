@@ -435,6 +435,10 @@ impl DigestRepo for FakeDigestRepo {
             .any(|day| day.computed_at.is_empty() || algo_version != ALGO_VERSION))
     }
 
+    async fn has_living_event(&self, user_id: &str) -> Result<bool, RepoError> {
+        Ok(self.earliest_event_date(user_id).await?.is_some())
+    }
+
     async fn earliest_event_date(&self, _user_id: &str) -> Result<Option<String>, RepoError> {
         let state = self.state.lock().expect("fake lock");
         if let Some(broken) = state.rules_broken.as_deref() {

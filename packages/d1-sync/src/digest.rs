@@ -12,7 +12,7 @@ use api_core::digest::repo::{
     EventSpan, EventSpanRow, JobStatus, NightInsert, ReclassifyRow,
     DIGEST_CATEGORY_INSERT_CHUNK_SIZE, DIGEST_DELETE_CATEGORY_SQL, DIGEST_DELETE_HOURS_SQL,
     DIGEST_DELETE_NIGHTS_SQL, DIGEST_EARLIEST_EVENT_DATE_SQL, DIGEST_EVENT_SPAN_SQL,
-    DIGEST_HAS_META_SQL, DIGEST_HAS_STALE_META_SQL, DIGEST_HAS_UNSTAMPED_SQL, DIGEST_JOB_STATUS_SQL,
+    DIGEST_HAS_LIVING_EVENT_SQL, DIGEST_HAS_META_SQL, DIGEST_HAS_STALE_META_SQL, DIGEST_HAS_UNSTAMPED_SQL, DIGEST_JOB_STATUS_SQL,
     DIGEST_LATEST_EVENT_END_DATE_SQL, DIGEST_LATEST_TIME_ZONE_SQL, DIGEST_LATEST_ZONE_BEFORE_SQL,
     DIGEST_LOAD_EVENTS_SQL, DIGEST_NIGHT_INSERT_CHUNK_SIZE, DIGEST_PRIMARY_TIME_ZONE_SQL,
     DIGEST_RECLASSIFY_BATCH_SQL, DIGEST_SET_CATEGORY_SQL, DIGEST_SLEEP_TARGET_PARAMS_SQL,
@@ -112,15 +112,22 @@ pub fn mark_dirty_spans(
     now_rfc3339: &str,
 ) -> Result<(), RepoError> {
     let dates = api_core::digest::dirty_dates_for_spans(spans);
-    if dates.is_empty() {
-        return Ok(());
-    }
-    mark_consumer_dates(conn, user_id, DirtyConsumer::Digest, &dates, now_rfc3339)?;
+    mark_dirty_both(conn, user_id, &dates, now_rfc3339)
+}
+
+/// Marks `dates` for both consumers.
+pub(crate) fn mark_dirty_both(
+    conn: &Connection,
+    user_id: &str,
+    dates: &[String],
+    now_rfc3339: &str,
+) -> Result<(), RepoError> {
+    mark_consumer_dates(conn, user_id, DirtyConsumer::Digest, dates, now_rfc3339)?;
     mark_consumer_dates(
         conn,
         user_id,
         DirtyConsumer::Distribution,
-        &dates,
+        dates,
         now_rfc3339,
     )
 }
@@ -489,6 +496,18 @@ impl DigestRepo for SqliteDigestRepo {
         let row: Option<EarliestRow> =
             query_one(&conn, DIGEST_EARLIEST_EVENT_DATE_SQL, &[&user_id])?;
         Ok(row.and_then(|row| row.earliest_date))
+    }
+
+    async fn has_living_event(&self, user_id: &str) -> Result<bool, RepoError> {
+        #[derive(Deserialize)]
+        struct PresentRow {
+            #[allow(dead_code)]
+            present: i64,
+        }
+        let conn = lock(&self.db)?;
+        let row: Option<PresentRow> =
+            query_one(&conn, DIGEST_HAS_LIVING_EVENT_SQL, &[&user_id])?;
+        Ok(row.is_some())
     }
 
     async fn latest_event_end_date(&self, user_id: &str) -> Result<Option<String>, RepoError> {

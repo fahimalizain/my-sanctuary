@@ -6,10 +6,9 @@
 //!
 //! Two rules from the brief show up in this file:
 //!
-//! 1. **Best-effort dirty marking.** [`mark_dirty_for_calendar_event`] never
-//!    fails the calendar write it hangs off — a lost mark only delays a
-//!    rebuild, while a failed event write loses Google data. Failures are
-//!    logged loudly instead.
+//! 1. **Dirty marking.** Upserts commit their marks in the same batch, because
+//!    a later sync of an unchanged event does not mark it again. Deletes mark
+//!    best-effort: a failure is logged and never fails the delete.
 //! 2. **Bounded batches.** Every statement stays under D1's 100-bound-parameter
 //!    limit through the chunked builders.
 
@@ -20,7 +19,7 @@ use api_core::digest::repo::{
     ReclassifyRow, DIGEST_CALENDAR_EVENT_SPANS_SQL, DIGEST_CALENDAR_OWNER_SQL,
     DIGEST_CATEGORY_INSERT_CHUNK_SIZE, DIGEST_DELETE_CATEGORY_SQL, DIGEST_DELETE_HOURS_SQL,
     DIGEST_DELETE_NIGHTS_SQL, DIGEST_EARLIEST_EVENT_DATE_SQL, DIGEST_EVENT_SPAN_SQL,
-    DIGEST_HAS_META_SQL, DIGEST_HAS_STALE_META_SQL, DIGEST_HAS_UNSTAMPED_SQL,
+    DIGEST_HAS_LIVING_EVENT_SQL, DIGEST_HAS_META_SQL, DIGEST_HAS_STALE_META_SQL, DIGEST_HAS_UNSTAMPED_SQL,
     DIGEST_HOUR_INSERT_CHUNK_SIZE, DIGEST_JOB_STATUS_SQL, DIGEST_LATEST_EVENT_END_DATE_SQL,
     DIGEST_LATEST_TIME_ZONE_SQL, DIGEST_LATEST_ZONE_BEFORE_SQL, DIGEST_LOAD_EVENTS_SQL,
     DIGEST_NIGHT_INSERT_CHUNK_SIZE, DIGEST_PRIMARY_TIME_ZONE_SQL, DIGEST_RECLASSIFY_BATCH_SQL,
@@ -107,41 +106,46 @@ async fn run_dirty_batch(
     Ok(())
 }
 
-/// Best-effort dirty marking for one calendar event write.
+/// Best-effort dirty marking for one deleted calendar event.
 ///
-/// Unions the stored span (when the row already exists) with the incoming
-/// span, adds the ±1 calendar-day sleep neighbours, and upserts the result in
-/// chunks. Returns `Err` for the caller to *log* — callers must not fail the
-/// event write because of it (the Google cache is the source of truth; cron
-/// cannot see days nobody dirtied, so the failure is loud instead).
+/// Marks the span's days plus their ±1 calendar-day sleep neighbours. Returns
+/// `Err` for the caller to *log* — callers must not fail the delete because of
+/// it.
 pub(crate) async fn mark_dirty_for_calendar_event(
     db: &D1Database,
     calendar_id: &str,
-    old_span: Option<&EventSpanRow>,
-    new_span: Option<EventSpan<'_>>,
+    span: EventSpan<'_>,
     now_rfc3339: &str,
 ) -> Result<(), RepoError> {
     let Some(owner) = calendar_owner(db, calendar_id).await? else {
         // A missing/soft-deleted calendar skips the mark.
         return Ok(());
     };
-    let mut spans: Vec<EventSpan<'_>> = Vec::new();
-    if let Some(span) = old_span {
-        spans.push(span.as_span());
-    }
-    if let Some(span) = new_span {
-        spans.push(span);
-    }
-    mark_dirty_span_union(db, &owner, &spans, now_rfc3339).await
+    mark_dirty_span_union(db, &owner, &[span], now_rfc3339).await
 }
 
-/// Marks the union of `spans` dirty for one user (chunked), the shared tail of
-/// every event-write path.
-///
-/// Both consumers are marked in **one** batch: `'digest'` (the `daily_*` day
-/// rollups) and `'distribution'` (per-event refined durations), so an event
-/// write still costs one round trip. The fan-out lives here — not in
-/// [`DigestRepo::mark_dirty`] — so that path stays digest-only.
+/// The upserts marking `dates` for **both** consumers: `'digest'` (the
+/// `daily_*` day rollups) and `'distribution'` (per-event refined durations).
+/// The fan-out lives here — not in [`DigestRepo::mark_dirty`] — so that path
+/// stays digest-only.
+pub(crate) fn dirty_mark_statements(
+    db: &D1Database,
+    user_id: &str,
+    dates: &[String],
+    now_rfc3339: &str,
+) -> Result<Vec<D1PreparedStatement>, RepoError> {
+    let mut stmts = dirty_day_statements(db, user_id, DirtyConsumer::Digest, dates, now_rfc3339)?;
+    stmts.extend(dirty_day_statements(
+        db,
+        user_id,
+        DirtyConsumer::Distribution,
+        dates,
+        now_rfc3339,
+    )?);
+    Ok(stmts)
+}
+
+/// Marks the union of `spans` dirty for one user in one batch.
 pub(crate) async fn mark_dirty_span_union(
     db: &D1Database,
     user_id: &str,
@@ -149,17 +153,7 @@ pub(crate) async fn mark_dirty_span_union(
     now_rfc3339: &str,
 ) -> Result<(), RepoError> {
     let dates = dirty_dates_for_spans(spans);
-    if dates.is_empty() {
-        return Ok(());
-    }
-    let mut stmts = dirty_day_statements(db, user_id, DirtyConsumer::Digest, &dates, now_rfc3339)?;
-    stmts.extend(dirty_day_statements(
-        db,
-        user_id,
-        DirtyConsumer::Distribution,
-        &dates,
-        now_rfc3339,
-    )?);
+    let stmts = dirty_mark_statements(db, user_id, &dates, now_rfc3339)?;
     run_dirty_batch(db, stmts).await
 }
 
@@ -623,6 +617,16 @@ impl DigestRepo for D1DigestRepo {
             .map_err(backend)?;
         let row: Option<EarliestRow> = stmt.first::<EarliestRow>(None).await.map_err(backend)?;
         Ok(row.and_then(|row| row.earliest_date))
+    }
+
+    async fn has_living_event(&self, user_id: &str) -> Result<bool, RepoError> {
+        let stmt = self
+            .db
+            .prepare(DIGEST_HAS_LIVING_EVENT_SQL)
+            .bind_refs(&[D1Type::Text(user_id)])
+            .map_err(backend)?;
+        let row: Option<PresentRow> = stmt.first::<PresentRow>(None).await.map_err(backend)?;
+        Ok(row.is_some())
     }
 
     async fn latest_event_end_date(&self, user_id: &str) -> Result<Option<String>, RepoError> {

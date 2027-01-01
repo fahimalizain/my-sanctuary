@@ -1811,3 +1811,108 @@ fn d1_digest_loads_events_and_reclassifies_them() {
         None
     );
 }
+
+#[test]
+fn d1_resync_of_unchanged_events_leaves_the_digest_idle() {
+    let h = open_harness().expect("harness");
+    {
+        let conn = h.db.lock().unwrap();
+        seed_user_token_calendar(&conn, SeedOpts::default()).expect("seed");
+    }
+    let digest = h.digest();
+
+    // The stored forms (integer flags, NULL category, empty strings) have to
+    // compare equal to the incoming ones.
+    let mut holiday = sample_new_event("g-holiday", "Holiday");
+    holiday.start_time = "2023-11-01T00:00:00Z".to_string();
+    holiday.end_time = "2023-11-02T00:00:00Z".to_string();
+    holiday.is_all_day = true;
+    holiday.category_id = None;
+    holiday.event_type = String::new();
+    holiday.start_time_zone = String::new();
+    holiday.end_time_zone = String::new();
+    let mut timed = sample_new_event("g-timed", "Work");
+    timed.start_time = "2023-11-03T09:00:00Z".to_string();
+    timed.end_time = "2023-11-03T10:00:00Z".to_string();
+    timed.is_self_organized = true;
+    timed.event_type = "default".to_string();
+    timed.category_id = None;
+    let events = vec![holiday, timed];
+
+    let tick = || {
+        pollster::block_on(api_core::digest::tick::run_digest_tick_user(
+            &digest,
+            &NO_TAXONOMY,
+            "u-1",
+            7,
+            NOW_UNIX,
+        ))
+    };
+    let drain = || {
+        for _ in 0..50 {
+            let report = tick();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            if !report.remaining {
+                return;
+            }
+        }
+        panic!("the digest never went idle");
+    };
+    let pending =
+        || pollster::block_on(digest.count_distribution_dirty("u-1")).expect("count");
+
+    pollster::block_on(h.events.upsert_batch(events.clone(), NOW_RFC)).expect("first sync");
+    assert!(pending() > 0, "new events are marked");
+    drain();
+
+    for _ in 0..2 {
+        pollster::block_on(h.events.upsert_batch(events.clone(), NOW_RFC)).expect("resync");
+        assert_eq!(pending(), 0);
+        assert!(!tick().remaining);
+    }
+
+    let mut changed = events;
+    changed[1].end_time = "2023-11-03T11:00:00Z".to_string();
+    pollster::block_on(h.events.upsert_batch(changed, NOW_RFC)).expect("changed sync");
+    assert!(pending() > 0, "a changed event is marked");
+}
+
+#[test]
+fn d1_has_living_event_is_scoped_to_living_rows() {
+    let h = open_harness().expect("harness");
+    {
+        let conn = h.db.lock().unwrap();
+        seed_user_token_calendar(&conn, SeedOpts::default()).expect("seed");
+    }
+    let digest = h.digest();
+    let has = || pollster::block_on(digest.has_living_event("u-1")).expect("has");
+
+    assert!(!has());
+    let id = pollster::block_on(h.events.upsert(sample_new_event("g-a", "A"), NOW_RFC))
+        .expect("upsert");
+    assert!(has());
+    pollster::block_on(h.events.delete(&id, NOW_RFC)).expect("delete event");
+    assert!(!has(), "a deleted event does not count");
+
+    pollster::block_on(h.events.upsert(sample_new_event("g-a", "A"), NOW_RFC)).expect("restore");
+    assert!(has());
+    pollster::block_on(h.calendars.delete("cal-1", NOW_RFC)).expect("delete calendar");
+    assert!(!has(), "a deleted calendar does not count");
+
+    let conn = h.db.lock().unwrap();
+    let mut stmt = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            api_core::digest::repo::DIGEST_HAS_LIVING_EVENT_SQL
+        ))
+        .expect("plan");
+    let plan: Vec<String> = stmt
+        .query_map(["u-1"], |row| row.get::<_, String>(3))
+        .expect("rows")
+        .collect::<Result<_, _>>()
+        .expect("plan rows");
+    assert!(
+        !plan.iter().any(|line| line.contains("idx_events_deleted")),
+        "{plan:?}"
+    );
+}
