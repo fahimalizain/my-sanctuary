@@ -12,12 +12,12 @@ use api_core::digest::repo::{
     EventSpan, EventSpanRow, JobStatus, NightInsert, ReclassifyRow,
     DIGEST_CATEGORY_INSERT_CHUNK_SIZE, DIGEST_DELETE_CATEGORY_SQL, DIGEST_DELETE_HOURS_SQL,
     DIGEST_DELETE_NIGHTS_SQL, DIGEST_EARLIEST_EVENT_DATE_SQL, DIGEST_EVENT_SPAN_SQL,
-    DIGEST_HAS_META_SQL, DIGEST_HAS_STALE_META_SQL, DIGEST_HAS_UNSTAMPED_SQL, DIGEST_JOB_STATUS_SQL,
+    DIGEST_HAS_LIVING_EVENT_SQL, DIGEST_HAS_META_SQL, DIGEST_HAS_STALE_META_SQL, DIGEST_HAS_UNSTAMPED_SQL, DIGEST_JOB_STATUS_SQL,
     DIGEST_LATEST_EVENT_END_DATE_SQL, DIGEST_LATEST_TIME_ZONE_SQL, DIGEST_LATEST_ZONE_BEFORE_SQL,
     DIGEST_LOAD_EVENTS_SQL, DIGEST_NIGHT_INSERT_CHUNK_SIZE, DIGEST_PRIMARY_TIME_ZONE_SQL,
     DIGEST_RECLASSIFY_BATCH_SQL, DIGEST_SET_CATEGORY_SQL, DIGEST_SLEEP_TARGET_PARAMS_SQL,
     DIGEST_UNSTAMPED_BATCH_SQL, DIGEST_UPSERT_JOB_STATUS_SQL, DIGEST_UPSERT_META_SQL,
-    DIGEST_USERS_WITH_WORK_SQL, DIRTY_DAYS_CLEAR_SQL, DIRTY_DAYS_CLEAR_UNSTAMPED_SQL,
+    DIGEST_USERS_WITH_WORK_SQL, DIRTY_DAYS_CLEAR_SQL,
     DIRTY_DAYS_COUNT_SQL, DIRTY_DAYS_LIST_SQL, DIRTY_DAYS_MARK_CHUNK_SIZE,
     DISTRIBUTION_EVENT_UPDATE_SQL,
 };
@@ -112,15 +112,22 @@ pub fn mark_dirty_spans(
     now_rfc3339: &str,
 ) -> Result<(), RepoError> {
     let dates = api_core::digest::dirty_dates_for_spans(spans);
-    if dates.is_empty() {
-        return Ok(());
-    }
-    mark_consumer_dates(conn, user_id, DirtyConsumer::Digest, &dates, now_rfc3339)?;
+    mark_dirty_both(conn, user_id, &dates, now_rfc3339)
+}
+
+/// Marks `dates` for both consumers.
+pub(crate) fn mark_dirty_both(
+    conn: &Connection,
+    user_id: &str,
+    dates: &[String],
+    now_rfc3339: &str,
+) -> Result<(), RepoError> {
+    mark_consumer_dates(conn, user_id, DirtyConsumer::Digest, dates, now_rfc3339)?;
     mark_consumer_dates(
         conn,
         user_id,
         DirtyConsumer::Distribution,
-        &dates,
+        dates,
         now_rfc3339,
     )
 }
@@ -158,6 +165,35 @@ pub fn mark_dirty_for_deleted_calendar(
     )?;
     let spans: Vec<EventSpan<'_>> = rows.iter().map(EventSpanRow::as_span).collect();
     mark_dirty_spans(conn, user_id, &spans, now_rfc3339)
+}
+
+/// Runs a calendar upsert, marking the calendar's days in the same transaction
+/// when it resurrects a soft-deleted row.
+pub(crate) fn run_calendar_upsert(
+    conn: &Connection,
+    user_id: &str,
+    google_calendar_id: &str,
+    now_rfc3339: &str,
+    upsert: impl FnOnce(&Connection) -> Result<(), RepoError>,
+) -> Result<(), RepoError> {
+    #[derive(Deserialize)]
+    struct IdRow {
+        id: String,
+    }
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|err| RepoError::Backend(err.to_string()))?;
+    let restored: Option<IdRow> = query_one(
+        &tx,
+        api_core::digest::repo::DIGEST_DELETED_CALENDAR_SQL,
+        &[&user_id, &google_calendar_id],
+    )?;
+    upsert(&tx)?;
+    if let Some(row) = restored {
+        mark_dirty_for_deleted_calendar(&tx, user_id, &row.id, now_rfc3339)?;
+    }
+    tx.commit()
+        .map_err(|err| RepoError::Backend(err.to_string()))
 }
 
 #[async_trait::async_trait(?Send)]
@@ -233,22 +269,6 @@ impl DigestRepo for SqliteDigestRepo {
                 &conn,
                 DIRTY_DAYS_CLEAR_SQL,
                 &[&user_id, &consumer, &day.local_date, &day.enqueued_at],
-            )?;
-        }
-        Ok(())
-    }
-
-    async fn clear_dirty(&self, user_id: &str, dates: &[String]) -> Result<(), RepoError> {
-        if dates.is_empty() {
-            return Ok(());
-        }
-        let conn = lock(&self.db)?;
-        let consumer = DirtyConsumer::Digest.as_str();
-        for date in dates {
-            exec(
-                &conn,
-                DIRTY_DAYS_CLEAR_UNSTAMPED_SQL,
-                &[&user_id, &consumer, date],
             )?;
         }
         Ok(())
@@ -489,6 +509,18 @@ impl DigestRepo for SqliteDigestRepo {
         let row: Option<EarliestRow> =
             query_one(&conn, DIGEST_EARLIEST_EVENT_DATE_SQL, &[&user_id])?;
         Ok(row.and_then(|row| row.earliest_date))
+    }
+
+    async fn has_living_event(&self, user_id: &str) -> Result<bool, RepoError> {
+        #[derive(Deserialize)]
+        struct PresentRow {
+            #[allow(dead_code)]
+            present: i64,
+        }
+        let conn = lock(&self.db)?;
+        let row: Option<PresentRow> =
+            query_one(&conn, DIGEST_HAS_LIVING_EVENT_SQL, &[&user_id])?;
+        Ok(row.is_some())
     }
 
     async fn latest_event_end_date(&self, user_id: &str) -> Result<Option<String>, RepoError> {

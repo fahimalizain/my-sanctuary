@@ -18,7 +18,10 @@ use crate::time::{civil_date_in_zone, unix_secs_to_rfc3339};
 
 use super::repo::{dirty_dates_for_span, DigestRepo, JobStatus};
 use super::sleep::{resolve_sleep_category_id, ALGO_VERSION, DEFAULT_SLEEP_SECS};
-use super::{digest_days, distribute_event_durations, include_event, shift_date, DigestEvent};
+use super::{
+    digest_days, distribute_event_durations, include_event, shift_date, DigestEvent, DirtyConsumer,
+    DirtyDay,
+};
 
 /// Days rebuilt per user per tick.
 pub const DIGEST_TICK_BUDGET_DAYS: usize = 7;
@@ -140,7 +143,7 @@ pub async fn ensure_backfill_job(
     let first_run = !stale
         && !done
         && !repo.has_meta(user_id).await?
-        && repo.earliest_event_date(user_id).await?.is_some();
+        && repo.has_living_event(user_id).await?;
     if !stale && !first_run {
         return Ok(BackfillJob {
             status,
@@ -449,7 +452,7 @@ async fn mark_today_dirty(
     today: &str,
     now_rfc3339: &str,
 ) -> Result<(), RepoError> {
-    let has_events = repo.earliest_event_date(user_id).await?.is_some();
+    let has_events = repo.has_living_event(user_id).await?;
     if !has_events && !repo.has_meta(user_id).await? {
         return Ok(());
     }
@@ -850,6 +853,19 @@ async fn run_backfill(
         report.backfill_done = true;
         return;
     }
+    // Stamps are read before any event is loaded: only these may be cleared.
+    let listed = match repo
+        .list_dirty_days(user_id, DirtyConsumer::Digest, i32::MAX as usize)
+        .await
+    {
+        Ok(listed) => listed,
+        Err(err) => {
+            report
+                .errors
+                .push(format!("digest: list dirty failed: {err}"));
+            return;
+        }
+    };
     let rebuilt = rebuild_dates(
         repo,
         category_repo,
@@ -865,7 +881,7 @@ async fn run_backfill(
             report.rebuilt_days += outcome.rebuilt;
             // Today's row was clipped at `now`: it stays dirty so the next
             // tick recomputes the tail.
-            clear_rebuilt_days(repo, user_id, &outcome.clearable, report).await;
+            clear_rebuilt_days(repo, user_id, &listed, &outcome.clearable, report).await;
             let next = dates
                 .last()
                 .and_then(|last| shift_date(last, 1))
@@ -1048,6 +1064,24 @@ async fn stamp_rows(
             // and nothing to rebuild.
             continue;
         }
+        let dates = if changed {
+            dirty_dates_for_span(
+                &row.start_time,
+                &row.end_time,
+                &row.start_time_zone,
+                &row.end_time_zone,
+            )
+        } else {
+            Vec::new()
+        };
+        // Marked before the stamp, so a failure leaves the row to be retried:
+        // once stamped it is skipped and nothing would mark it.
+        if let Err(err) = repo.mark_dirty(user_id, &dates, now_rfc3339).await {
+            report
+                .errors
+                .push(format!("digest: dirty mark failed before reclassify: {err}"));
+            return false;
+        }
         if let Err(err) = repo.set_category(&row.id, next.as_deref()).await {
             report
                 .errors
@@ -1060,16 +1094,13 @@ async fn stamp_rows(
             continue;
         }
         report.reclassified += 1;
-        let dates = dirty_dates_for_span(
-            &row.start_time,
-            &row.end_time,
-            &row.start_time_zone,
-            &row.end_time_zone,
-        );
+        // And again after it: a concurrent rebuild may have listed the first
+        // mark and loaded the old stamp.
         if let Err(err) = repo.mark_dirty(user_id, &dates, now_rfc3339).await {
             report
                 .errors
                 .push(format!("digest: dirty mark failed after reclassify: {err}"));
+            return false;
         }
     }
     true
@@ -1084,8 +1115,11 @@ async fn run_rebuild(
     now_unix: i64,
     report: &mut DigestTickReport,
 ) {
-    let dates = match repo.list_dirty(user_id, budget_days).await {
-        Ok(dates) => dates,
+    let listed = match repo
+        .list_dirty_days(user_id, DirtyConsumer::Digest, budget_days)
+        .await
+    {
+        Ok(listed) => listed,
         Err(err) => {
             report
                 .errors
@@ -1093,9 +1127,10 @@ async fn run_rebuild(
             return;
         }
     };
-    if dates.is_empty() {
+    if listed.is_empty() {
         return;
     }
+    let dates: Vec<String> = listed.iter().map(|day| day.local_date.clone()).collect();
     let rebuilt = rebuild_dates(
         repo,
         category_repo,
@@ -1112,7 +1147,7 @@ async fn run_rebuild(
             // Only days that are already finished may be cleared: today's rows
             // were clipped at `now` and must stay dirty for the next tick, and
             // a future date was not rebuilt at all.
-            clear_rebuilt_days(repo, user_id, &outcome.clearable, report).await;
+            clear_rebuilt_days(repo, user_id, &listed, &outcome.clearable, report).await;
         }
         Err(err) => report
             .errors
@@ -1130,6 +1165,7 @@ async fn run_rebuild(
 async fn clear_rebuilt_days(
     repo: &dyn DigestRepo,
     user_id: &str,
+    listed: &[DirtyDay],
     dates: &[String],
     report: &mut DigestTickReport,
 ) {
@@ -1146,7 +1182,12 @@ async fn clear_rebuilt_days(
         report.kept_dirty += dates.len();
         return;
     }
-    if let Err(err) = repo.clear_dirty(user_id, dates).await {
+    let days: Vec<DirtyDay> = listed
+        .iter()
+        .filter(|day| dates.contains(&day.local_date))
+        .cloned()
+        .collect();
+    if let Err(err) = repo.clear_dirty(user_id, &days).await {
         report
             .errors
             .push(format!("digest: clear dirty failed: {err}"));

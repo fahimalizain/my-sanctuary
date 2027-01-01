@@ -47,8 +47,8 @@ pub use distribute::distribute_event_durations;
 pub use queue::{DigestJobKind, DigestQueueMessage, WorkerQueueMessage};
 pub use repo::{
     build_event_spans_by_google_ids_sql, dirty_dates_for_span, dirty_dates_for_spans,
-    sleep_target_secs_from_params, DigestEventRow, DigestRepo, DirtyConsumer, DirtyDay, EventSpan,
-    EventSpanKeyRow, EventSpanRow, JobStatus, ReclassifyRow, DIGEST_EVENT_SPANS_MAX_IDS,
+    sleep_target_secs_from_params, upsert_dirty_dates, DigestEventRow, DigestRepo, DirtyConsumer,
+    DirtyDay, EventSpan, EventSpanKeyRow, EventSpanRow, JobStatus, ReclassifyRow, DIGEST_EVENT_SPANS_MAX_IDS,
     DIRTY_DAYS_MARK_CHUNK_SIZE,
 };
 pub use sleep::{

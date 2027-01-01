@@ -4,7 +4,8 @@ use api_core::models::{
     CalendarEvent, CalendarEventOperation, GoogleCalendar, NewCalendar, NewCalendarEvent,
     NewCalendarEventOperation, NewWatchChannel, StandaloneCalendarSeed, WatchChannel,
 };
-use api_core::digest::repo::{EventSpan, EventSpanKeyRow, EventSpanRow};
+use api_core::digest::repo::{EventSpan, EventSpanRow};
+use api_core::digest::{dirty_dates_for_spans, upsert_dirty_dates};
 use api_core::repo::{
     build_event_upsert_if_owner_sql, build_event_upsert_sql, build_operation_list_by_statuses_sql,
     build_replica_seen_insert_sql, chunk_events_for_upsert, CalendarEventOperationRepo,
@@ -38,7 +39,7 @@ use api_core::repo::{
     WATCH_CHANNEL_LIST_UNEXPIRED_BY_CALENDAR_ID_SQL,
 };
 use serde::Deserialize;
-use worker::{console_log, D1Database, D1Type};
+use worker::{console_log, D1Database, D1PreparedStatement, D1Type};
 
 use super::{
     backend, now_rfc3339, prepare_text, query_vec, result_changes, run_batch, run_stmt,
@@ -68,18 +69,18 @@ struct DirtySpan {
     span: OwnedSpan,
 }
 
-/// One upsert chunk's dirty-marking inputs, captured **before** the events move
+/// One upsert page's dirty-marking inputs, captured **before** the events move
 /// into the upsert SQL.
 ///
-/// The owner is resolved **once per page** and stored spans come back in
+/// The owner is resolved **once per page** and stored rows come back in
 /// bind-limited `google_event_id IN (…)` SELECTs, not one of each per
 /// 3-row upsert. The page shares one calendar (the fenced upsert binds
 /// `chunk[0].calendar_id`), so one owner is correct; a missing/soft-deleted
 /// calendar means no mark at all.
 struct DirtyChunk {
     user_id: Option<String>,
-    /// Stored spans ∪ incoming spans, in event order.
-    spans: Vec<OwnedSpan>,
+    /// Local dates touched by new or changed events.
+    dates: Vec<String>,
 }
 
 /// Owned copy of [`EventSpan`].
@@ -101,16 +102,6 @@ impl OwnedSpan {
     }
 
     fn from_row(row: &EventSpanRow) -> Self {
-        Self {
-            start: row.start_time.clone(),
-            end: row.end_time.clone(),
-            start_tz: row.start_time_zone.clone(),
-            end_tz: row.end_time_zone.clone(),
-        }
-    }
-
-    /// Same span, from the batch lookup's keyed row.
-    fn from_key_row(row: &EventSpanKeyRow) -> Self {
         Self {
             start: row.start_time.clone(),
             end: row.end_time.clone(),
@@ -236,7 +227,13 @@ impl CalendarRepo for D1CalendarRepo {
                 D1Type::Text(&seed.now_rfc3339),
             ])
             .map_err(backend)?;
-        run_stmt(stmt).await
+        self.run_calendar_upsert(
+            stmt,
+            &seed.user_id,
+            &seed.google_calendar_id,
+            &seed.now_rfc3339,
+        )
+        .await
     }
 
     async fn upsert_batch(&self, calendars: Vec<NewCalendar>) -> Result<(), RepoError> {
@@ -268,7 +265,8 @@ impl CalendarRepo for D1CalendarRepo {
                     D1Type::Text(&now),
                 ])
                 .map_err(backend)?;
-            run_stmt(stmt).await?;
+            self.run_calendar_upsert(stmt, &calendar.user_id, &calendar.google_calendar_id, &now)
+                .await?;
         }
         Ok(())
     }
@@ -704,24 +702,22 @@ impl CalendarEventRepo for D1CalendarEventRepo {
             Some(existing) => existing,
             None => uuid::Uuid::new_v4().to_string(),
         };
-        let calendar_id = event.calendar_id.clone();
         let old_span = crate::db::stored_event_span(
             &self.db,
             &event.calendar_id,
             &event.google_event_id,
         )
-        .await
-        .unwrap_or(None);
+        .await?;
+        let user_id = crate::db::calendar_owner(&self.db, &event.calendar_id).await?;
         let new_span = OwnedSpan::from_event(&event);
+        let mut spans: Vec<EventSpan<'_>> = vec![new_span.as_span()];
+        spans.extend(old_span.as_ref().map(EventSpanRow::as_span));
+        let pending = DirtyChunk {
+            user_id,
+            dates: dirty_dates_for_spans(&spans),
+        };
         let (sql, args) = build_event_upsert_sql(&[event], now_rfc3339, vec![id.clone()]);
-        self.run_upsert(&sql, &args).await?;
-        self.mark_dirty(
-            &calendar_id,
-            old_span.as_ref(),
-            Some(new_span.as_span()),
-            now_rfc3339,
-        )
-        .await;
+        self.run_upsert(&sql, &args, &pending, now_rfc3339).await?;
         Ok(id)
     }
 
@@ -737,13 +733,12 @@ impl CalendarEventRepo for D1CalendarEventRepo {
         // CONFLICT(calendar_id, google_event_id) preserves existing id and
         // sets deleted_at = NULL (no per-event SELECT).
         for chunk in chunk_events_for_upsert(&events) {
-            let pending = self.gather_dirty(chunk).await;
+            let pending = self.gather_dirty(chunk).await?;
             let ids: Vec<String> = (0..chunk.len())
                 .map(|_| uuid::Uuid::new_v4().to_string())
                 .collect();
             let (sql, args) = build_event_upsert_sql(chunk, now_rfc3339, ids);
-            self.run_upsert(&sql, &args).await?;
-            self.apply_dirty(&pending, now_rfc3339).await;
+            self.run_upsert(&sql, &args, &pending, now_rfc3339).await?;
         }
         Ok(())
     }
@@ -763,7 +758,7 @@ impl CalendarEventRepo for D1CalendarEventRepo {
         // unable to finish before the cron isolate was killed.
         // Statements stay at 3 rows: the 100-bind limit is unchanged, and
         // each statement keeps its WHERE EXISTS owner/expiry fence.
-        let pending = self.gather_dirty(&events).await;
+        let pending = self.gather_dirty(&events).await?;
         let mut stmts = Vec::new();
         for chunk in chunk_events_for_upsert(&events) {
             let calendar_id = chunk[0].calendar_id.as_str();
@@ -779,15 +774,19 @@ impl CalendarEventRepo for D1CalendarEventRepo {
             );
             stmts.push(prepare_text(&self.db, &sql, &args)?);
         }
+        let upserts = stmts.len();
+        // Marks share the upserts' transaction: a later sync of the same,
+        // unchanged events would not mark them again. A lost lease leaves only
+        // a spare rebuild behind.
+        stmts.extend(self.mark_statements(&pending, now_rfc3339)?);
         let results = run_batch(&self.db, stmts).await?;
-        for result in &results {
-            if result_changes(result)? == 0 {
+        for (index, result) in results.iter().enumerate() {
+            let changes = result_changes(result)?;
+            if index < upserts && changes == 0 {
                 // Lease missing/stolen/expired: INSERT SELECT wrote nothing.
-                // Do not dirty-mark rows that were not written.
                 return Ok(false);
             }
         }
-        self.apply_dirty(&pending, now_rfc3339).await;
         Ok(true)
     }
 
@@ -857,7 +856,7 @@ impl CalendarEventRepo for D1CalendarEventRepo {
             .map_err(backend)?;
         run_stmt(stmt).await?;
         if let Some(pending) = stored {
-            self.mark_dirty(&pending.calendar_id, None, Some(pending.span.as_span()), now_rfc3339)
+            self.mark_dirty(&pending.calendar_id, pending.span.as_span(), now_rfc3339)
                 .await;
         }
         Ok(())
@@ -903,7 +902,7 @@ impl CalendarEventRepo for D1CalendarEventRepo {
         run_stmt(stmt).await?;
         if let Some(stored) = stored {
             let span = OwnedSpan::from_row(&stored);
-            self.mark_dirty(calendar_id, None, Some(span.as_span()), now_rfc3339)
+            self.mark_dirty(calendar_id, span.as_span(), now_rfc3339)
                 .await;
         }
         Ok(())
@@ -950,7 +949,7 @@ impl CalendarEventRepo for D1CalendarEventRepo {
         if held.is_some() {
             if let Some(stored) = stored {
                 let span = OwnedSpan::from_row(&stored);
-                self.mark_dirty(calendar_id, None, Some(span.as_span()), now_rfc3339)
+                self.mark_dirty(calendar_id, span.as_span(), now_rfc3339)
                     .await;
             }
         }
@@ -1118,12 +1117,61 @@ struct LeaseHeldRow {
     ok: i64,
 }
 
+impl D1CalendarRepo {
+    /// Runs a calendar upsert, marking the calendar's days in the same
+    /// transaction when it resurrects a soft-deleted row.
+    async fn run_calendar_upsert(
+        &self,
+        upsert: D1PreparedStatement,
+        user_id: &str,
+        google_calendar_id: &str,
+        now_rfc3339: &str,
+    ) -> Result<(), RepoError> {
+        let mut stmts = vec![upsert];
+        stmts.extend(
+            crate::db::calendar_restore_statements(
+                &self.db,
+                user_id,
+                google_calendar_id,
+                now_rfc3339,
+            )
+            .await?,
+        );
+        for result in &run_batch(&self.db, stmts).await? {
+            result_changes(result)?;
+        }
+        Ok(())
+    }
+}
+
 impl D1CalendarEventRepo {
-    /// Binds all-string args as `D1Type::Text` and runs the statement.
-    async fn run_upsert(&self, sql: &str, args: &[String]) -> Result<(), RepoError> {
-        let refs: Vec<D1Type> = args.iter().map(|arg| D1Type::Text(arg)).collect();
-        let stmt = self.db.prepare(sql).bind_refs(&refs).map_err(backend)?;
-        run_stmt(stmt).await
+    /// Runs one upsert statement and its dirty marks in one transaction.
+    async fn run_upsert(
+        &self,
+        sql: &str,
+        args: &[String],
+        pending: &DirtyChunk,
+        now_rfc3339: &str,
+    ) -> Result<(), RepoError> {
+        let mut stmts = vec![prepare_text(&self.db, sql, args)?];
+        stmts.extend(self.mark_statements(pending, now_rfc3339)?);
+        for result in &run_batch(&self.db, stmts).await? {
+            result_changes(result)?;
+        }
+        Ok(())
+    }
+
+    fn mark_statements(
+        &self,
+        pending: &DirtyChunk,
+        now_rfc3339: &str,
+    ) -> Result<Vec<D1PreparedStatement>, RepoError> {
+        match pending.user_id.as_deref() {
+            Some(user_id) => {
+                crate::db::dirty_mark_statements(&self.db, user_id, &pending.dates, now_rfc3339)
+            }
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Dirty-marking inputs for a page, captured **before** the events move
@@ -1132,65 +1180,35 @@ impl D1CalendarEventRepo {
     /// One owner lookup for the page (every replica page is one calendar)
     /// and span SELECTs chunked under D1's bind limit — not one owner lookup
     /// and one span SELECT per 3-row upsert.
-    async fn gather_dirty(&self, events: &[NewCalendarEvent]) -> DirtyChunk {
+    async fn gather_dirty(&self, events: &[NewCalendarEvent]) -> Result<DirtyChunk, RepoError> {
+        let none = DirtyChunk {
+            user_id: None,
+            dates: Vec::new(),
+        };
         let Some(first) = events.first() else {
-            return DirtyChunk {
-                user_id: None,
-                spans: Vec::new(),
-            };
+            return Ok(none);
         };
         let calendar_id = first.calendar_id.as_str();
-        let user_id = crate::db::calendar_owner(&self.db, calendar_id)
-            .await
-            .unwrap_or(None);
-        if user_id.is_none() {
+        // A failed owner lookup fails the write: saving unmarked events would
+        // leave their days stale for good.
+        let Some(user_id) = crate::db::calendar_owner(&self.db, calendar_id).await? else {
             // Missing/soft-deleted calendar: no mark at all.
-            return DirtyChunk {
-                user_id: None,
-                spans: Vec::new(),
-            };
-        }
+            return Ok(none);
+        };
         let google_event_ids: Vec<String> = events
             .iter()
             .map(|event| event.google_event_id.clone())
             .collect();
         let mut stored = Vec::new();
         for chunk in google_event_ids.chunks(api_core::digest::DIGEST_EVENT_SPANS_MAX_IDS) {
-            let Ok(rows) = crate::db::stored_event_spans(&self.db, calendar_id, chunk).await else {
-                continue;
-            };
-            stored.extend(rows);
+            // A failed lookup fails the write: a moved event's old days would
+            // otherwise go unmarked.
+            stored.extend(crate::db::stored_event_spans(&self.db, calendar_id, chunk).await?);
         }
-        let mut spans: Vec<OwnedSpan> = Vec::with_capacity(events.len() * 2);
-        for event in events {
-            if let Some(row) = stored
-                .iter()
-                .find(|row| row.google_event_id == event.google_event_id)
-            {
-                spans.push(OwnedSpan::from_key_row(row));
-            }
-            spans.push(OwnedSpan::from_event(event));
-        }
-        DirtyChunk { user_id, spans }
-    }
-
-    /// Best-effort dirty marking: a failure is logged, never returned. The
-    /// Google cache is the source of truth, and a lost mark only delays a
-    /// rebuild — while a failed event write loses real data.
-    ///
-    /// One batch for the whole chunk: the union of every event's stored and
-    /// incoming spans, marked for both consumers (`dirty_day_statements` chunks
-    /// each consumer's rows under D1's bind limit).
-    async fn apply_dirty(&self, pending: &DirtyChunk, now_rfc3339: &str) {
-        let Some(user_id) = pending.user_id.as_deref() else {
-            return;
-        };
-        let spans: Vec<EventSpan<'_>> = pending.spans.iter().map(OwnedSpan::as_span).collect();
-        if let Err(err) =
-            crate::db::mark_dirty_span_union(&self.db, user_id, &spans, now_rfc3339).await
-        {
-            console_log!("calendar: digest dirty mark failed for {user_id}: {err}");
-        }
+        Ok(DirtyChunk {
+            user_id: Some(user_id),
+            dates: upsert_dirty_dates(&stored, events),
+        })
     }
 
     /// Best-effort dirty marking for a list of **stored** spans of one calendar
@@ -1219,22 +1237,10 @@ impl D1CalendarEventRepo {
         }
     }
 
-    /// Marks one event's days dirty (best-effort: log and swallow).
-    async fn mark_dirty(
-        &self,
-        calendar_id: &str,
-        old_span: Option<&EventSpanRow>,
-        new_span: Option<EventSpan<'_>>,
-        now_rfc3339: &str,
-    ) {
-        if let Err(err) = crate::db::mark_dirty_for_calendar_event(
-            &self.db,
-            calendar_id,
-            old_span,
-            new_span,
-            now_rfc3339,
-        )
-        .await
+    /// Marks one deleted event's days dirty (best-effort: log and swallow).
+    async fn mark_dirty(&self, calendar_id: &str, span: EventSpan<'_>, now_rfc3339: &str) {
+        if let Err(err) =
+            crate::db::mark_dirty_for_calendar_event(&self.db, calendar_id, span, now_rfc3339).await
         {
             console_log!("calendar: digest dirty mark failed for calendar {calendar_id}: {err}");
         }

@@ -10,6 +10,7 @@ use api_core::models::{
     WatchChannel,
 };
 use api_core::digest::repo::{EventSpan, EventSpanKeyRow, EventSpanRow};
+use api_core::digest::upsert_dirty_dates;
 use api_core::repo::{
     build_event_upsert_if_owner_sql, build_event_upsert_sql, build_replica_seen_insert_sql,
     chunk_events_for_upsert, CalendarEventOperationRepo, CalendarEventRepo, CalendarRepo, RepoError,
@@ -47,7 +48,10 @@ use serde::Deserialize;
 
 use crate::{exec, exec_changes, query_one, query_vec, Db};
 
-use super::{calendar_owner, event_span, mark_dirty_for_deleted_calendar, mark_dirty_spans};
+use super::{
+    calendar_owner, event_span, mark_dirty_both, mark_dirty_for_deleted_calendar, mark_dirty_spans,
+    run_calendar_upsert,
+};
 
 /// One event's dirty-marking inputs for the single-event write paths (upsert,
 /// delete): the calendar it belongs to plus the span(s) it touches.
@@ -67,8 +71,8 @@ struct DirtySpan {
 /// owner is correct; a missing/soft-deleted calendar means no mark at all.
 struct DirtyChunk {
     user_id: Option<String>,
-    /// Stored spans ∪ incoming spans, in event order.
-    spans: Vec<OwnedSpan>,
+    /// Local dates touched by new or changed events.
+    dates: Vec<String>,
 }
 
 /// Owned copy of [`EventSpan`].
@@ -95,25 +99,6 @@ impl OwnedSpan {
             end: row.end_time.clone(),
             start_tz: row.start_time_zone.clone(),
             end_tz: row.end_time_zone.clone(),
-        }
-    }
-
-    /// Same span, from the batch lookup's keyed row.
-    fn from_key_row(row: &EventSpanKeyRow) -> Self {
-        Self {
-            start: row.start_time.clone(),
-            end: row.end_time.clone(),
-            start_tz: row.start_time_zone.clone(),
-            end_tz: row.end_time_zone.clone(),
-        }
-    }
-
-    fn from_event(event: &NewCalendarEvent) -> Self {
-        Self {
-            start: event.start_time.clone(),
-            end: event.end_time.clone(),
-            start_tz: event.start_time_zone.clone(),
-            end_tz: event.end_time_zone.clone(),
         }
     }
 }
@@ -189,23 +174,31 @@ impl CalendarRepo for SqliteCalendarRepo {
             let is_primary = i64::from(calendar.is_primary);
             let sync_enabled = i64::from(calendar.sync_enabled);
             let last_synced: Option<&str> = calendar.last_synced_at.as_deref();
-            exec(
+            run_calendar_upsert(
                 &conn,
-                CALENDAR_UPSERT_SQL,
-                &[
-                    &id,
-                    &calendar.user_id,
-                    &calendar.google_calendar_id,
-                    &calendar.summary,
-                    &calendar.time_zone,
-                    &is_primary,
-                    &calendar.access_role,
-                    &sync_enabled,
-                    &calendar.sync_token,
-                    &last_synced,
-                    &now,
-                    &now,
-                ],
+                &calendar.user_id,
+                &calendar.google_calendar_id,
+                &now,
+                |conn| {
+                    exec(
+                        conn,
+                        CALENDAR_UPSERT_SQL,
+                        &[
+                            &id,
+                            &calendar.user_id,
+                            &calendar.google_calendar_id,
+                            &calendar.summary,
+                            &calendar.time_zone,
+                            &is_primary,
+                            &calendar.access_role,
+                            &sync_enabled,
+                            &calendar.sync_token,
+                            &last_synced,
+                            &now,
+                            &now,
+                        ],
+                    )
+                },
             )?;
         }
         Ok(())
@@ -216,22 +209,30 @@ impl CalendarRepo for SqliteCalendarRepo {
         // Every health/identity column lives in the statement; the conflict
         // clause only clears `deleted_at`, so an existing row (and its
         // zone/labels) is kept and a soft-deleted one lives again.
-        exec(
+        run_calendar_upsert(
             &conn,
-            CALENDAR_INSERT_STANDALONE_SQL,
-            &[
-                &seed.id,
-                &seed.user_id,
-                &seed.google_calendar_id,
-                &seed.summary,
-                &seed.time_zone,
-                &seed.now_rfc3339, // last_synced_at
-                &seed.now_rfc3339, // last_success_at
-                &seed.event_labels,
-                &seed.now_rfc3339, // event_labels_updated_at
-                &seed.now_rfc3339, // created_at
-                &seed.now_rfc3339, // updated_at
-            ],
+            &seed.user_id,
+            &seed.google_calendar_id,
+            &seed.now_rfc3339,
+            |conn| {
+                exec(
+                    conn,
+                    CALENDAR_INSERT_STANDALONE_SQL,
+                    &[
+                        &seed.id,
+                        &seed.user_id,
+                        &seed.google_calendar_id,
+                        &seed.summary,
+                        &seed.time_zone,
+                        &seed.now_rfc3339, // last_synced_at
+                        &seed.now_rfc3339, // last_success_at
+                        &seed.event_labels,
+                        &seed.now_rfc3339, // event_labels_updated_at
+                        &seed.now_rfc3339, // created_at
+                        &seed.now_rfc3339, // updated_at
+                    ],
+                )
+            },
         )
     }
 
@@ -643,21 +644,24 @@ impl SqliteCalendarEventRepo {
     /// Batching: one owner lookup and **one** span SELECT (`google_event_id IN
     /// (…)`) per chunk, not one of each per event. The chunk shares a calendar,
     /// so the owner is a single answer.
-    fn gather_dirty(conn: &Connection, events: &[NewCalendarEvent]) -> DirtyChunk {
+    fn gather_dirty(
+        conn: &Connection,
+        events: &[NewCalendarEvent],
+    ) -> Result<DirtyChunk, RepoError> {
         let Some(first) = events.first() else {
-            return DirtyChunk {
+            return Ok(DirtyChunk {
                 user_id: None,
-                spans: Vec::new(),
-            };
+                dates: Vec::new(),
+            });
         };
         let calendar_id = first.calendar_id.as_str();
-        let user_id = calendar_owner(conn, calendar_id).ok().flatten();
+        let user_id = calendar_owner(conn, calendar_id)?;
         if user_id.is_none() {
             // Missing/soft-deleted calendar: no mark at all.
-            return DirtyChunk {
+            return Ok(DirtyChunk {
                 user_id: None,
-                spans: Vec::new(),
-            };
+                dates: Vec::new(),
+            });
         }
         let google_event_ids: Vec<String> = events
             .iter()
@@ -669,29 +673,19 @@ impl SqliteCalendarEventRepo {
             .iter()
             .map(|arg| arg as &dyn rusqlite::types::ToSql)
             .collect();
-        let stored: Vec<EventSpanKeyRow> = query_vec(conn, &sql, &params).unwrap_or_default();
-        let mut spans: Vec<OwnedSpan> = Vec::with_capacity(events.len() * 2);
-        for event in events {
-            if let Some(row) = stored
-                .iter()
-                .find(|row| row.google_event_id == event.google_event_id)
-            {
-                spans.push(OwnedSpan::from_key_row(row));
-            }
-            spans.push(OwnedSpan::from_event(event));
-        }
-        DirtyChunk { user_id, spans }
+        let stored: Vec<EventSpanKeyRow> = query_vec(conn, &sql, &params)?;
+        Ok(DirtyChunk {
+            user_id,
+            dates: upsert_dirty_dates(&stored, events),
+        })
     }
 
-    /// One dirty statement for the whole chunk: the union of the stored and
-    /// incoming spans of every event in it (`mark_dirty_spans` chunks the
-    /// statement under D1's bind limit).
+    /// One dirty statement per consumer for the whole chunk.
     fn apply_dirty(conn: &Connection, pending: &DirtyChunk, now_rfc3339: &str) {
         let Some(user_id) = pending.user_id.as_deref() else {
             return;
         };
-        let spans: Vec<EventSpan<'_>> = pending.spans.iter().map(OwnedSpan::as_span).collect();
-        let _ = mark_dirty_spans(conn, user_id, &spans, now_rfc3339);
+        let _ = mark_dirty_both(conn, user_id, &pending.dates, now_rfc3339);
     }
 
     /// Dirty-marking input from a stored row (a delete has no incoming span).
@@ -777,8 +771,24 @@ impl CalendarEventRepo for SqliteCalendarEventRepo {
             Some(existing) => existing,
             None => uuid::Uuid::new_v4().to_string(),
         };
-        let pending = Self::gather_dirty(&conn, std::slice::from_ref(&event));
-        let (sql, args) = build_event_upsert_sql(&[event], now_rfc3339, vec![id.clone()]);
+        let old = event_span(&conn, &event.calendar_id, &event.google_event_id)?;
+        let user_id = calendar_owner(&conn, &event.calendar_id)?;
+        let mut spans = vec![EventSpan {
+            start_rfc3339: &event.start_time,
+            end_rfc3339: &event.end_time,
+            start_time_zone: &event.start_time_zone,
+            end_time_zone: &event.end_time_zone,
+        }];
+        spans.extend(old.as_ref().map(EventSpanRow::as_span));
+        let pending = DirtyChunk {
+            user_id,
+            dates: api_core::digest::dirty_dates_for_spans(&spans),
+        };
+        let (sql, args) = build_event_upsert_sql(
+            std::slice::from_ref(&event),
+            now_rfc3339,
+            vec![id.clone()],
+        );
         Self::run_upsert(&conn, &sql, &args)?;
         Self::apply_dirty(&conn, &pending, now_rfc3339);
         Ok(id)
@@ -795,7 +805,7 @@ impl CalendarEventRepo for SqliteCalendarEventRepo {
         // one statement-level flag.
         let conn = lock(&self.db)?;
         for chunk in chunk_events_for_upsert(&events) {
-            let pending = Self::gather_dirty(&conn, chunk);
+            let pending = Self::gather_dirty(&conn, chunk)?;
             let ids: Vec<String> = (0..chunk.len())
                 .map(|_| uuid::Uuid::new_v4().to_string())
                 .collect();
@@ -819,7 +829,7 @@ impl CalendarEventRepo for SqliteCalendarEventRepo {
         let conn = lock(&self.db)?;
         for chunk in chunk_events_for_upsert(&events) {
             let calendar_id = chunk[0].calendar_id.as_str();
-            let pending = Self::gather_dirty(&conn, chunk);
+            let pending = Self::gather_dirty(&conn, chunk)?;
             let ids: Vec<String> = (0..chunk.len())
                 .map(|_| uuid::Uuid::new_v4().to_string())
                 .collect();

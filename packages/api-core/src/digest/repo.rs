@@ -9,12 +9,14 @@
 //! Every statement stays under D1's 100-bound-parameter limit: chunked
 //! builders assert their own limit at call time.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use crate::models::{de_d1_bool, de_empty_string, de_optional_empty_string};
+use crate::models::{
+    de_d1_bool, de_empty_string, de_optional_empty_string, NewCalendarEvent,
+};
 use crate::repo::RepoError;
 use crate::time::{civil_date_in_zone, rfc3339_to_unix_secs};
 
@@ -52,13 +54,15 @@ pub struct DirtyDay {
     pub enqueued_at: String,
 }
 
-/// Marks days dirty for one consumer. `enqueued_at` is refreshed on conflict so
-/// the newest cause wins (the tick does not care *when*, only *that*).
+/// Marks days dirty for one consumer. `enqueued_at` is replaced on conflict and
+/// carries a random suffix, so every mark write has its own stamp: `now` is
+/// captured before a sync writes and is shared by its pages, and
+/// [`DIRTY_DAYS_CLEAR_SQL`] must never match a mark it did not list.
 ///
 /// Binds: user_id, consumer, local_date, enqueued_at (4 per row).
 pub const DIRTY_DAYS_MARK_SQL: &str = "
     INSERT INTO dirty_days (user_id, consumer, local_date, enqueued_at)
-    VALUES (?, ?, ?, ?)
+    VALUES (?, ?, ?, ? || '#' || lower(hex(randomblob(8))))
     ON CONFLICT(user_id, consumer, local_date) DO UPDATE SET enqueued_at = excluded.enqueued_at
 ";
 
@@ -185,7 +189,7 @@ pub fn build_mark_dirty_days_sql(
         if index > 0 {
             sql.push(',');
         }
-        sql.push_str("(?,?,?,?)");
+        sql.push_str("(?,?,?,?||'#'||lower(hex(randomblob(8))))");
         args.push(user_id.to_string());
         args.push(consumer.as_str().to_string());
         args.push(date.clone());
@@ -210,17 +214,10 @@ pub const DIRTY_DAYS_LIST_SQL: &str = "
 pub const DIRTY_DAYS_COUNT_SQL: &str =
     "SELECT COUNT(*) AS dirty_days FROM dirty_days WHERE user_id = ? AND consumer = ?";
 
-/// Clears one day for one consumer, but only while its stamp is still the one
-/// that was listed: a concurrent re-mark bumps `enqueued_at`, so `<= ?` leaves
-/// the newer mark in place. Idempotent — a missing/advanced row deletes
-/// nothing.
+/// Clears one day for one consumer, only while it still carries the exact stamp
+/// that was listed. A re-mark replaces the stamp, so it survives. Idempotent.
 pub const DIRTY_DAYS_CLEAR_SQL: &str =
-    "DELETE FROM dirty_days WHERE user_id = ? AND consumer = ? AND local_date = ? AND enqueued_at <= ?";
-
-/// Date-only clear (no stamp fence) — the digest rebuild path does not carry
-/// `enqueued_at`. Binds: user_id, consumer, local_date.
-pub const DIRTY_DAYS_CLEAR_UNSTAMPED_SQL: &str =
-    "DELETE FROM dirty_days WHERE user_id = ? AND consumer = ? AND local_date = ?";
+    "DELETE FROM dirty_days WHERE user_id = ? AND consumer = ? AND local_date = ? AND enqueued_at = ?";
 
 /// Users with work: a dirty day for either consumer, or a job still `running`
 /// (so a stuck job is always picked up again).
@@ -539,7 +536,6 @@ pub const DIGEST_LATEST_ZONE_BEFORE_SQL: &str = "
 ";
 
 /// The earliest civil date any living event starts on — the backfill floor.
-/// `None` (no row) also answers "does this user have any calendar event?".
 pub const DIGEST_EARLIEST_EVENT_DATE_SQL: &str = "
     SELECT MIN(substr(e.start_time, 1, 10)) AS earliest_date
     FROM calendar_events e
@@ -560,6 +556,20 @@ pub const DIGEST_LATEST_EVENT_END_DATE_SQL: &str = "
     WHERE c.user_id = ?
       AND c.deleted_at IS NULL
       AND e.deleted_at IS NULL
+";
+
+/// Does the user have any living event? Driven by the user's calendars: a
+/// `JOIN … LIMIT 1` would start from `idx_events_deleted` and walk every user's
+/// events.
+pub const DIGEST_HAS_LIVING_EVENT_SQL: &str = "
+    SELECT 1 AS present FROM google_calendars c
+    WHERE c.user_id = ?
+      AND c.deleted_at IS NULL
+      AND EXISTS (
+        SELECT 1 FROM calendar_events e
+        WHERE e.calendar_id = c.id AND e.deleted_at IS NULL
+      )
+    LIMIT 1
 ";
 
 // ──────────────────────────────────────────
@@ -755,8 +765,8 @@ impl EventSpanRow {
     }
 }
 
-/// One stored span keyed by its Google event id — the batch upsert's
-/// replacement for one [`DIGEST_EVENT_SPAN_SQL`] round-trip per event.
+/// The stored columns the digest and distribution read, keyed by Google event
+/// id — the batch upsert's view of a row before it is overwritten.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct EventSpanKeyRow {
     pub google_event_id: String,
@@ -766,6 +776,21 @@ pub struct EventSpanKeyRow {
     pub start_time_zone: String,
     #[serde(default, deserialize_with = "de_empty_string")]
     pub end_time_zone: String,
+    #[serde(default, deserialize_with = "de_empty_string")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_empty_string")]
+    pub category_id: String,
+    #[serde(default, deserialize_with = "de_d1_bool")]
+    pub is_all_day: bool,
+    #[serde(default, deserialize_with = "de_d1_bool")]
+    pub is_self_organized: bool,
+    #[serde(default, deserialize_with = "de_empty_string")]
+    pub event_type: String,
+    #[serde(default, deserialize_with = "de_empty_string")]
+    pub recurrence: String,
+    #[serde(default, deserialize_with = "de_empty_string")]
+    pub status: String,
+    pub deleted_at: Option<String>,
 }
 
 impl EventSpanKeyRow {
@@ -778,6 +803,51 @@ impl EventSpanKeyRow {
             end_time_zone: &self.end_time_zone,
         }
     }
+
+    /// Whether upserting `event` over this row changes anything a rollup or
+    /// the distribution reads.
+    fn changed_by(&self, event: &NewCalendarEvent) -> bool {
+        self.deleted_at.is_some()
+            || self.start_time != event.start_time
+            || self.end_time != event.end_time
+            || self.start_time_zone != event.start_time_zone
+            || self.end_time_zone != event.end_time_zone
+            || self.title != event.title
+            || self.is_all_day != event.is_all_day
+            || self.is_self_organized != event.is_self_organized
+            || self.event_type != event.event_type
+            || self.recurrence != event.recurrence
+            || self.status != event.status
+            || (!event.preserve_category
+                && self.category_id != event.category_id.as_deref().unwrap_or_default())
+    }
+}
+
+/// The days a batch upsert must mark: the stored and incoming spans of every
+/// event that is new or changed. An event missing from `stored` counts as new.
+pub fn upsert_dirty_dates(
+    stored: &[EventSpanKeyRow],
+    events: &[NewCalendarEvent],
+) -> Vec<String> {
+    let stored: HashMap<&str, &EventSpanKeyRow> = stored
+        .iter()
+        .map(|row| (row.google_event_id.as_str(), row))
+        .collect();
+    let mut spans: Vec<EventSpan<'_>> = Vec::new();
+    for event in events {
+        let row = stored.get(event.google_event_id.as_str());
+        if row.is_some_and(|row| !row.changed_by(event)) {
+            continue;
+        }
+        spans.extend(row.map(|row| row.as_span()));
+        spans.push(EventSpan {
+            start_rfc3339: &event.start_time,
+            end_rfc3339: &event.end_time,
+            start_time_zone: &event.start_time_zone,
+            end_time_zone: &event.end_time_zone,
+        });
+    }
+    dirty_dates_for_spans(&spans)
 }
 
 /// Ids one span-lookup statement may bind: one bind per id **plus** the
@@ -805,7 +875,9 @@ pub fn build_event_spans_by_google_ids_sql(
         "span lookup chunk exceeds {DIGEST_EVENT_SPANS_MAX_IDS} ids"
     );
     let mut sql = String::from(
-        "SELECT google_event_id, start_time, end_time, start_time_zone, end_time_zone
+        "SELECT google_event_id, start_time, end_time, start_time_zone, end_time_zone,
+                title, category_id, is_all_day, is_self_organized, event_type, recurrence,
+                status, deleted_at
          FROM calendar_events
          WHERE calendar_id = ? AND google_event_id IN (",
     );
@@ -836,6 +908,13 @@ pub const DIGEST_CALENDAR_EVENT_SPANS_SQL: &str = "
     SELECT start_time, end_time, start_time_zone, end_time_zone
     FROM calendar_events
     WHERE calendar_id = ? AND deleted_at IS NULL
+";
+
+/// The soft-deleted calendar an upsert on this key is about to resurrect.
+/// Binds: user_id, google_calendar_id.
+pub const DIGEST_DELETED_CALENDAR_SQL: &str = "
+    SELECT id FROM google_calendars
+    WHERE user_id = ? AND google_calendar_id = ? AND deleted_at IS NOT NULL
 ";
 
 /// `target_hours * 3600`, rounded, from a `sleep_duration` revision's params
@@ -930,9 +1009,8 @@ pub trait DigestRepo: Send + Sync {
     /// list was read. Empty = no-op. Idempotent.
     ///
     /// **Concurrency guard:** the delete is fenced on the listed `enqueued_at`
-    /// (`... AND enqueued_at <= ?`), so a day an event write re-marked while
-    /// this batch ran keeps its newer stamp and is rebuilt again on the next
-    /// tick instead of being lost.
+    /// (`... AND enqueued_at = ?`), so a day re-marked while this batch ran
+    /// has a different stamp and is rebuilt again on the next tick.
     async fn clear_dirty_days(
         &self,
         user_id: &str,
@@ -962,10 +1040,12 @@ pub trait DigestRepo: Send + Sync {
     async fn count_dirty(&self, user_id: &str) -> Result<i64, RepoError> {
         self.count_dirty_days(user_id, DirtyConsumer::Digest).await
     }
-    /// Drops digest dirty rows for the days a caller just rebuilt. Date-only:
-    /// no stamp fence (the digest rebuild does not carry `enqueued_at`). Empty
-    /// `dates` is a no-op.
-    async fn clear_dirty(&self, user_id: &str, dates: &[String]) -> Result<(), RepoError>;
+    /// Drops the digest marks a caller listed **before** loading the events it
+    /// rebuilt from (see [`Self::clear_dirty_days`]).
+    async fn clear_dirty(&self, user_id: &str, days: &[DirtyDay]) -> Result<(), RepoError> {
+        self.clear_dirty_days(user_id, DirtyConsumer::Digest, days)
+            .await
+    }
 
     /// Upserts distribution dirty days (`enqueued_at` refreshed). Empty `dates`
     /// is a no-op.
@@ -1098,6 +1178,8 @@ pub trait DigestRepo: Send + Sync {
     async fn has_stale_meta(&self, user_id: &str, algo_version: i64) -> Result<bool, RepoError>;
     /// The earliest civil date a living event starts on.
     async fn earliest_event_date(&self, user_id: &str) -> Result<Option<String>, RepoError>;
+    /// Whether the user has any living event on a living calendar.
+    async fn has_living_event(&self, user_id: &str) -> Result<bool, RepoError>;
 }
 
 #[cfg(test)]
@@ -1136,7 +1218,6 @@ mod tests {
             DIRTY_DAYS_LIST_SQL,
             DIRTY_DAYS_COUNT_SQL,
             DIRTY_DAYS_CLEAR_SQL,
-            DIRTY_DAYS_CLEAR_UNSTAMPED_SQL,
         ] {
             assert!(sql.contains("dirty_days"), "{sql}");
         }
@@ -1145,10 +1226,8 @@ mod tests {
         assert!(DIRTY_DAYS_LIST_SQL.contains("ORDER BY local_date"));
         assert!(DIRTY_DAYS_COUNT_SQL.contains("COUNT(*) AS dirty_days"));
         assert!(DIRTY_DAYS_CLEAR_SQL.contains("consumer = ?"));
-        assert!(DIRTY_DAYS_CLEAR_SQL.contains("enqueued_at <= ?"));
+        assert!(DIRTY_DAYS_CLEAR_SQL.contains("enqueued_at = ?"));
         assert_eq!(DIRTY_DAYS_CLEAR_SQL.matches('?').count(), 4);
-        assert_eq!(DIRTY_DAYS_CLEAR_UNSTAMPED_SQL.matches('?').count(), 3);
-        assert!(!DIRTY_DAYS_CLEAR_UNSTAMPED_SQL.contains("enqueued_at"));
     }
 
     #[test]
@@ -1185,5 +1264,130 @@ mod tests {
         assert!(DIGEST_USERS_WITH_WORK_SQL.contains("dirty_days"));
         assert!(!DIGEST_USERS_WITH_WORK_SQL.contains("dirty_local_days"));
         assert!(DIGEST_USERS_WITH_WORK_SQL.contains("ORDER BY oldest_dirty IS NULL"));
+    }
+
+    fn synced_event() -> NewCalendarEvent {
+        NewCalendarEvent {
+            calendar_id: "cal-1".to_string(),
+            google_event_id: "g-1".to_string(),
+            google_etag: "etag-1".to_string(),
+            google_updated_at: "2026-09-01T00:00:00Z".to_string(),
+            last_synced_at: "2026-09-01T00:00:00Z".to_string(),
+            title: "Holiday".to_string(),
+            description: String::new(),
+            start_time: "2026-09-10T00:00:00Z".to_string(),
+            end_time: "2026-09-11T00:00:00Z".to_string(),
+            recurrence: String::new(),
+            task_id: String::new(),
+            ical_uid: String::new(),
+            sequence: 0,
+            status: "confirmed".to_string(),
+            recurring_event_id: String::new(),
+            original_start: String::new(),
+            start_time_zone: "UTC".to_string(),
+            end_time_zone: "UTC".to_string(),
+            is_all_day: true,
+            raw_json: String::new(),
+            category_id: None,
+            preserve_category: false,
+            is_self_organized: true,
+            event_type: "default".to_string(),
+        }
+    }
+
+    fn stored_row(event: &NewCalendarEvent) -> EventSpanKeyRow {
+        EventSpanKeyRow {
+            google_event_id: event.google_event_id.clone(),
+            start_time: event.start_time.clone(),
+            end_time: event.end_time.clone(),
+            start_time_zone: event.start_time_zone.clone(),
+            end_time_zone: event.end_time_zone.clone(),
+            title: event.title.clone(),
+            category_id: event.category_id.clone().unwrap_or_default(),
+            is_all_day: event.is_all_day,
+            is_self_organized: event.is_self_organized,
+            event_type: event.event_type.clone(),
+            recurrence: event.recurrence.clone(),
+            status: event.status.clone(),
+            deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn upsert_marks_nothing_for_an_unchanged_event() {
+        let mut event = synced_event();
+        let stored = stored_row(&event);
+        // Google-only metadata moves on every full resync.
+        event.google_etag = "etag-2".to_string();
+        event.google_updated_at = "2026-09-02T00:00:00Z".to_string();
+        event.last_synced_at = "2026-09-02T00:00:00Z".to_string();
+        event.sequence = 1;
+        assert!(upsert_dirty_dates(&[stored], &[event]).is_empty());
+    }
+
+    #[test]
+    fn upsert_marks_each_change_the_digest_reads() {
+        let base = synced_event();
+        let stored = [stored_row(&base)];
+        let changes: [fn(&mut NewCalendarEvent); 11] = [
+            |e| e.start_time = "2026-09-10T01:00:00Z".to_string(),
+            |e| e.end_time = "2026-09-10T23:00:00Z".to_string(),
+            |e| e.start_time_zone = "Asia/Kolkata".to_string(),
+            |e| e.end_time_zone = "Asia/Kolkata".to_string(),
+            |e| e.title = "Renamed".to_string(),
+            |e| e.is_all_day = false,
+            |e| e.is_self_organized = false,
+            |e| e.event_type = "focusTime".to_string(),
+            |e| e.recurrence = "[\"RRULE:FREQ=DAILY\"]".to_string(),
+            |e| e.status = "cancelled".to_string(),
+            |e| e.category_id = Some("cat-1".to_string()),
+        ];
+        for (index, change) in changes.iter().enumerate() {
+            let mut event = base.clone();
+            change(&mut event);
+            assert!(
+                !upsert_dirty_dates(&stored, &[event]).is_empty(),
+                "change {index} must mark"
+            );
+        }
+    }
+
+    #[test]
+    fn upsert_marks_new_restored_and_both_ends_of_a_move() {
+        let event = synced_event();
+        let days = ["2026-09-09", "2026-09-10", "2026-09-11"];
+        assert_eq!(upsert_dirty_dates(&[], std::slice::from_ref(&event)), days);
+
+        let mut deleted = stored_row(&event);
+        deleted.deleted_at = Some("2026-09-02T00:00:00Z".to_string());
+        assert_eq!(
+            upsert_dirty_dates(&[deleted], std::slice::from_ref(&event)),
+            days
+        );
+
+        let mut moved = event.clone();
+        moved.start_time = "2026-09-20T00:00:00Z".to_string();
+        moved.end_time = "2026-09-21T00:00:00Z".to_string();
+        let dates = upsert_dirty_dates(&[stored_row(&event)], &[moved]);
+        assert_eq!(
+            dates,
+            [
+                "2026-09-09",
+                "2026-09-10",
+                "2026-09-11",
+                "2026-09-19",
+                "2026-09-20",
+                "2026-09-21",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_preserving_upsert_ignores_the_category() {
+        let mut event = synced_event();
+        let mut stored = stored_row(&event);
+        stored.category_id = "cat-1".to_string();
+        event.preserve_category = true;
+        assert!(upsert_dirty_dates(&[stored], &[event]).is_empty());
     }
 }
